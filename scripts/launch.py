@@ -18,6 +18,8 @@ def command(a):
         raise ValueError("DSpark TP24/32 not approved: verify draft GQA sharding first")
     if tp > 16 and not a.experimental_tp:
         raise ValueError("TP24/32 requires explicit --experimental-tp and kernel shape audit")
+    if a.kv != "bfloat16":
+        raise ValueError("SM80 baseline requires explicit BF16 latent KV")
     if a.spec and not a.draft:
         raise ValueError("local pinned draft path required")
     if a.spec and pp > 1 and not a.experimental_spec_pp:
@@ -33,6 +35,7 @@ def command(a):
            "--max-model-len", str(a.context), "--max-num-seqs", str(a.seqs),
            "--max-num-batched-tokens", str(a.batch_tokens),
            "--gpu-memory-utilization", str(a.mem), "--kv-cache-dtype", a.kv,
+           "--attention-backend", "TRITON_MLA_SPARSE",
            "--tokenizer-mode", "kimi_k3", "--reasoning-parser", "kimi_k3", "--enable-auto-tool-choice", "--tool-call-parser", "kimi_k3",
            "--enable-prefix-caching" if a.prefix else "--no-enable-prefix-caching"]
     if a.rank:
@@ -69,13 +72,15 @@ def parser():
     p.add_argument("--seqs", type=int, default=4)
     p.add_argument("--batch-tokens", type=int, default=4096)
     p.add_argument("--mem", type=float, default=.90)
-    p.add_argument("--kv", default="auto")
-    p.add_argument("--moe", help="only a backend confirmed by the exact installed source")
+    p.add_argument("--kv", choices=["bfloat16"], default="bfloat16")
+    p.add_argument("--moe", choices=["auto","marlin"], default="marlin", help="verify MXFP4+SiTU+QDQ on SM80 before serving")
     p.add_argument("--graph", choices=["eager","decode"], default="eager")
     p.add_argument("--spec", type=int, choices=[0,3,4,5,7], default=0)
     for flag in ("prefix","ep","text-only","experimental-tp","experimental-spec-pp","api-key-env","run"):
         p.add_argument("--"+flag, action="store_true")
     p.add_argument("--iface", help="verified private network interface")
+    p.add_argument("--mqa-ctas-per-sm", type=int, choices=[2,4,6,8,12,16], default=8)
+    p.add_argument("--mla-splits", type=int, choices=[0,1,2,4,8,16,32], default=0, help="0 uses stock heuristic")
     return p
 
 def main():
@@ -93,6 +98,8 @@ def main():
     env=dict(os.environ, NCCL_SOCKET_IFNAME=a.iface, GLOO_SOCKET_IFNAME=a.iface)
     env.setdefault('VLLM_ENGINE_READY_TIMEOUT_S','3600')
     env.setdefault('NCCL_DEBUG','WARN')
+    env['KIMI_SM80_MQA_CTAS_PER_SM']=str(a.mqa_ctas_per_sm)
+    env['KIMI_SM80_MLA_SPLITS']=str(a.mla_splits)
     os.execvpe(cmd[0],cmd,env)
 
 if __name__=='__main__': main()

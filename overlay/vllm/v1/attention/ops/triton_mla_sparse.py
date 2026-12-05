@@ -7,9 +7,12 @@ RoPE MLA (`dim_qk = kv_lora_rank + qk_rope_head_dim`, e.g. 576 = 512 + 64)
 and NoPE MLA (`qk_rope_head_dim = 0`, e.g. 512).
 """
 
+import os
+
 import torch
 
 import vllm.envs as envs
+from vllm.platforms import current_platform
 from vllm.triton_utils import LOG2E, LOGE2, tl, triton
 from vllm.utils.platform_utils import num_compute_units
 
@@ -294,6 +297,14 @@ def _select_num_kv_splits(
 ) -> int:
     if envs.VLLM_BATCH_INVARIANT or index_topk <= 256 or num_tokens == 0:
         return 1
+    # A single query at TP8/16 uses few head tiles; test increased split-KV
+    # occupancy against the reduction and workspace overhead.
+    if current_platform.is_cuda() and current_platform.is_device_capability(80):
+        requested = int(os.environ.get("KIMI_SM80_MLA_SPLITS", "0"))
+        if requested not in (0, 1, 2, 4, 8, 16, 32):
+            raise ValueError("invalid KIMI_SM80_MLA_SPLITS")
+        if requested:
+            return min(requested, triton.next_power_of_2(triton.cdiv(index_topk, 32)))
     sm_count = max(1, num_compute_units(device_index))
     base_ctas = num_tokens * triton.cdiv(num_heads, block_h)
     max_splits = min(8, triton.cdiv(index_topk, 256))

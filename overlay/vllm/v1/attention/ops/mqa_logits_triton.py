@@ -11,6 +11,8 @@ FP8 E4M3FN bytes are decoded via integer bit manipulation to BF16 and reduced
 with BF16 tensor cores (`tl.dot(..., out_dtype=tl.float32)`).
 """
 
+import os
+
 import torch
 
 from vllm.platforms import current_platform
@@ -27,7 +29,12 @@ def _compute_mqa_splits(num_rows: int, num_tiles: int, device_index: int | None)
     if num_rows <= 0 or num_tiles <= 0:
         return 1
     sm_count = max(1, num_compute_units(device_index))
-    target_ctas = 8 * sm_count
+    multiplier = 8
+    if current_platform.is_cuda() and current_platform.is_device_capability(80):
+        multiplier = int(os.environ.get("KIMI_SM80_MQA_CTAS_PER_SM", "8"))
+        if multiplier not in (2, 4, 6, 8, 12, 16):
+            raise ValueError("invalid KIMI_SM80_MQA_CTAS_PER_SM")
+    target_ctas = multiplier * sm_count
     if num_rows >= target_ctas:
         # Amortize Q decode across multiple key tiles when rows already fill SMs.
         splits = triton.cdiv(num_tiles, 8)
@@ -123,7 +130,7 @@ def _fp8_mqa_logits_kernel(
         # [BLOCK_H, BLOCK_D] @ [BLOCK_D, BLOCK_N] -> [BLOCK_H, BLOCK_N]
         dot = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32)
         weighted = tl.sum(tl.maximum(dot, 0.0) * w[:, None], axis=0)
-        scores = tl.where(valid_col, weighted * k_scale, float("-inf"))
+        scores = tl.where(valid_k, weighted * k_scale, float("-inf"))
         tl.store(
             out_ptr + row * stride_om + col_offs,
             scores,
@@ -340,7 +347,7 @@ def _fp8_paged_mqa_logits_kernel(
 
         dot = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32)
         weighted = tl.sum(tl.maximum(dot, 0.0) * w[:, None], axis=0)
-        scores = tl.where(valid_pos, weighted * k_scale, float("-inf"))
+        scores = tl.where(valid_k, weighted * k_scale, float("-inf"))
         tl.store(
             out_ptr + row * stride_om + pos,
             scores,

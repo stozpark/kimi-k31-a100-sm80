@@ -50,6 +50,21 @@
       "path": "vllm/models/kimi_k3/nvidia/ops/dsa_indexer.py",
       "base_blob": "6b1614c1a8853b741738588fe9486052787c2719",
       "origin": "Kimi-specific SM80 E4M3 software codec; retains upstream FP8 key format and query-scale folding"
+    },
+    {
+      "path": "vllm/model_executor/layers/mamba/ops/causal_conv1d.py",
+      "base_blob": "bec2b97c9a462643bb77917d7925e28baa1c2d59",
+      "origin": "PR #50021 NVIDIA KDA/causal conv/state-copy bounds, relevant hunks rebased onto pinned main; 2 hunks; CUDA runtime untested"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/ops/third_party/kda/fused_recurrent.py",
+      "base_blob": "e65c95670d62cbd54457db6915eacb249a5594be",
+      "origin": "PR #50021 NVIDIA KDA/causal conv/state-copy bounds, relevant hunks rebased onto pinned main; 3 hunks; CUDA runtime untested"
+    },
+    {
+      "path": "vllm/v1/worker/mamba_utils.py",
+      "base_blob": "f446ab0ddc4543e48bbf24d89d6db75ee53aa8c5",
+      "origin": "PR #50021 NVIDIA KDA/causal conv/state-copy bounds, relevant hunks rebased onto pinned main; 4 hunks; CUDA runtime untested"
     }
   ]
 }

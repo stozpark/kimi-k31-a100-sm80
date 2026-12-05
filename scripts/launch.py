@@ -89,6 +89,9 @@ def main():
     except ValueError as e: p.error(str(e))
     print(shlex.join(cmd), flush=True)
     if not a.run: return
+    from verify_runtime import check_overlay, check_gpu
+    check_overlay()
+    check_gpu()
     if not a.iface: p.error("--iface required for actual run")
     if not pathlib.Path('/sys/class/net', a.iface).exists(): p.error("network interface not present")
     if not pathlib.Path(a.model, 'config.json').is_file(): p.error("local checkpoint missing")

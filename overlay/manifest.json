@@ -65,6 +65,11 @@
       "path": "vllm/v1/worker/mamba_utils.py",
       "base_blob": "f446ab0ddc4543e48bbf24d89d6db75ee53aa8c5",
       "origin": "PR #50021 NVIDIA KDA/causal conv/state-copy bounds, relevant hunks rebased onto pinned main; 4 hunks; CUDA runtime untested"
+    },
+    {
+      "path": "tests/v1/attention/test_triton_mla_sparse.py",
+      "base_blob": null,
+      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 regression tests; not run locally"
     }
   ]
 }

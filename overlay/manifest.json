@@ -1,0 +1,55 @@
+{
+  "upstream_repo": "vllm-project/vllm",
+  "upstream_commit": "a6e87997b5ae45214ec82fc8809ea1ed859579a3",
+  "pr68633_head": "3470b0db1820f699960d1376223602739a0f4ac3",
+  "rebase_notes": [
+    "Decode fallback rebased to decode_width (post-PR DCP local width)."
+  ],
+  "files": [
+    {
+      "path": "vllm/model_executor/layers/sparse_attn_indexer.py",
+      "base_blob": "1fb164691e9c9f0e7f185c0566ac9884d77a7b34",
+      "origin": "PR #68633 exact hunks rebased onto pinned main; decode_width and CUDA/DCP guards"
+    },
+    {
+      "path": "vllm/platforms/cuda.py",
+      "base_blob": "1fd6748d7cc45a17292492c8258bdece1ce44ccd",
+      "origin": "PR #68633 exact hunks rebased onto pinned main; unchanged PR hunks"
+    },
+    {
+      "path": "vllm/v1/attention/backends/mla/indexer.py",
+      "base_blob": "271fc9d2e69b399e66a9accdb7d9c9e117903394",
+      "origin": "PR #68633 exact hunks rebased onto pinned main; unchanged PR hunks"
+    },
+    {
+      "path": "vllm/v1/attention/backends/mla/triton_mla_sparse.py",
+      "base_blob": null,
+      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob 0609398bd3fed64081aab776caf1d4d5008b6f1a"
+    },
+    {
+      "path": "vllm/v1/attention/backends/registry.py",
+      "base_blob": "73bb6e6c248d606e4ac869d599dee631d1664571",
+      "origin": "PR #68633 exact hunks rebased onto pinned main; unchanged PR hunks"
+    },
+    {
+      "path": "vllm/v1/attention/ops/common.py",
+      "base_blob": "1fc7caa53ab183fc57c12515cf1d27c446caf1dd",
+      "origin": "PR #68633 exact hunks rebased onto pinned main; unchanged PR hunks"
+    },
+    {
+      "path": "vllm/v1/attention/ops/mqa_logits_triton.py",
+      "base_blob": null,
+      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob 689286442def9356ed15037a3872eb8f77de10ff"
+    },
+    {
+      "path": "vllm/v1/attention/ops/triton_mla_sparse.py",
+      "base_blob": null,
+      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob a04e51315d7a5641571ae9ba5e046a18710be0d6"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/ops/dsa_indexer.py",
+      "base_blob": "6b1614c1a8853b741738588fe9486052787c2719",
+      "origin": "Kimi-specific SM80 E4M3 software codec; retains upstream FP8 key format and query-scale folding"
+    }
+  ]
+}

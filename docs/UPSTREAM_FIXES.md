@@ -33,3 +33,17 @@ This checkout, rather than an unspecified nightly image, is the overlay input.
 2. Run upstream Triton sparse MLA/indexer unit tests, add Kimi packed-cache and FP8 byte parity. Test actual 64-token page layout, strided blocks, ragged next_n, causal masks, ties and invalid indices, BF16 MLA rank 512 and actual NoPE geometry. No changes to cache dtype via monkey patch.
 3. Check MXFP4 routed expert dispatch with SiTU; Marlin support is not established merely by SM80 support. Verify sample routed layers against FP32 reference. Validate KDA/recurrent-state parity, attnres, model loader, PP and TP divisibility.
 4. Run deterministic and sampled coding, long context, tool calling on C1 before ranking speed. Then graph, TP16 PP2, draft tokens 3/4/5/7, overlap and fused MoE/draft paths. Log actual acceptance length and full step latency; never claim speedup from unrelated hardware.
+
+## Additional implemented changes
+- #50021 (open): backported NVIDIA KDA accepted-token bounds, causal-conv
+  history bounds (rebased PDL naming), and Mamba state-copy bounds only.
+  Other model/ROCm paths were deliberately excluded. GPU regression pending.
+- #65059 (merged): SM80 router PDL graph overhead fix is inherited from main.
+- #69717: die-local VR200 optimization is not an A100 feature. Its separate
+  overlap extension is a candidate only.
+- Bounded SM80 tuning: MQA CTA multiplier 2/4/6/8/12/16 and sparse MLA split
+  count 0/1/2/4/8/16/32. Invalid physical page scores are masked to -inf.
+  Default policy preserves the PR heuristics. Do not infer whole-model speed
+  gains from synthetic kernel timings.
+- Exact source overlay build/runtime verification and Kimi-specific kernel
+  parity sweep are now provided; neither has passed a physical A100 run yet.

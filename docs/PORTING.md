@@ -1,7 +1,7 @@
 # Porting gates and performance priorities
 
 ## P0: exact upstream
-Record the official image digest and actual upstream revision from image provenance. Do not substitute unrelated vLLM versions. Inventory Kimi model dispatch, DSA packed caches, KDA recurrent state, latent-expert MoE and DSpark. The connected upstream GitHub directory listing did not expose K3.1 implementation paths during this session; the published day-0 documentation does. This discrepancy prevents a source-pinned, reviewed production patch. Use the official image itself or the matching source checkout as authoritative. CUDA 13 only, target SM80; verify actual kernel launch, ABI, and runtime.
+Record the official image digest and actual upstream revision from image provenance. Do not substitute unrelated vLLM versions. Inventory Kimi model dispatch, DSA packed caches, KDA recurrent state, latent-expert MoE and DSpark. The overlay now targets exact vLLM main a6e87997b5ae45214ec82fc8809ea1ed859579a3. Build and verify its source hashes; do not apply the overlay to another revision or pretend that a source review certifies GPU execution. CUDA 13 only, target SM80; verify actual kernel launch, ABI, and runtime.
 
 ## P1: correctness
 | Component | Required tests |
@@ -25,4 +25,4 @@ Small tensors first, then checkpoint layers, then full model. Preserve target MX
 7. DCP and EP only if supported; compare C1 vs C4/8/16 separately. Blackwell NVLink mailbox/CuTe kernels cannot be assumed portable.
 
 ## Status
-Initial harness only. No reviewed Kimi-specific SM80 patch, no GPU kernel compilation, no service or accuracy benchmark. New repository now exists; branch preserves main. Host tests are independent of target runtime. See README for reproducibility and private reporting.
+Experimental SM80 sparse MLA, MQA, Kimi FP8 codec, and NVIDIA KDA state bounds are in the overlay. CUDA 13 build and standalone A100 regression/sweep are scripted. No GPU compilation, service or accuracy benchmark has been run in the authoring environment. The branch preserves main. See README for reproducibility and private reporting.

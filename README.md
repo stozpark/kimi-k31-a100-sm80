@@ -1,6 +1,6 @@
 # Kimi K3.1 Pro / A100 SM80 / CUDA 13
 
-**Experimental bring-up and latency measurement harness; not a completed SM80 port.**
+**Experimental source-pinned SM80 port with build, kernel checks and latency tuning. Not GPU-certified.**
 
 Target: moonshotai/Kimi-K3.1-Pro, original compressed MXFP4 weights, 3 or 4 nodes of 8 A100 80GB GPUs, CUDA 13.x only. Text-first for coding agents. Primary metric: single-request decode tok/s, with quality and long-context parity gates. 50 and 100 tok/s are engineering targets, not predictions.
 
@@ -10,13 +10,42 @@ Target: moonshotai/Kimi-K3.1-Pro, original compressed MXFP4 weights, 3 or 4 node
 - [DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark): verify the draft configuration and PP support from the pinned source; do not assume arbitrary TP works.
 - [DeepSeek V4.1 SM80 attention](https://docs.vllm.ai/en/latest/api/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/attention/) and [indexer](https://docs.vllm.ai/en/latest/api/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer/) are references only. Packed KV layouts and attention semantics differ.
 
-## Runtime and checkpoint
-On a dedicated Docker node:
+## Build the patched CUDA 13 image
+From the project root on a Docker build host:
 ~~~bash
-IMAGE=$(bash scripts/resolve_image.sh)
-printf '%s\n' "$IMAGE" > image.lock
+bash scripts/prepare_upstream.sh /path/to/vllm-src
+bash scripts/build_sm80.sh /path/to/vllm-src kimi-k31-sm80:cu13
 ~~~
-Pull the same immutable digest on all nodes. CUDA 13-capable driver (R580+ subject to exact image requirements) is required. No CUDA 12.9 fallback. For Apptainer/Singularity, import the digest to a SIF and compare the SIF hash on every node. The CUDA version check alone does not prove SM80 kernel support.
+The first command downloads the exact pinned vLLM source and checks base blob
+hashes before writing the overlay. The second builds the upstream Dockerfile
+(CUDA 13.2.1 default, SM80 target) and verifies the installed overlay bytes.
+The official unpatched image is **not** the serving image. `resolve_image.sh`
+is for comparing an official image only. Distribute the same local image via
+docker save/load or push to an authorized registry and pin the registry digest.
+For Apptainer/Singularity, use an identical SIF hash on each node. Check the
+driver against the actual CUDA image; no CUDA 12.9 fallback. No successful
+Docker build has been demonstrated in this authoring environment.
+
+## Physical A100 checks
+Mount this repository at the same path inside the patched image and run:
+~~~bash
+python scripts/verify_runtime.py --gpu
+python tests/gpu_sm80.py --out reports/kernel-sweep.json
+~~~
+This checks Kimi FP8 index Q/K quantization, strided 64-token packed pages,
+paged/non-paged MQA, invalid page masking, top-k selection and sparse MLA.
+It sweeps context 4K/32K/128K, 1/4/8 rows, and 6/12 MLA heads. The results
+are synthetic kernel latencies, not model TPOT. In the patched upstream
+checkout with test dependencies installed, the vendored #68633 regressions
+can additionally be run with:
+~~~bash
+python -m pytest tests/v1/attention/test_triton_mla_sparse.py -k "not fused_q"
+~~~
+The DeepSeek-V3.2-only fused Q tests are excluded because that separate
+model-specific patch is deliberately not in this overlay. Run these tests
+before attempting full model serving; any failure blocks qualification.
+
+## Checkpoint
 
 Review model license and remote code. Pin model and draft revisions with HfApi().model_info(repo).sha, then use hf download --revision. No automatic checkpoint download. Allow ~1.56 TB weight storage plus loader/repacking headroom. Run the following inside the selected runtime on each node, with GPUs and private network available:
 ~~~bash
@@ -42,14 +71,14 @@ Measure 1,2,3,4 nodes; use private cluster interface and unique rendezvous ports
 | 3n-tp24-pp1 | experimental, non-spec only |
 | 4n-tp32-pp1 | experimental, non-spec only |
 
-Start eager, no spec, no prefix caching:
+Start eager, no spec, no prefix caching, explicit BF16 latent KV and Triton sparse MLA:
 ~~~bash
 python scripts/launch.py --layout 3n-tp8-pp3 --rank "$RANK" --head "$HEAD" --iface "$IFACE" --model "$MODEL" --text-only
 # Add --run after exact-source and kernel review.
 ~~~
 Run on every participating node with same args except rank. No automatic remote execution. Use your scheduler. API defaults to loopback. Non-loopback requires VLLM_API_KEY and a private firewall. Never expose distributed control ports. Review trust-remote-code. No offloading or global architecture-guard bypass.
 
-After parity, compare --moe marlin only if the exact Kimi latent MoE/SiTU format is supported, --graph decode, --ep, --prefix, and --spec 3|4|5|7 --draft "$DRAFT" --experimental-spec-pp. TP24/32 explicitly gated and excluded from speculative candidates. See docs/PORTING.md.
+Marlin is an explicit candidate default: validate MXFP4/SiTU and activation QDQ. Compare --moe auto if necessary; do not silently change precision. After eager parity, compare --graph decode, --mqa-ctas-per-sm 2|4|6|8|12|16, --mla-splits 0|1|2|4|8|16|32, --ep, --prefix, and --spec 3|4|5|7 --draft "$DRAFT" --experimental-spec-pp. TP24/32 explicitly gated and excluded from speculative candidates. See docs/PORTING.md.
 
 ## Benchmark
 ~~~bash
@@ -61,7 +90,7 @@ Use unique labels for image/source/model revision and flags; benchmark after war
 ## Host tests
 ~~~bash
 python -m unittest discover -s tests -v
-python -m compileall -q scripts tests
-bash -n scripts/resolve_image.sh
+python -m compileall -q scripts tests overlay
+for f in scripts/*.sh; do bash -n "$f"; done
 ~~~
-No physical A100, CUDA image, or target checkpoint is accessible to the authoring environment. No production SM80 model patch, CUDA kernel build, GPU parity, or measured throughput yet.
+No physical A100 or target checkpoint is accessible to the authoring environment. The experimental kernel overlay and build/test scripts exist; CUDA kernel compilation, complete checkpoint loading, full-model parity and measured throughput remain unverified.

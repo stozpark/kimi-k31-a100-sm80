@@ -288,6 +288,44 @@ def _triton_mla_sparse_reduce_kernel(
         tl.store(lse_ptr + cur_q * stride_lse_tok + cur_h, lse)
 
 
+
+@triton.jit
+def _sm80_mla_reduce_vector(
+    partial_out, partial_lse, out, lse,
+    stride_po_tok: tl.int64, stride_po_head: tl.int64,
+    stride_po_split: tl.int64, stride_pl_tok: tl.int64,
+    stride_pl_head: tl.int64, stride_out_tok: tl.int64,
+    stride_out_head: tl.int64, stride_lse_tok: tl.int64,
+    NUM_KV_SPLITS: tl.constexpr, KV_LORA_RANK: tl.constexpr,
+    RETURN_LSE: tl.constexpr, LOGE2: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    # At C1 TP16 the original one-CTA-per-head merge has only 6 CTAs.
+    q = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    tile = tl.program_id(2)
+    s = tl.arange(0, NUM_KV_SPLITS)
+    d = tile * BLOCK_D + tl.arange(0, BLOCK_D)
+    scores = tl.load(partial_lse + q*stride_pl_tok + h*stride_pl_head + s)
+    valid = scores > float("-inf")
+    maximum = tl.max(scores, axis=0)
+    safe_max = tl.where(maximum > float("-inf"), maximum, 0.0)
+    w = tl.where(valid, tl.exp2(scores-safe_max), 0.0)
+    denominator = tl.sum(w, axis=0)
+    safe_denominator = tl.where(denominator > 0.0, denominator, 1.0)
+    part = tl.load(partial_out + q*stride_po_tok + h*stride_po_head
+                   + s[:,None]*stride_po_split + d[None,:],
+                   d[None,:] < KV_LORA_RANK, other=0.0)
+    result = tl.sum(tl.where(valid[:,None], part*w[:,None], 0.0), axis=0)
+    tl.store(out+q*stride_out_tok+h*stride_out_head+d,
+             result/safe_denominator, d<KV_LORA_RANK)
+    if RETURN_LSE:
+        if tile == 0:
+            logsum = tl.where(denominator > 0.0,
+                             (safe_max+tl.log2(safe_denominator))*LOGE2,
+                             float("-inf"))
+            tl.store(lse+q*stride_lse_tok+h,logsum)
+
 def _select_num_kv_splits(
     num_tokens: int,
     num_heads: int,
@@ -455,7 +493,17 @@ def triton_mla_sparse_fwd(
         num_warps=4,
         num_stages=1,
     )
-    _triton_mla_sparse_reduce_kernel[(num_tokens, num_heads)](
+    vector_reduce = (
+        not envs.VLLM_BATCH_INVARIANT
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(80)
+        and os.environ.get("KIMI_SM80_MLA_VECTOR_REDUCE") == "1"
+        and 2 <= splits <= 32
+    )
+    reduce_kernel = _sm80_mla_reduce_vector if vector_reduce else _triton_mla_sparse_reduce_kernel
+    grid = (num_tokens, num_heads, triton.cdiv(kv_lora_rank, 128)) if vector_reduce else (num_tokens, num_heads)
+    extra = {"BLOCK_D": 128} if vector_reduce else {}
+    reduce_kernel[grid](
         partial_out,
         partial_lse,
         out,
@@ -473,5 +521,6 @@ def triton_mla_sparse_fwd(
         RETURN_LSE=return_lse,
         LOGE2=LOGE2,
         num_warps=4,
+        **extra,
     )
     return out, lse

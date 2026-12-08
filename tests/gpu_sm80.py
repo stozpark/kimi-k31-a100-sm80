@@ -95,6 +95,11 @@ def mqa_sweep(context,rows):
     invalid=table.clone(); invalid[0,0]=-1
     bad=fp8_paged_mqa_logits_triton(q,cache,w,lengths,invalid,context)
     assert torch.isneginf(bad[:,:b]).all().item()
+    invalid_req=torch.full((rows,),table.shape[0],device="cuda",dtype=torch.int32)
+    invalid_req[0]=-1
+    bad=fp8_paged_mqa_logits_triton(q,cache,w,lengths,table,context,indices=invalid_req)
+    for i in range(rows):
+        assert torch.isneginf(bad[i,:context-rows+1+i]).all().item()
     return result
 
 def mla_sweep(heads,rows,context):
@@ -110,12 +115,20 @@ def mla_sweep(heads,rows,context):
     score=score.masked_fill(~valid[:,None,:],float("-inf"))
     expected=torch.einsum("rhk,rkd->rhd",score.softmax(-1),gather)
     result=[]
-    for split in (1,2,4,8,16,32):
-        fn=lambda:triton_mla_sparse_fwd(q,kv,ids,sm_scale=1/math.sqrt(d),return_lse=True,num_kv_splits=split)
-        out,lse=fn()
-        torch.testing.assert_close(out.float(),expected,rtol=3e-2,atol=1.2e-2)
-        torch.testing.assert_close(lse,score.logsumexp(-1),rtol=5e-3,atol=5e-3)
-        result.append(dict(op="mla",context=context,heads=heads,rows=rows,splits=split,median_us=latency(fn)))
+    try:
+        for split in (1,2,4,8,16,32):
+            for vec in ((0,1) if split>1 else (0,)):
+                os.environ["KIMI_SM80_MLA_VECTOR_REDUCE"]=str(vec)
+                fn=lambda:triton_mla_sparse_fwd(q,kv,ids,sm_scale=1/math.sqrt(d),return_lse=True,num_kv_splits=split)
+                out,lse=fn()
+                torch.testing.assert_close(out.float(),expected,rtol=3e-2,atol=1.2e-2)
+                torch.testing.assert_close(lse,score.logsumexp(-1),rtol=5e-3,atol=5e-3)
+                result.append(dict(op="mla",context=context,heads=heads,rows=rows,splits=split,vector_reduce=vec,median_us=latency(fn)))
+                empty_ids=torch.full_like(ids,-1)
+                empty,empty_lse=triton_mla_sparse_fwd(q,kv,empty_ids,sm_scale=1/math.sqrt(d),return_lse=True,num_kv_splits=split)
+                assert (empty==0).all().item() and torch.isneginf(empty_lse).all().item()
+    finally:
+        os.environ.pop("KIMI_SM80_MLA_VECTOR_REDUCE",None)
     return result
 
 def main():

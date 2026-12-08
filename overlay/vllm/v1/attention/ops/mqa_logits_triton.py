@@ -215,7 +215,7 @@ def fp8_mqa_logits_triton(
 
 
 @triton.jit(
-    do_not_specialize=["max_model_len", "max_blocks", "num_blocks", "num_splits"]
+    do_not_specialize=["max_model_len", "max_blocks", "num_blocks", "num_splits", "num_table_rows"]
 )
 def _fp8_paged_mqa_logits_kernel(
     q_ptr,  # [B * next_n, H, D] uint8 (EMULATE_FP8) or fp8
@@ -239,6 +239,7 @@ def _fp8_paged_mqa_logits_kernel(
     max_blocks,
     num_blocks,
     num_splits,
+    num_table_rows,
     BLOCK_SIZE: tl.constexpr,
     NEXT_N: tl.constexpr,
     NUM_HEADS: tl.constexpr,
@@ -257,8 +258,6 @@ def _fp8_paged_mqa_logits_kernel(
     n = row % NEXT_N
     if HAS_INDICES:
         req_idx = tl.load(indices_ptr + row).to(tl.int64)
-        if req_idx < 0:
-            return
     else:
         req_idx = b
 
@@ -271,6 +270,14 @@ def _fp8_paged_mqa_logits_kernel(
     seq_len = tl.minimum(tl.maximum(seq_len, 0), max_model_len)
     row_tiles = tl.cdiv(seq_len, BLOCK_N)
     if split >= row_tiles:
+        return
+    # Invalid request rows are never dereferenced; define live scores for top-k.
+    if req_idx < 0 or req_idx >= num_table_rows:
+        offs_n = tl.arange(0, BLOCK_N)
+        for tile_id in range(split, row_tiles, num_splits):
+            pos = tile_id * BLOCK_N + offs_n
+            tl.store(out_ptr + row * stride_om + pos, float("-inf"),
+                     mask=pos < max_model_len)
         return
 
     offs_h = tl.arange(0, BLOCK_H)
@@ -410,6 +417,11 @@ def fp8_paged_mqa_logits_triton(
     assert weights.shape == (num_rows, num_heads)
     assert block_tables.ndim == 2
     max_blocks = block_tables.shape[1]
+    if indices is not None:
+        assert indices.numel() == num_rows and indices.dtype in (torch.int32,torch.int64)
+        indices = indices.reshape(-1).contiguous()
+    else:
+        assert block_tables.shape[0] >= batch_size
 
     if context_lens.ndim == 2:
         assert context_lens.shape == (batch_size, next_n), (
@@ -468,6 +480,7 @@ def fp8_paged_mqa_logits_triton(
         max_blocks,
         num_blocks,
         num_splits,
+        block_tables.shape[0],
         BLOCK_SIZE=block_size,
         NEXT_N=next_n,
         NUM_HEADS=num_heads,

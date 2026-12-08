@@ -39,12 +39,12 @@
     {
       "path": "vllm/v1/attention/ops/mqa_logits_triton.py",
       "base_blob": null,
-      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob 689286442def9356ed15037a3872eb8f77de10ff; local bounded SM80 launch tuning; invalid physical pages masked to -inf"
+      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob 689286442def9356ed15037a3872eb8f77de10ff; local bounded SM80 launch tuning; invalid physical pages masked to -inf; bounds-check logical request index and mask invalid rows"
     },
     {
       "path": "vllm/v1/attention/ops/triton_mla_sparse.py",
       "base_blob": null,
-      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob a04e51315d7a5641571ae9ba5e046a18710be0d6; local bounded SM80 launch tuning"
+      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob a04e51315d7a5641571ae9ba5e046a18710be0d6; local bounded SM80 launch tuning; opt-in vectorized split reduction across dimension tiles; masked-row parity test"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/dsa_indexer.py",

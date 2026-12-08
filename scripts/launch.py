@@ -111,6 +111,7 @@ def parser():
         p.add_argument("--"+flag, action="store_true")
     p.add_argument("--iface", help="verified private network interface")
     p.add_argument("--mqa-ctas-per-sm", type=int, choices=[2,4,6,8,12,16], default=8)
+    p.add_argument("--mla-vector-reduce",action="store_true",help="opt-in vectorized split merge after parity")
     p.add_argument("--mla-splits", type=int, choices=[0,1,2,4,8,16,32], default=0, help="0 uses stock heuristic")
     return p
 
@@ -134,6 +135,7 @@ def main():
     env.setdefault('NCCL_DEBUG','WARN')
     env['KIMI_SM80_MQA_CTAS_PER_SM']=str(a.mqa_ctas_per_sm)
     env['KIMI_SM80_MLA_SPLITS']=str(a.mla_splits)
+    env['KIMI_SM80_MLA_VECTOR_REDUCE']='1' if a.mla_vector_reduce else '0'
     env['KIMI_SM80_NATIVE_KDA']='1' if a.native_kda else '0'
     env['KIMI_SM80_FUSED_MARKOV']='1' if a.fused_markov else '0'
     env['KIMI_SM80_PACK_DSA']='1' if a.pack_dsa else '0'

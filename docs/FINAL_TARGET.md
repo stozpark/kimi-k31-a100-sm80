@@ -1,5 +1,7 @@
 # SM80 final performance candidate (2026-12-08)
 
+**Latest source audit:** [KERNEL_REVIEW.md](KERNEL_REVIEW.md) describes the additional kernel bounds, upstream backports, CuTe and sparse-reduction candidates, and validation commands. Run `python scripts/host_check.py` before rebuilding.
+
 ## Contract
 Keep the previous working branch unchanged. This branch extends the pinned
 vLLM source rather than silently upgrading to the moving main.

@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""CPU-only syntax, manifest and harness check. Does not compile CUDA/Triton."""
+import ast
+from pathlib import Path
+import subprocess
+import sys
+
+def main():
+    root=Path(__file__).resolve().parents[1]
+    count=0
+    for name in ("scripts","tests","overlay"):
+        for path in sorted((root/name).rglob("*.py")):
+            ast.parse(path.read_bytes(),filename=str(path))
+            count+=1
+    for path in sorted((root/"scripts").glob("*.sh")):
+        subprocess.run(["bash","-n",str(path)],check=True)
+    subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_harness.py","-v"],cwd=root,check=True)
+    print(f"Host checks passed ({count} Python files). CUDA build/runtime still unverified.")
+
+if __name__=="__main__":
+    main()

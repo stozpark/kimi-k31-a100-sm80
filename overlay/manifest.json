@@ -200,6 +200,16 @@
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_skinny_plan.py",
       "base_blob": null,
       "origin": "Local measured-only dispatcher using #64636 SM80-compatible CuTe kernel, runtime fingerprints and warmup; GPU parity pending"
+    },
+    {
+      "path": "vllm/model_executor/layers/fused_moe/experts/sm80_mxfp4_fused.py",
+      "base_blob": null,
+      "origin": "Local SM80 MXFP4 direct Marlin layout fused W13+SiTU+software MXFP8 QDQ and grouped W2+router+reduce; experimental, no new weight copy"
+    },
+    {
+      "path": "vllm/model_executor/layers/fused_moe/experts/marlin_moe.py",
+      "base_blob": "cb5d8d29819137e4d1d21e8b31c3fef476b98c3c",
+      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks"
     }
   ]
 }

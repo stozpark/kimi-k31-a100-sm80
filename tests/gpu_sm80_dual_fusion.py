@@ -30,6 +30,8 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_upd
 from vllm.models.kimi_k3.nvidia.ops.sm80_kda_verify import try_sm80_kda_verify
 from vllm.models.kimi_k3.nvidia.ops.third_party.kda import fused_recurrent_kda
 from vllm.scalar_type import scalar_types
+from vllm.model_executor.layers.quantization.utils.marlin_utils import get_marlin_workspace
+from vllm.models.kimi_k3.nvidia.ops.sm80_fusion_plan import fingerprint
 
 DEV="cuda"
 BF=torch.bfloat16
@@ -39,8 +41,9 @@ def graph_us(fns):
         fn()
     torch.cuda.synchronize()
     graph=torch.cuda.CUDAGraph()
+    unroll=max(1,min(8,64//len(fns)))
     with torch.cuda.graph(graph):
-        for _ in range(8):
+        for _ in range(unroll):
             for fn in fns:
                 fn()
     for _ in range(5):
@@ -54,7 +57,7 @@ def graph_us(fns):
             graph.replay()
         end.record()
         end.synchronize()
-        samples.append(start.elapsed_time(end)*1000/(80*len(fns)))
+        samples.append(start.elapsed_time(end)*1000/(10*unroll*len(fns)))
     return statistics.median(samples)
 
 def unpack(raw,s):
@@ -130,25 +133,45 @@ def moe_case(k,n,m,qdq,configs):
         apply_moe_activation(activation,output,input,activation_config=config,**kw)
         if qdq:
             mxfp8_e4m3_quant_dequant(output,out=output)
-    def stock(ids,emap=None):
-        return fused_marlin_moe(x,w1,w2,None,None,p1,p2,scores,ids,
-                scalar_types.float4_e2m1f.id,global_num_experts=e if emap is None else emap.numel(),
-                activation=MoEActivation.SITU,activation_func=act,expert_map=emap)
-    def fast(ids,c,emap=None):
+    workspace=get_marlin_workspace(x.device)
+    def stock(ids,emap=None,weights=None):
+        a,b,c,d=(w1,w2,p1,p2) if weights is None else weights
+        return fused_marlin_moe(x,a,b,None,None,c,d,scores,ids,
+                scalar_types.float4_e2m1f.id,global_num_experts=a.shape[0] if emap is None else emap.numel(),
+                activation=MoEActivation.SITU,activation_func=act,expert_map=emap,workspace=workspace)
+    def fast(ids,c,emap=None,weights=None):
+        wv=(w1,w2,p1,p2) if weights is None else weights
         out=torch.empty_like(x)
-        assert try_fused_mxfp4(x,w1,w2,p1,p2,ids,scores,emap,out,beta,linear,qdq,config=c)
+        assert try_fused_mxfp4(x,*wv,ids,scores,emap,out,beta,linear,qdq,config=c)
         return out
     refs=[(ids_list[0],None),(ep_ids,emap)]
     truth=[moe_ref(x,raw1,raw2,s1,s2,ids,scores,mp,beta,linear,qdq) for ids,mp in refs]
     stock_out=[stock(ids,mp) for ids,mp in refs]
     for a,b in zip(stock_out,truth):
         close_moe(a,b)
+    # Rotate over disjoint packed weight allocations. Reusing only the
+    # 64 small synthetic experts can fit entirely inside A100's 40MB L2.
+    # Guarantee >=96 MiB of unique selected weight bytes even in the EP arm.
+    bytes_per_expert=sum(w[0].numel()*w.element_size() for w in (w1,w2,p1,p2))
+    bank_local=set(int(v) for ids in ids_list for v in ids[:,::2].flatten().tolist())
+    banks=max(1,math.ceil(96*2**20/(len(bank_local)*bytes_per_expert)))
+    # Separate allocations, not a larger fake expert table: otherwise the
+    # cold benchmark changes Marlin's alignment workload/global expert count.
+    wsets=[(w1,w2,p1,p2)]
+    for _ in range(banks-1):
+        wsets.append((w1.clone(),w2.clone(),
+                     p1.view(torch.uint8).clone().view(p1.dtype),
+                     p2.view(torch.uint8).clone().view(p2.dtype)))
     ep_list=[ids.clone() for ids in ids_list]
     for ids in ep_list:
         ids[:,1::2]+=e
-    arms=[("tp",ids_list,None),("ep",ep_list,emap)]
-    baseline={mode:graph_us([lambda ids=ids,mp=mp:stock(ids,mp) for ids in rows])
-              for mode,rows,mp in arms}
+    arms=[("tp",[ids_list[0]],None,ids_list),
+          ("ep",[ep_ids],emap,ep_list)]
+    baseline={}
+    for mode,hot,mp,cold in arms:
+        baseline[mode]=(graph_us([lambda ids=ids,mp=mp:stock(ids,mp) for ids in hot]),
+            graph_us([lambda ids=ids,mp=mp,ws=ws:stock(ids,mp,ws)
+                      for ws in wsets for ids in cold]))
     records=[]
     for c in configs:
         if k%c[0] or n%c[0] or (qdq and c[0]<32):
@@ -157,10 +180,19 @@ def moe_case(k,n,m,qdq,configs):
         for (ids,mp),a,b in zip(refs,stock_out,truth):
             z=fast(ids,c,mp)
             errors.append(max(close_moe(z,a),close_moe(z,b)))
-        for mode,rows,mp in arms:
-            us=graph_us([lambda ids=ids,c=c,mp=mp:fast(ids,c,mp) for ids in rows])
+        for mode,hot,mp,cold in arms:
+            # Also check the final independent weight bank.
+            cold_ref=stock(cold[-1],mp,wsets[-1])
+            cold_out=fast(cold[-1],c,mp,wsets[-1])
+            errors.append(close_moe(cold_out,cold_ref))
+            hu=graph_us([lambda ids=ids,c=c,mp=mp:fast(ids,c,mp) for ids in hot])
+            cu=graph_us([lambda ids=ids,c=c,mp=mp,ws=ws:fast(ids,c,mp,ws)
+                         for ws in wsets for ids in cold])
+            bh,bc=baseline[mode]
             records.append(dict(op="moe",mode=mode,m=m,k=k,n=n,qdq=qdq,config=c,
-                                stock_us=baseline[mode],fast_us=us,speedup=baseline[mode]/us,
+                                stock_us=bc,fast_us=cu,speedup=min(bh/hu,bc/cu),
+                                stock_hot_us=bh,fast_hot_us=hu,hot_speedup=bh/hu,
+                                cold_speedup=bc/cu,cold_min_bytes=banks*len(bank_local)*bytes_per_expert,
                                 max_relative_error=max(errors)))
     return records
 
@@ -270,7 +302,7 @@ def main():
                               ['vector'] if a.quick else ['vector','serial'])
             print("KDA",h,w,r,layout,"passed",flush=True)
     output=Path(a.out);output.parent.mkdir(parents=True,exist_ok=True)
-    output.write_text(json.dumps(dict(status="component_checks_passed",
+    output.write_text(json.dumps(dict(schema=2,status="component_checks_passed",runtime=fingerprint(),
           gpu=torch.cuda.get_device_name(),cuda=torch.version.cuda,torch=torch.__version__,
           warning="Synthetic per-component CUDA graph times only; full-model parity and C1 TPOT required.",
           results=results),indent=2))

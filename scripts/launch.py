@@ -115,6 +115,7 @@ def parser():
         p.add_argument("--"+flag, action="store_true")
     p.add_argument("--iface", help="verified private network interface")
     p.add_argument("--mqa-ctas-per-sm", type=int, choices=[2,4,6,8,12,16], default=8)
+    p.add_argument("--fusion-plan",help="JSON plan from select_dual_fusion; same path on every rank")
     p.add_argument("--moe-tile-n",type=int,choices=[16,32,64],default=32)
     p.add_argument("--moe-tile-k",type=int,choices=[32,64,128],default=64)
     p.add_argument("--moe-route-group",type=int,choices=[1,2,4,8,16,32],default=2)
@@ -155,6 +156,12 @@ def main():
     env['KIMI_SM80_MOE_ROUTE_GROUP']=str(a.moe_route_group)
     env['KIMI_SM80_KDA_V_TILE']=str(a.kda_v_tile)
     env['KIMI_SM80_KDA_PREP']=a.kda_prep
+    env.pop('KIMI_SM80_FUSION_PLAN',None)
+    if a.fusion_plan:
+        plan=pathlib.Path(a.fusion_plan).resolve()
+        if not plan.is_file():
+            p.error("fusion plan missing")
+        env['KIMI_SM80_FUSION_PLAN']=str(plan)
     env['VLLM_PP_TRANSPORT']='nccl'
     if a.pp_layers:
         env['VLLM_PP_LAYER_PARTITION']=a.pp_layers

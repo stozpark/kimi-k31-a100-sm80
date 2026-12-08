@@ -43,12 +43,13 @@ def main():
     p.add_argument("--layout",choices=["SD","DS","both"],default="both")
     p.add_argument("--requests",type=int,nargs="+",default=[1,2])
     p.add_argument("--min-gain",type=float,default=1.05)
+    p.add_argument("--plan-out",type=Path,default=Path("reports/fusion-plan.json"))
     a=p.parse_args()
     if a.min_gain<1. or not all(1<=m<=8 for m in a.rows):
         p.error("require >=1 gain and rows 1..8")
     data=json.loads(a.report.read_text())
-    if data.get("status")!="component_checks_passed":
-        p.error("report is not a completed parity sweep")
+    if data.get("status")!="component_checks_passed" or data.get("schema")!=2 or not data.get("runtime"):
+        p.error("report is not a completed fingerprinted hot/cold parity sweep")
     k,n=map(int,a.moe_shape.lower().split("x"))
     qdq=[False,True] if a.qdq=="both" else [a.qdq=="on"]
     mr=[r for r in data["results"] if r.get("op")=="moe" and
@@ -61,14 +62,20 @@ def main():
     d=choose(kr,set(itertools.product(a.requests,layouts)),
              lambda r:(r["requests"],r["layout"]),
              lambda r:(r["v_tile"],r["prep_mode"]),a.min_gain)
+    plan=dict(schema=1,runtime=data["runtime"],moe=None,kda=None)
     flags=[]
     if m:
         bn,bk,rg=m["config"]
-        flags+=["--fused-moe","--moe-tile-n",str(bn),"--moe-tile-k",str(bk),
-                "--moe-route-group",str(rg)]
+        plan["moe"]=dict(shape=[k,n],rows=a.rows,qdq=qdq,mode=a.moe_mode,config=[bn,bk,rg])
+        flags+=["--fused-moe"]
     if d:
         bv,prep=d["config"]
-        flags+=["--fused-kda-verify","--kda-v-tile",str(bv),"--kda-prep",prep]
+        plan["kda"]=dict(heads=a.heads,width=a.width,requests=a.requests,layouts=layouts,config=[bv,prep])
+        flags+=["--fused-kda-verify"]
+    a.plan_out.parent.mkdir(parents=True,exist_ok=True)
+    a.plan_out.write_text(json.dumps(plan,indent=2)+"\n")
+    if flags:
+        flags+=["--fusion-plan",str(a.plan_out)]
     print(json.dumps(dict(moe=m,kda=d,launcher_args=flags,
                  shell=shlex.join(flags),warning="Component winner only; compare full-model C1 TPOT and quality."),indent=2))
 if __name__=="__main__":

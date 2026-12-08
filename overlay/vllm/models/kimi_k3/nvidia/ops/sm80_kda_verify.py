@@ -259,6 +259,14 @@ def try_sm80_kda_verify(x,weight,conv,raw_g,raw_beta,a_log,dt_bias,state,
     if not (out.shape==(1,t,h,d) and out.device==x.device and
             out.dtype==x.dtype and out.stride()[2:]==(d,1) and out.stride(1)>=h*d):
         return None
+    if v_tile is None and prep_mode is None:
+        from vllm.models.kimi_k3.nvidia.ops.sm80_fusion_plan import active_plan, kda_config
+        plan=active_plan(x.device)
+        if plan is not None:
+            config=kda_config(plan,h,w,nr,"SD" if sd else "DS")
+            if config is None:
+                return None
+            v_tile,prep_mode=config
     bv=int(os.environ.get("KIMI_SM80_KDA_V_TILE","8")) if v_tile is None else int(v_tile)
     if bv not in (4,8,16,32):
         raise ValueError("invalid KIMI_SM80_KDA_V_TILE")

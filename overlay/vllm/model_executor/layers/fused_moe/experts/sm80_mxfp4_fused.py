@@ -184,6 +184,13 @@ def try_fused_mxfp4(x,w1,w2,s1,s2,ids,router,expert_map,output,
     if expert_map is not None and not (expert_map.ndim==1 and expert_map.is_contiguous()
                 and expert_map.device==x.device and expert_map.dtype in (torch.int32,torch.int64)):
         return False
+    if config is None:
+        from vllm.models.kimi_k3.nvidia.ops.sm80_fusion_plan import active_plan, moe_config
+        plan=active_plan(x.device)
+        if plan is not None:
+            config=moe_config(plan,k,n,m,qdq,expert_map is not None)
+            if config is None:
+                return False
     bn,bk,rg=config if config is not None else (
         int(os.environ.get("KIMI_SM80_MOE_TILE_N","32")),
         int(os.environ.get("KIMI_SM80_MOE_TILE_K","64")),

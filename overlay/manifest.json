@@ -204,7 +204,7 @@
     {
       "path": "vllm/model_executor/layers/fused_moe/experts/sm80_mxfp4_fused.py",
       "base_blob": null,
-      "origin": "Local SM80 MXFP4 direct Marlin layout fused W13+SiTU+software MXFP8 QDQ and grouped W2+router+reduce; experimental, no new weight copy; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable"
+      "origin": "Local SM80 MXFP4 direct Marlin layout fused W13+SiTU+software MXFP8 QDQ and grouped W2+router+reduce; experimental, no new weight copy; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable; restrict measured plan to tested shape/mode/verify window"
     },
     {
       "path": "vllm/model_executor/layers/fused_moe/experts/marlin_moe.py",
@@ -214,12 +214,17 @@
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_kda_verify.py",
       "base_blob": null,
-      "origin": "Local opt-in two-stage SM80 speculative KDA: conv4+SiLU+QK normalization+decay/beta, tiled register recurrence, original candidate state slots; physical parity pending; vectorized all-verify-position preparation per Q/K/V/head, serial reference candidate preserved; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable"
+      "origin": "Local opt-in two-stage SM80 speculative KDA: conv4+SiLU+QK normalization+decay/beta, tiled register recurrence, original candidate state slots; physical parity pending; vectorized all-verify-position preparation per Q/K/V/head, serial reference candidate preserved; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable; restrict measured plan to tested shape/mode/verify window"
     },
     {
       "path": "vllm/model_executor/layers/quantization/utils/mxfp8_utils.py",
       "base_blob": "8598b647b72efff807959dd2627f0b65bfa6ed39",
       "origin": "Local SM80/SM86 software E4M3 QDQ fallback in stock Marlin emulation; exact per-32 scale rule retained, no change on native FP8 platforms"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/ops/sm80_fusion_plan.py",
+      "base_blob": null,
+      "origin": "Local review: measured plan scoped to actual tested shapes/modes and exact installed runtime/source fingerprints"
     }
   ]
 }

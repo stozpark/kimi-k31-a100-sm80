@@ -85,6 +85,21 @@
       "path": "vllm/models/kimi_k3/nvidia/kda.py",
       "base_blob": "738c9f37e0dcb23d0ad112259949f65974933f93",
       "origin": "Local opt-in SM80 native fused KDA candidate: Ampere cp.async/BF16, disable pre-SM90 PDL, add H=6 specialization; requires CUDA build/parity. Based on pinned upstream."
+    },
+    {
+      "path": "tests/v1/spec_decode/test_dspark_fused_markov.py",
+      "base_blob": null,
+      "origin": "PR #71753 head 39cdce0b596cce0eb94b2c963956ebb7b6529784, pinned and exact context rebased; runtime opt-in via KIMI_SM80_FUSED_MARKOV; no GPU validation"
+    },
+    {
+      "path": "vllm/v1/worker/gpu/spec_decode/dspark/fused_markov.py",
+      "base_blob": null,
+      "origin": "PR #71753 head 39cdce0b596cce0eb94b2c963956ebb7b6529784, pinned and exact context rebased; runtime opt-in via KIMI_SM80_FUSED_MARKOV; no GPU validation"
+    },
+    {
+      "path": "vllm/v1/worker/gpu/spec_decode/dspark/speculator.py",
+      "base_blob": "2aeafb2b60ffee92e73e572a6756e893cfe5c921",
+      "origin": "PR #71753 head 39cdce0b596cce0eb94b2c963956ebb7b6529784, pinned and exact context rebased; runtime opt-in via KIMI_SM80_FUSED_MARKOV; no GPU validation"
     }
   ]
 }

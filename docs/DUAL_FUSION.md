@@ -2,6 +2,8 @@
 
 ## Scope
 
+**Review update:** [DUAL_FUSION_REVIEW.md](DUAL_FUSION_REVIEW.md) supersedes the original selector and benchmark instructions below. Use the fingerprinted plan with real local expert count and shape; the raw dual-fusion profile is experimental.
+
 Branch `optimization/sm80-fused-moe-kda` preserves the previous target branch
 and normal serving branch. It is based on target commit 4fe1693a7763433934d94c73047442345605d95d
 and pinned vLLM a6e87997b5ae45214ec82fc8809ea1ed859579a3.

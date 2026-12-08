@@ -143,7 +143,12 @@ def moe_case(k,n,m,qdq,configs):
     stock_out=[stock(ids,mp) for ids,mp in refs]
     for a,b in zip(stock_out,truth):
         close_moe(a,b)
-    baseline=graph_us([lambda ids=ids:stock(ids) for ids in ids_list])
+    ep_list=[ids.clone() for ids in ids_list]
+    for ids in ep_list:
+        ids[:,1::2]+=e
+    arms=[("tp",ids_list,None),("ep",ep_list,emap)]
+    baseline={mode:graph_us([lambda ids=ids,mp=mp:stock(ids,mp) for ids in rows])
+              for mode,rows,mp in arms}
     records=[]
     for c in configs:
         if k%c[0] or n%c[0] or (qdq and c[0]<32):
@@ -152,10 +157,11 @@ def moe_case(k,n,m,qdq,configs):
         for (ids,mp),a,b in zip(refs,stock_out,truth):
             z=fast(ids,c,mp)
             errors.append(max(close_moe(z,a),close_moe(z,b)))
-        us=graph_us([lambda ids=ids,c=c:fast(ids,c) for ids in ids_list])
-        records.append(dict(op="moe",m=m,k=k,n=n,qdq=qdq,config=c,
-                            stock_us=baseline,fast_us=us,speedup=baseline/us,
-                            max_relative_error=max(errors)))
+        for mode,rows,mp in arms:
+            us=graph_us([lambda ids=ids,c=c,mp=mp:fast(ids,c,mp) for ids in rows])
+            records.append(dict(op="moe",mode=mode,m=m,k=k,n=n,qdq=qdq,config=c,
+                                stock_us=baseline[mode],fast_us=us,speedup=baseline[mode]/us,
+                                max_relative_error=max(errors)))
     return records
 
 def make_conv(slots,dim,width,layout):
@@ -233,6 +239,10 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--op",choices=["all","moe","kda"],default="all")
     p.add_argument("--quick",action="store_true")
+    p.add_argument("--full-sweep",action="store_true")
+    p.add_argument("--rows",type=int,nargs="+",default=[1,4,5,6,8])
+    p.add_argument("--heads",type=int,nargs="+",default=[6,12])
+    p.add_argument("--widths",type=int,nargs="+",default=[4,5,6,8])
     p.add_argument("--shapes",nargs="+",default=["512x256","1536x256","2048x256","2048x512"],
                    help="KxN (local latent/input and padded expert width)")
     p.add_argument("--out",default="reports/dual-fusion.json")
@@ -246,12 +256,15 @@ def main():
         shapes=[tuple(map(int,x.lower().split("x"))) for x in a.shapes]
         if a.quick:
             shapes=shapes[:1]
-        configs=[(32,64,2)] if a.quick else list(itertools.product((16,32,64),(32,64,128),(1,2,4,8,16)))
-        for (k,n),m,qdq in itertools.product(shapes,[1,5] if a.quick else [1,4,5,6,8],[False,True]):
+        configs=([(32,64,2)] if a.quick else
+                 list(itertools.product((16,32,64),(32,64,128),(1,2,4,8,16))) if a.full_sweep else
+                 [(32,64,1),(32,64,2),(32,64,4),(32,64,8),(32,32,2),
+                  (32,128,2),(64,64,2),(16,64,2)])
+        for (k,n),m,qdq in itertools.product(shapes,[1,5] if a.quick else a.rows,[False,True]):
             results+=moe_case(k,n,m,qdq,configs)
             print("MoE",k,n,m,qdq,"passed",flush=True)
     if a.op in ("all","kda"):
-        cases=itertools.product([6,12],[5] if a.quick else [4,5,6,8],[1,2],["SD","DS"])
+        cases=itertools.product(a.heads,[5] if a.quick else a.widths,[1,2],["SD","DS"])
         for h,w,r,layout in cases:
             results+=kda_case(h,w,r,layout,[8] if a.quick else [4,8,16,32],
                               ['vector'] if a.quick else ['vector','serial'])

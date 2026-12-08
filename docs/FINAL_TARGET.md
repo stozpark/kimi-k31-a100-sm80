@@ -1,5 +1,7 @@
 # SM80 final performance candidate (2026-12-08)
 
+**Dual fusion extension:** [DUAL_FUSION.md](DUAL_FUSION.md) documents the optional direct MXFP4 and speculative KDA kernels, component parity and profile selection.
+
 **Latest source audit:** [KERNEL_REVIEW.md](KERNEL_REVIEW.md) describes the additional kernel bounds, upstream backports, CuTe and sparse-reduction candidates, and validation commands. Run `python scripts/host_check.py` before rebuilding.
 
 ## Contract

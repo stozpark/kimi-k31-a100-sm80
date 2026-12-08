@@ -157,7 +157,7 @@ def try_fused_mxfp4(x,w1,w2,s1,s2,ids,router,expert_map,output,
     """Return False (before touching output) for an unsupported layout."""
     if not (current_platform.is_cuda() and current_platform.is_device_capability(80)):
         return False
-    if x.ndim!=2 or ids.ndim!=2 or output.shape!=x.shape:
+    if x.ndim!=2 or ids.ndim!=2 or w1.ndim!=3 or w2.ndim!=3 or output.shape!=x.shape:
         return False
     m,k=x.shape
     e=w1.shape[0]

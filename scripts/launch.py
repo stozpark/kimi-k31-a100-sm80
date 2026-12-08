@@ -20,6 +20,10 @@ def command(a):
         raise ValueError("TP24/32 requires explicit --experimental-tp and kernel shape audit")
     if a.kv != "bfloat16":
         raise ValueError("SM80 baseline requires explicit BF16 latent KV")
+    if a.fused_kda_verify and not a.spec:
+        raise ValueError("fused KDA verification requires DSpark")
+    if a.fused_moe and a.moe != "marlin":
+        raise ValueError("SM80 fused MoE requires Marlin packed weights")
     if a.native_kda and a.spec:
         raise ValueError("native fused KDA is non-speculative only")
     if a.draft_head != "none" and not a.spec:
@@ -107,10 +111,14 @@ def parser():
     p.add_argument("--graph", choices=["eager","decode"], default="eager")
     p.add_argument("--spec", type=int, choices=[0,3,4,5,7], default=0)
     for flag in ("prefix","ep","text-only","experimental-tp","experimental-spec-pp","api-key-env","run",
-                 "native-kda","fused-markov","pack-dsa"):
+                 "native-kda","fused-markov","pack-dsa","fused-moe","fused-kda-verify"):
         p.add_argument("--"+flag, action="store_true")
     p.add_argument("--iface", help="verified private network interface")
     p.add_argument("--mqa-ctas-per-sm", type=int, choices=[2,4,6,8,12,16], default=8)
+    p.add_argument("--moe-tile-n",type=int,choices=[16,32,64],default=32)
+    p.add_argument("--moe-tile-k",type=int,choices=[32,64,128],default=64)
+    p.add_argument("--moe-route-group",type=int,choices=[1,2,4,8,16,32],default=2)
+    p.add_argument("--kda-v-tile",type=int,choices=[4,8,16,32],default=8)
     p.add_argument("--mla-vector-reduce",action="store_true",help="opt-in vectorized split merge after parity")
     p.add_argument("--mla-splits", type=int, choices=[0,1,2,4,8,16,32], default=0, help="0 uses stock heuristic")
     return p
@@ -139,6 +147,12 @@ def main():
     env['KIMI_SM80_NATIVE_KDA']='1' if a.native_kda else '0'
     env['KIMI_SM80_FUSED_MARKOV']='1' if a.fused_markov else '0'
     env['KIMI_SM80_PACK_DSA']='1' if a.pack_dsa else '0'
+    env['KIMI_SM80_FUSED_MOE']='1' if a.fused_moe else '0'
+    env['KIMI_SM80_FUSED_KDA_VERIFY']='1' if a.fused_kda_verify else '0'
+    env['KIMI_SM80_MOE_TILE_N']=str(a.moe_tile_n)
+    env['KIMI_SM80_MOE_TILE_K']=str(a.moe_tile_k)
+    env['KIMI_SM80_MOE_ROUTE_GROUP']=str(a.moe_route_group)
+    env['KIMI_SM80_KDA_V_TILE']=str(a.kda_v_tile)
     env['VLLM_PP_TRANSPORT']='nccl'
     if a.pp_layers:
         env['VLLM_PP_LAYER_PARTITION']=a.pp_layers

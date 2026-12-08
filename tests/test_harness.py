@@ -61,6 +61,17 @@ class Tests(unittest.TestCase):
         self.assertEqual(spec["draft_tensor_parallel_size"],16)
         self.assertEqual(spec["num_speculative_tokens"],4)
 
+    def test_dual_fusion_profiles(self):
+        a=self.args("4n-tp16-pp2",["--draft","/draft",*target_profiles.profile_args("spec4-dual-fusion",1)])
+        self.assertTrue(a.fused_moe and a.fused_kda_verify)
+        spec=json.loads(launch.command(a)[launch.command(a).index("--speculative-config")+1])
+        self.assertEqual(spec["num_speculative_tokens"],4)
+        self.assertEqual((a.moe_tile_n,a.moe_tile_k,a.moe_route_group,a.kda_v_tile),(32,64,2,8))
+        with self.assertRaises(ValueError):
+            launch.command(self.args(extra=["--fused-kda-verify"]))
+        with self.assertRaises(ValueError):
+            launch.command(self.args(extra=["--fused-moe","--moe","auto"]))
+
     def test_invalid_pp_partition(self):
         with self.assertRaises(ValueError):
             launch.command(self.args(extra=["--pp-layers","30,30,30"]))

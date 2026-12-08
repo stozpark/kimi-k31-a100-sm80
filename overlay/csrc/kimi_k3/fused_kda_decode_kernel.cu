@@ -29,6 +29,7 @@ struct KdaDecodeStrides {
   int64_t onorm_row;
   int64_t conv_slot;
   int64_t state_slot;
+  int64_t num_slots;
 };
 
 __device__ __forceinline__ float bf16_load(const __nv_bfloat16* ptr,
@@ -332,6 +333,18 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
   }
 
   constexpr int kLocalDim = kFixedHeads * kDimK;
+  // Graph padding may carry negative state indices. Never form pointers into
+  // an invalid recurrent or convolution cache slot, even for a dummy row.
+  if (slot < 0 || static_cast<int64_t>(slot) >= strides.num_slots) {
+    if (tid < kDimV) {
+      out[static_cast<int64_t>(i_n) * kLocalDim + i_hv * kDimV + tid] =
+          bf16_store(0.0f);
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    return;
+  }
   const int hk_off = i_h * kDimK;
   const int hv_off = i_hv * kDimV;
   constexpr int hv_count = kFixedValueHeads;
@@ -766,7 +779,7 @@ void launch_kda_decode_many_heads_raw(
     config.attrs = attrs;
     config.numAttrs = 1;
   }
-  cudaLaunchKernelEx(&config, kernel,
+  cudaError_t const launch_error = cudaLaunchKernelEx(&config, kernel,
                      reinterpret_cast<const __nv_bfloat16*>(x_q),
                      reinterpret_cast<const __nv_bfloat16*>(x_k),
                      reinterpret_cast<const __nv_bfloat16*>(x_v),
@@ -785,6 +798,8 @@ void launch_kda_decode_many_heads_raw(
                      onorm_weight, ssm_state_indices, cu_seqlens, state,
                      reinterpret_cast<__nv_bfloat16*>(out), B, H, HV,
                      lower_bound, scale, onorm_eps, strides);
+  STD_TORCH_CHECK(launch_error == cudaSuccess, "KDA kernel launch: ",
+                  cudaGetErrorString(launch_error));
 }
 
 template <bool kApplyOnorm, bool kUseLowerBound, bool kApplyBetaSigmoid>
@@ -944,7 +959,7 @@ extern "C" void launch_kda_decode_many_heads_cuda(
     float scale, float onorm_eps, const int64_t* raw_strides,
     cudaStream_t stream) {
   const KdaDecodeStrides strides{raw_strides[0], raw_strides[1], raw_strides[2],
-                                 raw_strides[3], raw_strides[4]};
+                                 raw_strides[3], raw_strides[4], raw_strides[7]};
   const bool conv_state_is_ds =
       raw_strides[5] == kConvStateWidth && raw_strides[6] == 1;
   const KdaDecodeLaunchParams params{x_q,
@@ -1080,6 +1095,9 @@ void fused_kda_decode(
                       state.stride(1) == kHeadDim * kHeadDim &&
                       state.stride(2) == kHeadDim && state.stride(3) == 1,
                   "state must have contiguous [H, 128, 128] slot contents");
+  STD_TORCH_CHECK(reinterpret_cast<uintptr_t>(state.data_ptr()) % 16 == 0 &&
+                      state.stride(0) % 4 == 0,
+                  "cp.async KDA state rows must be 16-byte aligned");
   STD_TORCH_CHECK(raw_g.is_contiguous(), "raw_g must be contiguous");
   STD_TORCH_CHECK(raw_beta.stride(2) == 1,
                   "raw_beta must be contiguous in its head dimension");
@@ -1141,10 +1159,11 @@ void fused_kda_decode(
   int64_t const conv_segment_bytes =
       dim * conv_state.stride(1) * sizeof(__nv_bfloat16);
   int64_t const bias_segment_bytes = dim * sizeof(float);
-  std::array<int64_t, 7> const strides{
+  std::array<int64_t, 8> const strides{
       x.stride(0),          raw_beta.stride(1), output_gate_row_stride,
       conv_state.stride(0), state.stride(0),    conv_state.stride(1),
       conv_state.stride(2),
+      state.size(0) < conv_state.size(0) ? state.size(0) : conv_state.size(0),
   };
   bool const use_lower_bound = lower_bound.has_value();
   float const lower_bound_value =

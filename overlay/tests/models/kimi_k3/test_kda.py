@@ -1993,3 +1993,34 @@ def test_flashinfer_kda_checkpoint_correctness():
             recurrent_state[slot],
             0.03,
         )
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("num_heads", [6, 12])
+def test_native_kda_invalid_state_slots(num_heads):
+    """Invalid padded rows must never touch state/conv cache or return garbage."""
+    if not is_fused_kda_decode_supported(
+        num_heads, 128, 4, num_spec=0, input_dtype=torch.bfloat16,
+        conv_state_dtype=torch.bfloat16, recurrent_state_dtype=torch.float32
+    ):
+        pytest.skip("native KDA unavailable")
+    h, d, b, slots = num_heads, 128, 3, 2
+    dim = h * d
+    x = torch.zeros(b, 3 * dim, device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.zeros(3, 4, dim, device=DEVICE, dtype=torch.float32)
+    conv = torch.ones(slots, 3, 3 * dim, device=DEVICE, dtype=torch.bfloat16).transpose(1, 2)
+    state = torch.ones(slots, h, d, d, device=DEVICE, dtype=torch.float32)
+    indices = torch.tensor([-1, slots, 1], device=DEVICE, dtype=torch.int32)
+    conv_seed, state_seed = conv[0].clone(), state[0].clone()
+    out = ops.fused_kda_decode(
+        x=x, weight=weight, bias=None, conv_state=conv,
+        raw_g=torch.zeros(1, b, h, d, device=DEVICE, dtype=torch.bfloat16),
+        raw_beta=torch.zeros(1, b, h, device=DEVICE, dtype=torch.bfloat16),
+        A_log=torch.zeros(h, device=DEVICE, dtype=torch.float32),
+        dt_bias=torch.zeros(h * d, device=DEVICE, dtype=torch.float32),
+        state_indices=indices, state=state, lower_bound=-5.0,
+    )
+    torch.cuda.synchronize()
+    assert (out[:, :2] == 0).all().item()
+    torch.testing.assert_close(conv[0], conv_seed, rtol=0, atol=0)
+    torch.testing.assert_close(state[0], state_seed, rtol=0, atol=0)

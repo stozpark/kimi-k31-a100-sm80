@@ -79,7 +79,7 @@
     {
       "path": "csrc/kimi_k3/fused_kda_decode_kernel.cu",
       "base_blob": "60628e12c7e7d87a8bb980df57a344ecb30860c3",
-      "origin": "Local opt-in SM80 native fused KDA candidate: Ampere cp.async/BF16, disable pre-SM90 PDL, add H=6 specialization; requires CUDA build/parity. Based on pinned upstream."
+      "origin": "Local opt-in SM80 native fused KDA candidate: Ampere cp.async/BF16, disable pre-SM90 PDL, add H=6 specialization; requires CUDA build/parity. Based on pinned upstream.; guard negative and out-of-range cache slots, check cp.async alignment and launch result"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/kda.py",
@@ -119,7 +119,52 @@
     {
       "path": "tests/models/kimi_k3/test_kda.py",
       "base_blob": "b35bb7ffc7d37f316078efaa880b92eef0a21985",
-      "origin": "Extend upstream native KDA regression to TP16 H=6, SD/DS state; run with KIMI_SM80_NATIVE_KDA=1"
+      "origin": "Extend upstream native KDA regression to TP16 H=6, SD/DS state; run with KIMI_SM80_NATIVE_KDA=1; invalid index and padding memory safety regression"
+    },
+    {
+      "path": "vllm/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py",
+      "base_blob": "397c3788363b92aa074a335f01e5eabc26d4d4db",
+      "origin": "PR #64636 exact hunk backport to pinned source; GPU/host regression pending"
+    },
+    {
+      "path": "vllm/model_executor/kernels/linear/cute_dsl/skinny_gemm.py",
+      "base_blob": "29090255f963277946c85386142415ba2f10f805",
+      "origin": "PR #64636 exact hunk backport to pinned source; GPU/host regression pending"
+    },
+    {
+      "path": "csrc/quantization/marlin/marlin.cu",
+      "base_blob": "9d031dcd28fdfe2d3926547e986b1bfb98867ad0",
+      "origin": "PR #69231 exact hunk backport to pinned source; limited to Ampere small dense GEMMs (not routed MoE); GPU/host regression pending"
+    },
+    {
+      "path": "csrc/moe/marlin_moe_wna16/marlin_template.h",
+      "base_blob": "47ed8e755add57bf6d40e3c12ddefa7dbdc44181",
+      "origin": "PR #71489 exact hunk backport to pinned source; closed unmerged; GPU-scope memory ordering candidate, not a reproduced local error; GPU/host regression pending"
+    },
+    {
+      "path": "csrc/quantization/marlin/marlin_template.h",
+      "base_blob": "14b1044fffb80af68cce8786ea867d3f1bc88a1f",
+      "origin": "PR #71489 exact hunk backport to pinned source; closed unmerged; GPU-scope memory ordering candidate, not a reproduced local error; GPU/host regression pending"
+    },
+    {
+      "path": "tests/tool_use/test_kimi_k3_tool_parser.py",
+      "base_blob": "9e6961aac1eaff5a448367e30b4b6d060df8f74f",
+      "origin": "PR #71657 exact hunk backport to pinned source; GPU/host regression pending"
+    },
+    {
+      "path": "vllm/tool_parsers/kimi_k3_tool_parser.py",
+      "base_blob": "7b5ac3289b4dfd0118be65de83d636b8d8198f0e",
+      "origin": "PR #71657 exact hunk backport to pinned source; GPU/host regression pending"
+    },
+    {
+      "path": "tests/v1/structured_output/test_structured_output_manager.py",
+      "base_blob": "e2fbfbe0870b58d9e0d469b7a4271c8f5e8c58aa",
+      "origin": "PR #72428 exact hunk backport to pinned source; GPU/host regression pending"
+    },
+    {
+      "path": "vllm/reasoning/kimi_k3_reasoning_parser.py",
+      "base_blob": "cbed7ae058137c30ef9924c2e71b80740596953b",
+      "origin": "PR #72428 exact hunk backport to pinned source; GPU/host regression pending"
     }
   ]
 }

@@ -27,7 +27,8 @@ def run():
         if actual!=base:
             p.error(f"base blob mismatch {rel}: {actual} != {base}")
         # Syntax check every changed Python file before writing anything.
-        compile(payload,str(rel),"exec")
+        if rel.suffix == ".py":
+            compile(payload,str(rel),"exec")
         staged.append((dest,payload))
     if a.apply:
         for dest,payload in staged:

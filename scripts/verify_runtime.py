@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def check_overlay(source=None):
     overlay = ROOT / "overlay"
     manifest = json.loads((overlay / "manifest.json").read_text())
+    verify_build_inputs = source is not None
     if source is None:
         spec = importlib.util.find_spec("vllm")
         if spec is None or not spec.origin:
@@ -20,7 +21,7 @@ def check_overlay(source=None):
     verified, errors = {}, []
     for entry in manifest["files"]:
         rel = entry["path"]
-        if not rel.startswith("vllm/"):
+        if not rel.startswith("vllm/") and not (verify_build_inputs and (rel == "CMakeLists.txt" or rel.startswith("csrc/"))):
             continue
         expected = hashlib.sha256((overlay / rel).read_bytes()).hexdigest()
         p = source / rel

@@ -70,6 +70,21 @@
       "path": "tests/v1/attention/test_triton_mla_sparse.py",
       "base_blob": null,
       "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 regression tests; not run locally"
+    },
+    {
+      "path": "CMakeLists.txt",
+      "base_blob": "f628554743caa348c9d58eb423c016a9710c82d0",
+      "origin": "Local opt-in SM80 native fused KDA candidate: Ampere cp.async/BF16, disable pre-SM90 PDL, add H=6 specialization; requires CUDA build/parity. Based on pinned upstream."
+    },
+    {
+      "path": "csrc/kimi_k3/fused_kda_decode_kernel.cu",
+      "base_blob": "60628e12c7e7d87a8bb980df57a344ecb30860c3",
+      "origin": "Local opt-in SM80 native fused KDA candidate: Ampere cp.async/BF16, disable pre-SM90 PDL, add H=6 specialization; requires CUDA build/parity. Based on pinned upstream."
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/kda.py",
+      "base_blob": "738c9f37e0dcb23d0ad112259949f65974933f93",
+      "origin": "Local opt-in SM80 native fused KDA candidate: Ampere cp.async/BF16, disable pre-SM90 PDL, add H=6 specialization; requires CUDA build/parity. Based on pinned upstream."
     }
   ]
 }

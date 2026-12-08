@@ -165,6 +165,8 @@ def fused_recurrent_kda_fwd_kernel(
     stride_out_token: tl.constexpr,
     stride_state_token: tl.constexpr,
     stride_indices_seq: tl.constexpr,
+    NUM_STATE_SLOTS: tl.constexpr,
+    INDEX_WIDTH: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     USE_GATE_IN_KERNEL: tl.constexpr,
@@ -200,14 +202,14 @@ def fused_recurrent_kda_fwd_kernel(
         initial_token = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
     else:
         initial_token = 0
-    initial_token_in_row = (initial_token >= 0) & (initial_token < stride_indices_seq)
+    initial_token_in_row = (initial_token >= 0) & (initial_token < INDEX_WIDTH)
     state_index = tl.load(
         state_indices + i_n * stride_indices_seq + initial_token,
         mask=initial_token_in_row,
         other=0,
     ).to(tl.int64)
     p_out = out + bos * stride_out_token + i_h * V + o_v
-    if state_index <= 0:
+    if (state_index <= 0) | (state_index >= NUM_STATE_SLOTS):
         zero = tl.zeros([BV], dtype=tl.float32).to(p_out.dtype.element_ty)
         for _ in range(0, sequence_length):
             tl.store(p_out, zero, mask=m_v)
@@ -285,10 +287,11 @@ def fused_recurrent_kda_fwd_kernel(
             eviction_policy="evict_first",
         )
 
-        final_state_index = tl.load(state_indices + i_n * stride_indices_seq + i_t).to(
-            tl.int64
-        )
-        if final_state_index > 0:
+        final_state_index = tl.load(
+            state_indices + i_n * stride_indices_seq + i_t,
+            mask=i_t < INDEX_WIDTH, other=0
+        ).to(tl.int64)
+        if (final_state_index > 0) & (final_state_index < NUM_STATE_SLOTS):
             p_final_state = (
                 state
                 + final_state_index * stride_state_token
@@ -426,6 +429,8 @@ def fused_recurrent_kda_fwd(
         stride_out_token=out.stride(1),
         stride_state_token=initial_state.stride(0),
         stride_indices_seq=ssm_state_indices.stride(0),
+        NUM_STATE_SLOTS=initial_state.shape[0],
+        INDEX_WIDTH=ssm_state_indices.shape[1] if ssm_state_indices.ndim==2 else 1,
         IS_SPEC_DECODING=num_accepted_tokens is not None,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         USE_GATE_IN_KERNEL=use_gate_in_kernel,

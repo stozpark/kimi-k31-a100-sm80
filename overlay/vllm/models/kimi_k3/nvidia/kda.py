@@ -1293,40 +1293,56 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     spec_out,
                 )
             else:
-                mixed_qkv_spec = causal_conv1d_update(
-                    mixed_qkv_spec,
-                    conv_state,
-                    conv_weights,
-                    self.conv1d.bias,
-                    activation="silu",
-                    conv_state_indices=spec_state_indices_tensor[:, 0][
-                        : m.num_spec_decodes
-                    ],
-                    num_accepted_tokens=num_accepted_tokens,
-                    query_start_loc=spec_query_start_loc,
-                    max_query_len=spec_state_indices_tensor.size(-1),
-                    validate_data=False,
-                    out=torch.empty_like(mixed_qkv_spec),
-                )
-                q_spec, k_spec, v_spec = (
-                    rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
-                    for x in mixed_qkv_spec.split(self.local_projection_size, dim=-1)
-                )
-                core_attn_out_spec, _ = fused_recurrent_kda(
-                    q=q_spec,
-                    k=k_spec,
-                    v=v_spec,
-                    raw_g=g1_spec,
-                    raw_beta=beta_spec,
-                    A_log=self.A_log,
-                    dt_bias=self.dt_bias,
-                    lower_bound=self.gate_lower_bound,
-                    initial_state=recurrent_state,
-                    cu_seqlens=spec_cu_seqlens,
-                    ssm_state_indices=spec_state_indices_tensor,
-                    num_accepted_tokens=num_accepted_tokens,
-                    out=spec_out,
-                )
+                if (
+                    os.environ.get("KIMI_SM80_FUSED_KDA_VERIFY") == "1"
+                    and self.conv1d.bias is None
+                ):
+                    from vllm import envs
+                    from vllm.models.kimi_k3.nvidia.ops.sm80_kda_verify import (
+                        try_sm80_kda_verify,
+                    )
+                    if not envs.VLLM_BATCH_INVARIANT:
+                        core_attn_out_spec = try_sm80_kda_verify(
+                            mixed_qkv_spec,conv_weights,conv_state,g1_spec,beta_spec,
+                            self.A_log,self.dt_bias,recurrent_state,spec_cu_seqlens,
+                            spec_state_indices_tensor,num_accepted_tokens,
+                            self.gate_lower_bound,spec_out,
+                        )
+                if core_attn_out_spec is None:
+                    mixed_qkv_spec = causal_conv1d_update(
+                        mixed_qkv_spec,
+                        conv_state,
+                        conv_weights,
+                        self.conv1d.bias,
+                        activation="silu",
+                        conv_state_indices=spec_state_indices_tensor[:, 0][
+                            : m.num_spec_decodes
+                        ],
+                        num_accepted_tokens=num_accepted_tokens,
+                        query_start_loc=spec_query_start_loc,
+                        max_query_len=spec_state_indices_tensor.size(-1),
+                        validate_data=False,
+                        out=torch.empty_like(mixed_qkv_spec),
+                    )
+                    q_spec, k_spec, v_spec = (
+                        rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
+                        for x in mixed_qkv_spec.split(self.local_projection_size, dim=-1)
+                    )
+                    core_attn_out_spec, _ = fused_recurrent_kda(
+                        q=q_spec,
+                        k=k_spec,
+                        v=v_spec,
+                        raw_g=g1_spec,
+                        raw_beta=beta_spec,
+                        A_log=self.A_log,
+                        dt_bias=self.dt_bias,
+                        lower_bound=self.gate_lower_bound,
+                        initial_state=recurrent_state,
+                        cu_seqlens=spec_cu_seqlens,
+                        ssm_state_indices=spec_state_indices_tensor,
+                        num_accepted_tokens=num_accepted_tokens,
+                        out=spec_out,
+                    )
 
         # Prefill or plain-decode path.
         core_attn_out_non_spec = None

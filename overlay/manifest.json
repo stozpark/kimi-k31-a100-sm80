@@ -59,7 +59,7 @@
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/third_party/kda/fused_recurrent.py",
       "base_blob": "e65c95670d62cbd54457db6915eacb249a5594be",
-      "origin": "PR #50021 NVIDIA KDA/causal conv/state-copy bounds, relevant hunks rebased onto pinned main; 3 hunks; CUDA runtime untested"
+      "origin": "PR #50021 NVIDIA KDA/causal conv/state-copy bounds, relevant hunks rebased onto pinned main; 3 hunks; CUDA runtime untested; guard actual index width and state-slot upper bound in fallback"
     },
     {
       "path": "vllm/v1/worker/mamba_utils.py",
@@ -84,7 +84,7 @@
     {
       "path": "vllm/models/kimi_k3/nvidia/kda.py",
       "base_blob": "738c9f37e0dcb23d0ad112259949f65974933f93",
-      "origin": "Local opt-in SM80 native fused KDA candidate: Ampere cp.async/BF16, disable pre-SM90 PDL, add H=6 specialization; requires CUDA build/parity. Based on pinned upstream."
+      "origin": "Local opt-in SM80 native fused KDA candidate: Ampere cp.async/BF16, disable pre-SM90 PDL, add H=6 specialization; requires CUDA build/parity. Based on pinned upstream.; optional SM80 two-stage speculative verification integration"
     },
     {
       "path": "tests/v1/spec_decode/test_dspark_fused_markov.py",
@@ -210,6 +210,11 @@
       "path": "vllm/model_executor/layers/fused_moe/experts/marlin_moe.py",
       "base_blob": "cb5d8d29819137e4d1d21e8b31c3fef476b98c3c",
       "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/ops/sm80_kda_verify.py",
+      "base_blob": null,
+      "origin": "Local opt-in two-stage SM80 speculative KDA: conv4+SiLU+QK normalization+decay/beta, tiled register recurrence, original candidate state slots; physical parity pending"
     }
   ]
 }

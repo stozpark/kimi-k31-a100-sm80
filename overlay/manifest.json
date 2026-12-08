@@ -100,6 +100,11 @@
       "path": "vllm/v1/worker/gpu/spec_decode/dspark/speculator.py",
       "base_blob": "2aeafb2b60ffee92e73e572a6756e893cfe5c921",
       "origin": "PR #71753 head 39cdce0b596cce0eb94b2c963956ebb7b6529784, pinned and exact context rebased; runtime opt-in via KIMI_SM80_FUSED_MARKOV; no GPU validation"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/dsa.py",
+      "base_blob": "93a9cf68cddd8a887b806c95281db43ed51dfba7",
+      "origin": "Local opt-in SM80 BF16 DSA projection packing using upstream packed-weight views and standard cache insertion; gate overlap uses upstream stream events. GPU parity pending."
     }
   ]
 }

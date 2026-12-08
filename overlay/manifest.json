@@ -165,6 +165,36 @@
       "path": "vllm/reasoning/kimi_k3_reasoning_parser.py",
       "base_blob": "cbed7ae058137c30ef9924c2e71b80740596953b",
       "origin": "PR #72428 exact hunk backport to pinned source; GPU/host regression pending"
+    },
+    {
+      "path": "csrc/attention/dsa/topk/top_k_per_row.cu",
+      "base_blob": "dfbd0e0f08f257d4829caab4fea185ee401555f6",
+      "origin": "PR #69176 source-pinned backport; strided logits correctness; GPU tests pending"
+    },
+    {
+      "path": "tests/kernels/test_top_k_per_row.py",
+      "base_blob": "7004c3968fc0a5517e2747be5b1df5859443b7bd",
+      "origin": "PR #69176 source-pinned backport; strided logits correctness; GPU tests pending"
+    },
+    {
+      "path": "tests/v1/worker/test_gpu_draft_lm_head.py",
+      "base_blob": "7aa03babcb873c25d4055b1ba31de824bb6b1e35",
+      "origin": "PR #69177 source-pinned backport; W8A16 fallback CUDA only; no target lm_head quantization; GPU tests pending"
+    },
+    {
+      "path": "vllm/config/speculative.py",
+      "base_blob": "ea94117928ce4d3bbfbaa425cb5816096481738b",
+      "origin": "PR #69177 source-pinned backport; W8A16 fallback CUDA only; no target lm_head quantization; GPU tests pending"
+    },
+    {
+      "path": "vllm/model_executor/layers/quantization/online/fp8.py",
+      "base_blob": "e8355fc7b0ba0650f8db3dfb446d98ce95433ab9",
+      "origin": "PR #69177 source-pinned backport; W8A16 fallback CUDA only; no target lm_head quantization; GPU tests pending"
+    },
+    {
+      "path": "vllm/model_executor/layers/quantization/online/lm_head.py",
+      "base_blob": "57bb87301e42d6208f3f1bd937462eaf3700b7a9",
+      "origin": "PR #69177 source-pinned backport; W8A16 fallback CUDA only; no target lm_head quantization; GPU tests pending"
     }
   ]
 }

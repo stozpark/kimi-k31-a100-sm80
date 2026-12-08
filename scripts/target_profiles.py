@@ -19,6 +19,7 @@ PROFILES={
     "spec7": ["--graph","decode","--spec","7","--experimental-spec-pp"],
     "spec4-packed": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa"],
     "spec4-fused": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov"],
+    "spec4-fused-w8a16": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov","--draft-head","fp8"],
     "spec7-fused": ["--graph","decode","--spec","7","--experimental-spec-pp","--pack-dsa","--fused-markov"],
     "spec4-ep": ["--graph","decode","--spec","4","--experimental-spec-pp","--ep"],
     "spec4-fused-ep": ["--graph","decode","--spec","4","--experimental-spec-pp","--ep","--pack-dsa","--fused-markov"],

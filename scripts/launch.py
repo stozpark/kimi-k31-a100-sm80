@@ -22,6 +22,8 @@ def command(a):
         raise ValueError("SM80 baseline requires explicit BF16 latent KV")
     if a.native_kda and a.spec:
         raise ValueError("native fused KDA is non-speculative only")
+    if a.draft_head != "none" and not a.spec:
+        raise ValueError("draft-head quantization requires DSpark")
     if a.fused_markov and not a.spec:
         raise ValueError("fused Markov requires DSpark")
     if a.native_kda and tp not in (8,16):
@@ -73,6 +75,8 @@ def command(a):
               "rejection_sample_method":"block","enable_adaptive_verification":False,
               "draft_tensor_parallel_size":a.draft_tp or tp,
               "kv_cache_dtype":"bfloat16"}
+        if a.draft_head == "fp8":
+            spec["draft_lm_head_quantization"]="fp8"
         if a.draft_attention != "auto":
             spec["attention_backend"]=a.draft_attention
         cmd += ["--speculative-config",json.dumps(spec)]
@@ -88,6 +92,7 @@ def parser():
     p.add_argument("--model", required=True)
     p.add_argument("--draft")
     p.add_argument("--draft-tp",type=int)
+    p.add_argument("--draft-head",choices=["none","fp8"],default="none",help="opt-in FP8 W8A16 drafter LM head; target unchanged")
     p.add_argument("--draft-attention",choices=["auto","FLASH_ATTN","TRITON_MLA"],default="auto")
     p.add_argument("--pp-layers",help="comma-separated explicit layer counts, sum=93")
     p.add_argument("--bind", default="127.0.0.1")

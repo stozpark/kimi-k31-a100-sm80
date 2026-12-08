@@ -19,7 +19,7 @@ from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig, MoEActivation, apply_moe_activation,
 )
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import fused_marlin_moe
-from vllm.model_executor.layers.fused_moe.experts.sm80_mxfp4_fused import try_fused_mxfp4
+from vllm.model_executor.layers.fused_moe.experts.sm80_mxfp4_fused import try_fused_mxfp4, try_marlin_situ_qdq
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
     prepare_moe_mxfp4_layer_for_marlin,
 )
@@ -83,6 +83,33 @@ def close_moe(got,ref):
     assert error.item()<.035, f"MoE relative error {error.item():.5f}"
     torch.testing.assert_close(got.float(),ref.float(),rtol=.08,atol=.025)
     return error.item()
+
+
+def epilogue_case(rows,n):
+    x=torch.randn(rows,2*n,device=DEV,dtype=BF)
+    # Include saturation, zeros and small inputs; scale varies by block.
+    x[0].zero_()
+    if rows>1:
+        x[1]*=16
+    if rows>2:
+        x[2]*=1e-3
+    out1=torch.empty((rows,n),device=DEV,dtype=BF)
+    out2=torch.empty_like(out1)
+    cfg=ApplyMoEActivationConfig(activation_situ_beta=4.,activation_situ_linear_beta=25.)
+    def stock():
+        apply_moe_activation(MoEActivation.SITU,out1,x,activation_config=cfg)
+        mxfp8_e4m3_quant_dequant(out1,out=out1)
+        return out1
+    def fast():
+        assert try_marlin_situ_qdq(x,out2,4.,25.)
+        return out2
+    ref=stock().clone()
+    y=fast()
+    close_moe(y,ref)
+    old=graph_us([stock])
+    new=graph_us([fast])
+    return dict(op="marlin_situ_qdq",rows=rows,n=n,stock_us=old,fast_us=new,
+                speedup=old/new,max_relative_error=close_moe(y,ref))
 
 def moe_ref(x,raw1,raw2,s1,s2,ids,scores,emap,beta,linear,qdq):
     m,k=x.shape
@@ -396,6 +423,10 @@ def main():
                  list(itertools.product((16,32,64),(32,64,128),(1,2,4,8,16))) if a.full_sweep else
                  [(32,64,1),(32,64,2),(32,64,4),(32,64,8),(32,32,2),
                   (32,128,2),(64,64,2),(16,64,2)])
+        for n in sorted({n for _,n in shapes}):
+            for rows in [16,80] if a.quick else sorted({m*a.topk for m in a.rows}):
+                if rows<=256 and n%32==0:
+                    results.append(epilogue_case(rows,n))
         for (k,n),m,qdq in itertools.product(shapes,[1,5] if a.quick else a.rows,[False,True]):
             results+=moe_case(k,n,m,qdq,configs,a.experts,ge,a.topk,a.moe_mode)
             print("MoE",k,n,m,qdq,"passed",flush=True)

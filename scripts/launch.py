@@ -111,7 +111,7 @@ def parser():
     p.add_argument("--graph", choices=["eager","decode"], default="eager")
     p.add_argument("--spec", type=int, choices=[0,3,4,5,7], default=0)
     for flag in ("prefix","ep","text-only","experimental-tp","experimental-spec-pp","api-key-env","run",
-                 "native-kda","fused-markov","pack-dsa","fused-moe","fused-kda-verify"):
+                 "native-kda","fused-markov","pack-dsa","fused-moe","fused-kda-verify","marlin-situ-qdq"):
         p.add_argument("--"+flag, action="store_true")
     p.add_argument("--iface", help="verified private network interface")
     p.add_argument("--mqa-ctas-per-sm", type=int, choices=[2,4,6,8,12,16], default=8)
@@ -150,6 +150,7 @@ def main():
     env['KIMI_SM80_FUSED_MARKOV']='1' if a.fused_markov else '0'
     env['KIMI_SM80_PACK_DSA']='1' if a.pack_dsa else '0'
     env['KIMI_SM80_FUSED_MOE']='1' if a.fused_moe else '0'
+    env['KIMI_SM80_MARLIN_SITU_QDQ']='1' if a.marlin_situ_qdq else '0'
     env['KIMI_SM80_FUSED_KDA_VERIFY']='1' if a.fused_kda_verify else '0'
     env['KIMI_SM80_MOE_TILE_N']=str(a.moe_tile_n)
     env['KIMI_SM80_MOE_TILE_K']=str(a.moe_tile_k)

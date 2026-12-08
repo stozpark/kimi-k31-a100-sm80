@@ -628,6 +628,22 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
         input: torch.Tensor,
         **kwargs,
     ) -> None:
+        if (
+            self.emulate_mxfp8_activations
+            and self.quant_config.use_mxfp4_w4a16
+            and activation == MoEActivation.SITU
+            and kwargs.get("valid_token_counts") is None
+            and os.environ.get("KIMI_SM80_MARLIN_SITU_QDQ") == "1"
+        ):
+            from vllm import envs
+            from vllm.model_executor.layers.fused_moe.experts.sm80_mxfp4_fused import (
+                try_marlin_situ_qdq,
+            )
+            if not envs.VLLM_BATCH_INVARIANT and try_marlin_situ_qdq(
+                input,output,self.activation_config.activation_situ_beta,
+                self.activation_config.activation_situ_linear_beta,
+            ):
+                return
         super().activation(activation, output, input, **kwargs)
         if self.emulate_mxfp8_activations:
             mxfp8_e4m3_quant_dequant(output, out=output)

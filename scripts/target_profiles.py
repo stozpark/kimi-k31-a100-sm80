@@ -20,6 +20,7 @@ PROFILES={
     "spec4-packed": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa"],
     "spec4-fused": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov"],
     "graph-fused-moe": ["--graph","decode","--fused-moe"],
+    "spec4-marlin-qdq": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov","--marlin-situ-qdq"],
     "spec4-fused-moe": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov","--fused-moe"],
     "spec4-fused-kda": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov","--fused-kda-verify"],
     "spec4-dual-fusion": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov","--fused-moe","--fused-kda-verify"],

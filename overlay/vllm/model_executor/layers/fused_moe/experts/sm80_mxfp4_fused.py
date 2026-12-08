@@ -214,3 +214,32 @@ def try_fused_mxfp4(x,w1,w2,s1,s2,ids,router,expert_map,output,
     if g>1:
         _merge[(m,triton.cdiv(k,128))](p,output,k,g,triton.next_power_of_2(g),128,num_warps=4)
     return True
+
+
+@triton.jit
+def _situ_qdq_epilogue(X,Y,ROWS:tl.constexpr,N:tl.constexpr,
+                       BETA:tl.constexpr,LINEAR:tl.constexpr,BN:tl.constexpr):
+    # Preserve the already-rounded Marlin W13 BF16 output. Do not replace
+    # either tensor-core GEMM. QDQ groups stay aligned at 32 channels.
+    r=tl.program_id(0)
+    n=tl.program_id(1)*BN+tl.arange(0,BN)
+    g=tl.load(X+r*2*N+n,n<N,other=0.)
+    u=tl.load(X+r*2*N+N+n,n<N,other=0.)
+    z=_qdq32(_situ(g,u,BETA,LINEAR),BN)
+    tl.store(Y+r*N+n,z,n<N)
+
+
+def try_marlin_situ_qdq(x,out,beta,linear_beta):
+    """Fuse stock SiTU and MXFP8 QDQ, leaving both Marlin GEMMs unchanged."""
+    if not (x.is_cuda and current_platform.is_cuda() and current_platform.is_device_capability(80)):
+        return False
+    if not (x.ndim==out.ndim==2 and x.dtype==out.dtype==torch.bfloat16
+            and x.device==out.device and x.is_contiguous() and out.is_contiguous()
+            and x.shape==(out.shape[0],2*out.shape[1])
+            and 0<out.shape[0]<=256 and out.shape[1]>0
+            and out.shape[1]%32==0 and beta is not None and beta>0):
+        return False
+    rows,n=out.shape
+    _situ_qdq_epilogue[(rows,triton.cdiv(n,128))](
+        x,out,rows,n,float(beta),float(linear_beta or 0.),128,num_warps=4)
+    return True

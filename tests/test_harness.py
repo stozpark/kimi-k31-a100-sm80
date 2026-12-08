@@ -28,6 +28,24 @@ class Tests(unittest.TestCase):
         self.assertEqual(c[c.index("--attention-backend")+1],"TRITON_MLA_SPARSE")
         self.assertEqual(c[c.index("--moe-backend")+1],"marlin")
 
+    def test_decode_backend_contract(self):
+        # Pinned upstream specialized_decode_config accepts auto or
+        # latency_specialized, and auto explicitly returns None (stock).
+        # Test every named launch profile and rank of the supported layouts.
+        for layout in ("3n-tp8-pp3", "4n-tp8-pp4", "4n-tp16-pp2"):
+            nodes, _, _ = launch.LAYOUTS[layout]
+            for name in target_profiles.PROFILES:
+                for rank_id in range(nodes):
+                    with self.subTest(layout=layout, profile=name, rank=rank_id):
+                        a=self.args(layout, ["--draft", "/draft",
+                            *target_profiles.profile_args(name,1)])
+                        a.rank=rank_id
+                        cmd=launch.command(a)
+                        extra=json.loads(cmd[cmd.index("--additional-config")+1])
+                        self.assertEqual(extra["decode_backend"],"auto")
+                        self.assertEqual(extra["kda_decode_backend"],
+                                         "native" if a.native_kda else "triton")
+
     def test_worker(self):
         a=self.args(); a.rank=2
         self.assertIn("--headless",launch.command(a))

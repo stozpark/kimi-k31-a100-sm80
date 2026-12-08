@@ -16,9 +16,13 @@ import os
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.op import exp
 from vllm.triton_utils import tl, triton
+
+
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -186,6 +190,7 @@ def try_sm80_kda_verify(x,weight,conv,raw_g,raw_beta,a_log,dt_bias,state,
     bv=int(os.environ.get("KIMI_SM80_KDA_V_TILE","8")) if v_tile is None else int(v_tile)
     if bv not in (4,8,16,32):
         raise ValueError("invalid KIMI_SM80_KDA_V_TILE")
+    logger.info_once("SM80 fused KDA speculative verification selected.")
     p=torch.empty((t,h,4,d),dtype=torch.float32,device=x.device)
     b=torch.empty((t,h),dtype=torch.float32,device=x.device)
     _prepare[(nr,h)](x,weight,conv,raw_g,raw_beta,a_log,dt_bias,

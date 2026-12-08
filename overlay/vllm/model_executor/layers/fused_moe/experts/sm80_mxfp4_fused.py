@@ -10,12 +10,16 @@ import os
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.common import (
     e4m3_uint8_to_f32,
     f32_to_e4m3_uint8,
 )
+
+
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -119,7 +123,7 @@ def _down_reduce(Act,W,S,Ids,Map,Router,Out,Partial,
     n=tl.program_id(1)*BN+tl.arange(0,BN)
     group=tl.program_id(2)
     total=tl.full((BN,),0,tl.float32)
-    for j in tl.static_range(RG):
+    for j in tl.range(RG):
         route=group*RG+j
         if route<R:
             row=m*R+route
@@ -187,6 +191,7 @@ def try_fused_mxfp4(x,w1,w2,s1,s2,ids,router,expert_map,output,
         raise ValueError("invalid SM80 MoE tile configuration")
     if n%bn or k%bn or (qdq and bn<32):
         return False
+    logger.info_once("SM80 fused packed MXFP4/SiTU route path selected (M<=8).")
     ge=e if expert_map is None else expert_map.numel()
     emap=ids if expert_map is None else expert_map
     a=torch.empty((m*r,n),device=x.device,dtype=x.dtype)

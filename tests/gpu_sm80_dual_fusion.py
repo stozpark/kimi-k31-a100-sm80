@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""SM80 dual-fusion component parity and CUDA graph benchmark.
+
+Run inside the patched image on a dedicated A100. Fail hard on parity or
+kernel errors. Output component timings, not model throughput claims.
+"""
+import argparse
+import itertools
+import json
+import math
+from pathlib import Path
+import statistics
+from types import SimpleNamespace
+
+import torch
+import torch.nn.functional as F
+
+from vllm.model_executor.layers.fused_moe.activation import (
+    ApplyMoEActivationConfig, MoEActivation, apply_moe_activation,
+)
+from vllm.model_executor.layers.fused_moe.experts.marlin_moe import fused_marlin_moe
+from vllm.model_executor.layers.fused_moe.experts.sm80_mxfp4_fused import try_fused_mxfp4
+from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+    prepare_moe_mxfp4_layer_for_marlin,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    mxfp8_e4m3_quant_dequant,
+)
+from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
+from vllm.models.kimi_k3.nvidia.ops.sm80_kda_verify import try_sm80_kda_verify
+from vllm.models.kimi_k3.nvidia.ops.third_party.kda import fused_recurrent_kda
+from vllm.scalar_type import scalar_types
+
+DEV="cuda"
+BF=torch.bfloat16
+
+def graph_us(fns):
+    for fn in fns:
+        fn()
+    torch.cuda.synchronize()
+    graph=torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for _ in range(8):
+            for fn in fns:
+                fn()
+    for _ in range(5):
+        graph.replay()
+    torch.cuda.synchronize()
+    samples=[]
+    for _ in range(5):
+        start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+        start.record()
+        for _ in range(10):
+            graph.replay()
+        end.record()
+        end.synchronize()
+        samples.append(start.elapsed_time(end)*1000/(80*len(fns)))
+    return statistics.median(samples)
+
+def unpack(raw,s):
+    # Independent of Marlin's physical permutation.
+    lut=torch.tensor([0,.5,1,1.5,2,3,4,6,0,-.5,-1,-1.5,-2,-3,-4,-6],
+                     device=raw.device,dtype=torch.float32)
+    codes=torch.stack((raw&15,raw>>4),-1).reshape(*raw.shape[:-1],raw.shape[-1]*2)
+    return (lut[codes.long()]*torch.exp2(s.float()-127).repeat_interleave(32,-1)).to(BF)
+
+def qdq_reference(x):
+    # CPU float8 cast is independent of the SM80 Triton software codec.
+    original=x.device
+    shape=x.shape
+    y=x.float().cpu().reshape(-1,32)
+    exponent=(y.abs().amax(-1,keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)/448).log2().ceil().clamp(-127,127)
+    scale=torch.exp2(exponent)
+    q=(y*torch.exp2(-exponent)).clamp(-448,448).to(torch.float8_e4m3fn)
+    return (q.float()*scale).to(BF).reshape(shape).to(original)
+
+def close_moe(got,ref):
+    assert torch.isfinite(got).all().item()
+    error=(got.float()-ref.float()).norm()/ref.float().norm().clamp_min(1e-6)
+    assert error.item()<.035, f"MoE relative error {error.item():.5f}"
+    torch.testing.assert_close(got.float(),ref.float(),rtol=.08,atol=.025)
+    return error.item()
+
+def moe_ref(x,raw1,raw2,s1,s2,ids,scores,emap,beta,linear,qdq):
+    m,k=x.shape
+    y=torch.zeros((m,k),device=DEV,dtype=torch.float32)
+    for i in range(m):
+        for j in range(ids.shape[1]):
+            e=int(ids[i,j].item())
+            if emap is not None:
+                e=int(emap[e].item()) if 0<=e<emap.numel() else -1
+            if not 0<=e<raw1.shape[0]:
+                continue
+            g,u=F.linear(x[i:i+1].float(),unpack(raw1[e],s1[e]).float()).to(BF).float().chunk(2,-1)
+            z=(beta*torch.tanh(g/beta)*g.sigmoid()*(linear*torch.tanh(u/linear))).to(BF)
+            if qdq:
+                z=qdq_reference(z)
+            d=F.linear(z.float(),unpack(raw2[e],s2[e]).float()).to(BF)
+            y[i]+=(d.float()*scores[i,j].to(BF).float()).to(BF).float().squeeze(0)
+    return y.to(BF)
+
+def moe_case(k,n,m,qdq,configs):
+    e,r=64,16
+    raw1=torch.randint(0,256,(e,2*n,k//2),device=DEV,dtype=torch.uint8)
+    raw2=torch.randint(0,256,(e,k,n//2),device=DEV,dtype=torch.uint8)
+    # Normalized synthetic weights avoid overflow through the SiTU path.
+    ex1=127-round(math.log2(math.sqrt(k)*4))
+    ex2=127-round(math.log2(math.sqrt(n)*4))
+    s1=torch.randint(ex1-1,ex1+2,(e,2*n,k//32),device=DEV,dtype=torch.uint8)
+    s2=torch.randint(ex2-1,ex2+2,(e,k,n//32),device=DEV,dtype=torch.uint8)
+    w1,w2,p1,p2,_,_=prepare_moe_mxfp4_layer_for_marlin(
+        SimpleNamespace(params_dtype=BF),raw1,raw2,s1,s2,None,None)
+    x=torch.randn(m,k,device=DEV,dtype=BF)*.25
+    if qdq:
+        expected=qdq_reference(x)
+        x=mxfp8_e4m3_quant_dequant(x)
+        torch.testing.assert_close(x,expected,rtol=0,atol=0)
+    beta,linear=4.,25.
+    config=ApplyMoEActivationConfig(activation_situ_beta=beta,activation_situ_linear_beta=linear)
+    scores=torch.rand(m,r,device=DEV,dtype=torch.float32)
+    scores/=scores.sum(-1,keepdim=True)
+    ids_list=[torch.stack([(torch.arange(r,device=DEV)+(i*3+j*r))%e for i in range(m)]).int().contiguous()
+              for j in range(4)]
+    # Simulate TP-local and EP-local mappings separately.
+    emap=torch.arange(e*2,device=DEV,dtype=torch.int32)
+    emap[e:]=-1
+    ep_ids=ids_list[0].clone()
+    ep_ids[:,1::2]+=e
+    def act(activation,output,input,**kw):
+        apply_moe_activation(activation,output,input,activation_config=config,**kw)
+        if qdq:
+            mxfp8_e4m3_quant_dequant(output,out=output)
+    def stock(ids,emap=None):
+        return fused_marlin_moe(x,w1,w2,None,None,p1,p2,scores,ids,
+                scalar_types.float4_e2m1f.id,global_num_experts=e if emap is None else emap.numel(),
+                activation=MoEActivation.SITU,activation_func=act,expert_map=emap)
+    def fast(ids,c,emap=None):
+        out=torch.empty_like(x)
+        assert try_fused_mxfp4(x,w1,w2,p1,p2,ids,scores,emap,out,beta,linear,qdq,config=c)
+        return out
+    refs=[(ids_list[0],None),(ep_ids,emap)]
+    truth=[moe_ref(x,raw1,raw2,s1,s2,ids,scores,mp,beta,linear,qdq) for ids,mp in refs]
+    stock_out=[stock(ids,mp) for ids,mp in refs]
+    for a,b in zip(stock_out,truth):
+        close_moe(a,b)
+    baseline=graph_us([lambda ids=ids:stock(ids) for ids in ids_list])
+    records=[]
+    for c in configs:
+        if k%c[0] or n%c[0] or (qdq and c[0]<32):
+            continue
+        errors=[]
+        for (ids,mp),a,b in zip(refs,stock_out,truth):
+            z=fast(ids,c,mp)
+            errors.append(max(close_moe(z,a),close_moe(z,b)))
+        us=graph_us([lambda ids=ids,c=c:fast(ids,c) for ids in ids_list])
+        records.append(dict(op="moe",m=m,k=k,n=n,qdq=qdq,config=c,
+                            stock_us=baseline,fast_us=us,speedup=baseline/us,
+                            max_relative_error=max(errors)))
+    return records
+
+def make_conv(slots,dim,width,layout):
+    if layout=="SD":
+        return torch.randn(slots,width,dim,device=DEV,dtype=BF).transpose(1,2)*.125
+    return torch.randn(slots,dim,width,device=DEV,dtype=BF)*.125
+
+def kda_case(h,width,nr,layout,bvs):
+    d=128
+    slots=nr*width+2
+    conv0=make_conv(slots,3*h*d,width+2,layout)
+    # Clone with preserved dense inner permutation for SD/DS.
+    seed=torch.randn(slots,h,d,d,device=DEV,dtype=torch.float32)*.05
+    weight=torch.randn(3*h*d,4,device=DEV,dtype=torch.float32)*.2
+    a=torch.randn(h,device=DEV,dtype=torch.float32)*.15
+    dt=torch.randn(h*d,device=DEV,dtype=torch.float32)*.1
+    idx=torch.arange(1,nr*width+1,device=DEV,dtype=torch.int32).view(nr,width)
+    def args(lengths,accept):
+        t=sum(lengths)
+        x=torch.randn(t,3*h*d,device=DEV,dtype=BF)*.25
+        g=torch.randn(1,t,h,d,device=DEV,dtype=BF)*.25
+        b=torch.randn(1,t,h,device=DEV,dtype=BF)
+        cu=torch.tensor([0,*itertools.accumulate(lengths)],device=DEV,dtype=torch.int32)
+        acc=torch.tensor(accept,device=DEV,dtype=torch.int32)
+        return x,g,b,cu,acc
+    full=args([width]*nr,[width if i%2 else 1 for i in range(nr)])
+    # Previous step may accept more tokens than current verify length.
+    short=args([max(1,width-i-1) for i in range(nr)],[max(1,width-i) for i in range(nr)])
+    def stock(args,c,s):
+        x,g,b,cu,acc=args
+        z=causal_conv1d_update(x,c,weight,None,activation="silu",
+                 conv_state_indices=idx[:,0],num_accepted_tokens=acc,
+                 query_start_loc=cu,max_query_len=width,out=torch.empty_like(x))
+        q,k,v=[t.view(1,x.shape[0],h,d) for t in z.split(h*d,-1)]
+        return fused_recurrent_kda(q=q,k=k,v=v,raw_g=g,raw_beta=b,
+                 A_log=a,dt_bias=dt,lower_bound=-5.,initial_state=s,
+                 cu_seqlens=cu,ssm_state_indices=idx,num_accepted_tokens=acc)[0]
+    def fast(args,c,s,bv,ii=idx):
+        x,g,b,cu,acc=args
+        y=try_sm80_kda_verify(x,weight,c,g,b,a,dt,s,cu,ii,acc,-5.,v_tile=bv)
+        assert y is not None
+        return y
+    records=[]
+    for bv in bvs:
+        c1,c2=conv0.clone(),conv0.clone()
+        s1,s2=seed.clone(),seed.clone()
+        for ar in (full,short,full):
+            z=stock(ar,c1,s1)
+            y=fast(ar,c2,s2,bv)
+            torch.testing.assert_close(y,z,rtol=.03,atol=.004)
+            torch.testing.assert_close(c2,c1,rtol=0,atol=0)
+            torch.testing.assert_close(s2,s1,rtol=.03,atol=.003)
+        # An invalid initial slot may not read or mutate either cache.
+        bad=idx.clone()
+        bad[0,:]=-1
+        bad[-1,:]=slots+1
+        if nr==1:
+            bad[0,:]=slots+1
+        cb,sb=conv0.clone(),seed.clone()
+        out=fast(full,cb,sb,bv,bad)
+        if nr<=2:
+            assert (out==0).all().item()
+            torch.testing.assert_close(cb,conv0,rtol=0,atol=0)
+            torch.testing.assert_close(sb,seed,rtol=0,atol=0)
+        # Fresh identical caches for each latency arm.
+        c1,c2=conv0.clone(),conv0.clone()
+        s1,s2=seed.clone(),seed.clone()
+        old=graph_us([lambda:stock(full,c1,s1)])
+        new=graph_us([lambda:fast(full,c2,s2,bv)])
+        records.append(dict(op="kda",heads=h,width=width,requests=nr,layout=layout,
+                            v_tile=bv,stock_us=old,fast_us=new,speedup=old/new))
+    return records
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--op",choices=["all","moe","kda"],default="all")
+    p.add_argument("--quick",action="store_true")
+    p.add_argument("--shapes",nargs="+",default=["512x256","1536x256","2048x256","2048x512"],
+                   help="KxN (local latent/input and padded expert width)")
+    p.add_argument("--out",default="reports/dual-fusion.json")
+    a=p.parse_args()
+    assert torch.cuda.get_device_capability()==(8,0)
+    assert (torch.version.cuda or "").startswith("13.")
+    torch.manual_seed(2718)
+    torch.backends.cuda.matmul.allow_tf32=False
+    results=[]
+    if a.op in ("all","moe"):
+        shapes=[tuple(map(int,x.lower().split("x"))) for x in a.shapes]
+        if a.quick:
+            shapes=shapes[:1]
+        configs=[(32,64,2)] if a.quick else list(itertools.product((16,32,64),(32,64,128),(1,2,4,8,16)))
+        for (k,n),m,qdq in itertools.product(shapes,[1,5] if a.quick else [1,4,5,8],[False,True]):
+            results+=moe_case(k,n,m,qdq,configs)
+            print("MoE",k,n,m,qdq,"passed",flush=True)
+    if a.op in ("all","kda"):
+        cases=itertools.product([6,12],[5] if a.quick else [4,5,6,8],[1,2],["SD","DS"])
+        for h,w,r,layout in cases:
+            results+=kda_case(h,w,r,layout,[8] if a.quick else [4,8,16,32])
+            print("KDA",h,w,r,layout,"passed",flush=True)
+    output=Path(a.out);output.parent.mkdir(parents=True,exist_ok=True)
+    output.write_text(json.dumps(dict(status="component_checks_passed",
+          gpu=torch.cuda.get_device_name(),cuda=torch.version.cuda,torch=torch.__version__,
+          warning="Synthetic per-component CUDA graph times only; full-model parity and C1 TPOT required.",
+          results=results),indent=2))
+    print(output)
+if __name__=="__main__":
+    with torch.inference_mode():
+        main()

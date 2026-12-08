@@ -921,9 +921,8 @@ def try_low_latency_gemm(
     """
     if envs.VLLM_BATCH_INVARIANT or not _runtime_ok(x, weight):
         return None
-    if residual is None and current_platform.is_device_capability(80) and os.environ.get("KIMI_SM80_GEMV_PLAN"):
-        from vllm.models.kimi_k3.nvidia.ops.sm80_gemv import try_gemv
-        return try_gemv(x, weight)
+    if residual is None and current_platform.is_device_capability(80) and _sm80_plans_enabled():
+        return _try_sm80_measured(x, weight)
     table = _low_latency_table()
     if table is None:
         return None
@@ -1043,11 +1042,29 @@ def _enable_kda_projection_overlap(module: nn.Module) -> bool:
     return enabled
 
 
+def _sm80_plans_enabled() -> bool:
+    return bool(os.environ.get("KIMI_SM80_GEMV_PLAN") or os.environ.get("KIMI_SM80_SKINNY_PLAN"))
+
+
+def _try_sm80_measured(x, weight):
+    # One chosen implementation per shape. Never try to compile an unmeasured
+    # configuration during graph replay. Skinny plans take precedence if both
+    # are provided; compare the two independent profiles first.
+    if os.environ.get("KIMI_SM80_SKINNY_PLAN"):
+        from vllm.models.kimi_k3.nvidia.ops.sm80_skinny_plan import try_skinny
+        result=try_skinny(x,weight)
+        if result is not None:
+            return result
+    if os.environ.get("KIMI_SM80_GEMV_PLAN"):
+        from vllm.models.kimi_k3.nvidia.ops.sm80_gemv import try_gemv
+        return try_gemv(x,weight)
+    return None
+
+
 class _SM80MeasuredLinear(UnquantizedLinearMethod):
     def apply(self, layer, x, bias=None):
         if bias is None and not envs.VLLM_BATCH_INVARIANT:
-            from vllm.models.kimi_k3.nvidia.ops.sm80_gemv import try_gemv
-            out=try_gemv(x,layer.weight)
+            out=_try_sm80_measured(x,layer.weight)
             if out is not None:
                 return out
         return super().apply(layer,x,bias)
@@ -1067,7 +1084,9 @@ def enable_kimi_k3_low_latency_gemm(
     """
     if dtype != torch.bfloat16:
         return
-    if current_platform.is_device_capability(80) and os.environ.get("KIMI_SM80_GEMV_PLAN"):
+    if current_platform.is_device_capability(80) and _sm80_plans_enabled():
+        from vllm.models.kimi_k3.nvidia.ops.sm80_skinny_plan import warmup
+        warmup()
         # Only unquantized LinearBase; no MoE/embedding/collective semantics changed.
         for child in module.modules():
             if isinstance(child, LinearBase) and type(child.quant_method) is UnquantizedLinearMethod:

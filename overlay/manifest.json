@@ -109,7 +109,7 @@
     {
       "path": "vllm/models/kimi_k3/nvidia/low_latency_gemm.py",
       "base_blob": "7064fbdd33aed6c1341527df35b83c15a10334be",
-      "origin": "Local measured-only SM80 BF16 C1 GEMV dispatch; no change for unmeasured shapes or other batch sizes."
+      "origin": "Local measured-only SM80 BF16 C1 GEMV dispatch; no change for unmeasured shapes or other batch sizes.; optional measured CuTe plans for M=1..16 (including DSpark verify widths)"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_gemv.py",
@@ -195,6 +195,11 @@
       "path": "vllm/model_executor/layers/quantization/online/lm_head.py",
       "base_blob": "57bb87301e42d6208f3f1bd937462eaf3700b7a9",
       "origin": "PR #69177 source-pinned backport; W8A16 fallback CUDA only; no target lm_head quantization; GPU tests pending"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/ops/sm80_skinny_plan.py",
+      "base_blob": null,
+      "origin": "Local measured-only dispatcher using #64636 SM80-compatible CuTe kernel, runtime fingerprints and warmup; GPU parity pending"
     }
   ]
 }

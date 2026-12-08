@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Measured-only BF16 GEMV for SM80. No global architecture spoof or quantization change."""
+import hashlib
 import json
 import os
 from functools import lru_cache
@@ -15,7 +16,7 @@ def _gemv(x,w,p,y,N:tl.constexpr,K:tl.constexpr,
     s=tl.program_id(1)
     kk=tl.arange(0,BK)
     acc=tl.full((BN,BK),0,tl.float32)
-    for step in range(triton.cdiv(K,BK*SPLIT)):
+    for step in range(tl.cdiv(K,BK*SPLIT)):
         k=(step*SPLIT+s)*BK+kk
         xx=tl.load(x+k,k<K,other=0).to(tl.float32)
         ww=tl.load(w+n[:,None]*K+k[None,:],
@@ -57,6 +58,8 @@ def measured_plan():
         raise ValueError("invalid measured SM80 GEMV plan")
     if data.get("gpu")!=torch.cuda.get_device_name() or data.get("torch")!=torch.__version__:
         raise ValueError("GEMV plan runtime/GPU mismatch; regenerate the plan")
+    if data.get("cuda")!=torch.version.cuda or data.get("triton")!=triton.__version__ or data.get("kernel_sha256")!=hashlib.sha256(Path(__file__).read_bytes()).hexdigest():
+        raise ValueError("GEMV plan CUDA/Triton/kernel mismatch; regenerate the plan")
     return {tuple(map(int,key.split("x"))):tuple(value)
             for key,value in data["winners"].items()}
 

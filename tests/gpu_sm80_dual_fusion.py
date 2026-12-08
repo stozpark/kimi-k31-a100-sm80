@@ -102,8 +102,7 @@ def moe_ref(x,raw1,raw2,s1,s2,ids,scores,emap,beta,linear,qdq):
             y[i]+=(d.float()*scores[i,j].to(BF).float()).to(BF).float().squeeze(0)
     return y.to(BF)
 
-def moe_case(k,n,m,qdq,configs):
-    e,r=64,16
+def moe_case(k,n,m,qdq,configs,e,ge,r,moe_mode):
     raw1=torch.randint(0,256,(e,2*n,k//2),device=DEV,dtype=torch.uint8)
     raw2=torch.randint(0,256,(e,k,n//2),device=DEV,dtype=torch.uint8)
     # Normalized synthetic weights avoid overflow through the SiTU path.
@@ -122,13 +121,19 @@ def moe_case(k,n,m,qdq,configs):
     config=ApplyMoEActivationConfig(activation_situ_beta=beta,activation_situ_linear_beta=linear)
     scores=torch.rand(m,r,device=DEV,dtype=torch.float32)
     scores/=scores.sum(-1,keepdim=True)
+    bytes_per_expert=sum(w[0].numel()*w.element_size() for w in (w1,w2,p1,p2))
+    num_rotations=max(4,min(math.ceil(96*2**20/(max(1,r//2)*bytes_per_expert)),
+                            max(1,e//r)))
     ids_list=[torch.stack([(torch.arange(r,device=DEV)+(i*3+j*r))%e for i in range(m)]).int().contiguous()
-              for j in range(4)]
+              for j in range(num_rotations)]
     # Simulate TP-local and EP-local mappings separately.
-    emap=torch.arange(e*2,device=DEV,dtype=torch.int32)
-    emap[e:]=-1
-    ep_ids=ids_list[0].clone()
-    ep_ids[:,1::2]+=e
+    emap=None
+    ep_ids=None
+    if moe_mode!="tp":
+        emap=torch.arange(ge,device=DEV,dtype=torch.int32)
+        emap[e:]=-1
+        ep_ids=ids_list[0].clone()
+        ep_ids[:,1::2]+=e
     def act(activation,output,input,**kw):
         apply_moe_activation(activation,output,input,activation_config=config,**kw)
         if qdq:
@@ -144,7 +149,11 @@ def moe_case(k,n,m,qdq,configs):
         out=torch.empty_like(x)
         assert try_fused_mxfp4(x,*wv,ids,scores,emap,out,beta,linear,qdq,config=c)
         return out
-    refs=[(ids_list[0],None),(ep_ids,emap)]
+    refs=[]
+    if moe_mode!='ep':
+        refs.append((ids_list[0],None))
+    if moe_mode!='tp':
+        refs.append((ep_ids,emap))
     truth=[moe_ref(x,raw1,raw2,s1,s2,ids,scores,mp,beta,linear,qdq) for ids,mp in refs]
     stock_out=[stock(ids,mp) for ids,mp in refs]
     for a,b in zip(stock_out,truth):
@@ -152,7 +161,6 @@ def moe_case(k,n,m,qdq,configs):
     # Rotate over disjoint packed weight allocations. Reusing only the
     # 64 small synthetic experts can fit entirely inside A100's 40MB L2.
     # Guarantee >=96 MiB of unique selected weight bytes even in the EP arm.
-    bytes_per_expert=sum(w[0].numel()*w.element_size() for w in (w1,w2,p1,p2))
     bank_local=set(int(v) for ids in ids_list for v in ids[:,::2].flatten().tolist())
     banks=max(1,math.ceil(96*2**20/(len(bank_local)*bytes_per_expert)))
     # Separate allocations, not a larger fake expert table: otherwise the
@@ -162,11 +170,14 @@ def moe_case(k,n,m,qdq,configs):
         wsets.append((w1.clone(),w2.clone(),
                      p1.view(torch.uint8).clone().view(p1.dtype),
                      p2.view(torch.uint8).clone().view(p2.dtype)))
-    ep_list=[ids.clone() for ids in ids_list]
-    for ids in ep_list:
-        ids[:,1::2]+=e
-    arms=[("tp",[ids_list[0]],None,ids_list),
-          ("ep",[ep_ids],emap,ep_list)]
+    arms=[]
+    if moe_mode!="ep":
+        arms.append(("tp",[ids_list[0]],None,ids_list))
+    if moe_mode!="tp":
+        ep_list=[ids.clone() for ids in ids_list]
+        for ids in ep_list:
+            ids[:,1::2]+=e
+        arms.append(("ep",[ep_ids],emap,ep_list))
     baseline={}
     for mode,hot,mp,cold in arms:
         baseline[mode]=(graph_us([lambda ids=ids,mp=mp:stock(ids,mp) for ids in hot]),
@@ -190,11 +201,92 @@ def moe_case(k,n,m,qdq,configs):
                          for ws in wsets for ids in cold])
             bh,bc=baseline[mode]
             records.append(dict(op="moe",mode=mode,m=m,k=k,n=n,qdq=qdq,config=c,
+                                experts=e,global_experts=e if mp is None else ge,topk=r,
                                 stock_us=bc,fast_us=cu,speedup=min(bh/hu,bc/cu),
                                 stock_hot_us=bh,fast_hot_us=hu,hot_speedup=bh/hu,
                                 cold_speedup=bc/cu,cold_min_bytes=banks*len(bank_local)*bytes_per_expert,
                                 max_relative_error=max(errors)))
     return records
+
+
+def kda_reference(ar,conv,state,indices,weight,a_log,dt_bias):
+    # Independent PyTorch recurrence/conv reference. No calls to either
+    # production recurrent kernel. Supports trailing graph padding.
+    x,g,b,cu,acc=ar
+    _,t,h,d=g.shape
+    out=torch.zeros((1,t,h,d),device=x.device,dtype=BF)
+    for i in range(cu.numel()-1):
+        bos,end=int(cu[i]),int(cu[i+1])
+        accepted=int(acc[i])
+        if bos==end or not 1<=accepted<=indices.shape[1]:
+            continue
+        ci,si=int(indices[i,0]),int(indices[i,accepted-1])
+        if not (0<ci<conv.shape[0] and 0<si<state.shape[0]):
+            continue
+        history=conv[ci,:,accepted-1:accepted+2].float().clone()
+        s=state[si].float().clone()
+        conv[ci,:,:2]=history[:,1:].to(BF)
+        for j in range(bos,end):
+            current=x[j].float()
+            window=torch.cat((history,current[:,None]),dim=-1)
+            z=(window*weight).sum(-1)
+            z=F.silu(z).to(BF).float().view(3,h,d)
+            q,k,v=z.unbind(0)
+            q=q/(q.square().sum(-1,keepdim=True)+1e-6).sqrt()*d**-.5
+            k=k/(k.square().sum(-1,keepdim=True)+1e-6).sqrt()
+            decay=(-5.*(a_log.exp()[:,None]*(g[0,j].float()+dt_bias.view(h,d))).sigmoid()).exp()
+            s=s*decay[:,None,:]
+            delta=(v-(s*k[:,None,:]).sum(-1))*b[0,j].float().sigmoid()[:,None]
+            s=s+delta[:,:,None]*k[:,None,:]
+            out[0,j]=(s*q[:,None,:]).sum(-1).to(BF)
+            dest=int(indices[i,j-bos])
+            if 0<dest<state.shape[0]:
+                state[dest]=s
+            conv[ci,:,j-bos+2]=x[j]
+            history=window[:,1:]
+    return out
+
+def graph_replay_parity(full,short,conv0,seed,idx,weight,a,dt,bv,mode):
+    # Change acceptance counts, valid lengths, and live request slots AFTER
+    # graph capture. Test against an independent FP32 recurrence each replay.
+    fixed=[v.clone() for v in full]
+    ii=idx.clone()
+    cv,st=conv0.clone(),seed.clone()
+    def call():
+        x,g,b,cu,acc=fixed
+        return try_sm80_kda_verify(x,weight,cv,g,b,a,dt,st,cu,ii,acc,-5.,
+                                  v_tile=bv,prep_mode=mode)
+    assert call() is not None
+    torch.cuda.synchronize()
+    graph=torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        y=call()
+    cv.copy_(conv0);st.copy_(seed)
+    rc,rs=conv0.clone(),seed.clone()
+    for ar,pad_last in ((full,False),(short,False),(full,True),(full,False)):
+        x,g,b,cu,acc=ar
+        for dst,src in zip(fixed[:3],(x,g,b)):
+            dst.zero_()
+            if dst.ndim==2:
+                dst[:src.shape[0]].copy_(src)
+            else:
+                dst[:,:src.shape[1]].copy_(src)
+        fixed[3].copy_(cu)
+        fixed[4].copy_(acc)
+        ii.copy_(idx)
+        if pad_last:
+            fixed[3][-1].copy_(fixed[3][-2])
+            ii[-1].zero_()
+            fixed[4][-1]=1
+        # Same physical allocations; metadata changes, not recompilation.
+        expected=kda_reference(fixed,rc,rs,ii,weight,a,dt)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(y,expected,rtol=.03,atol=.004)
+        torch.testing.assert_close(cv,rc,rtol=0,atol=0)
+        torch.testing.assert_close(st,rs,rtol=.03,atol=.003)
+        end=int(fixed[3][-1])
+        assert (y[:,end:]==0).all().item()
 
 def make_conv(slots,dim,width,layout):
     if layout=="SD":
@@ -238,14 +330,19 @@ def kda_case(h,width,nr,layout,bvs,prep_modes):
         return y
     records=[]
     for bv,mode in itertools.product(bvs,prep_modes):
-        c1,c2=conv0.clone(),conv0.clone()
-        s1,s2=seed.clone(),seed.clone()
+        c1,c2,cr=conv0.clone(),conv0.clone(),conv0.clone()
+        s1,s2,sr=seed.clone(),seed.clone(),seed.clone()
         for ar in (full,short,full):
             z=stock(ar,c1,s1)
             y=fast(ar,c2,s2,bv,mode)
+            ref=kda_reference(ar,cr,sr,idx,weight,a,dt)
             torch.testing.assert_close(y,z,rtol=.03,atol=.004)
+            torch.testing.assert_close(y,ref,rtol=.03,atol=.004)
             torch.testing.assert_close(c2,c1,rtol=0,atol=0)
+            torch.testing.assert_close(c2,cr,rtol=0,atol=0)
             torch.testing.assert_close(s2,s1,rtol=.03,atol=.003)
+            torch.testing.assert_close(s2,sr,rtol=.03,atol=.003)
+        graph_replay_parity(full,short,conv0,seed,idx,weight,a,dt,bv,mode)
         # An invalid initial slot may not read or mutate either cache.
         bad=idx.clone()
         bad[0,:]=-1
@@ -273,6 +370,10 @@ def main():
     p.add_argument("--quick",action="store_true")
     p.add_argument("--full-sweep",action="store_true")
     p.add_argument("--rows",type=int,nargs="+",default=[1,4,5,6,8])
+    p.add_argument("--moe-mode",choices=["tp","ep","both"],default="both")
+    p.add_argument("--experts",type=int,default=64,help="actual local expert count")
+    p.add_argument("--global-experts",type=int,help="EP global count; default 2*experts")
+    p.add_argument("--topk",type=int,default=16)
     p.add_argument("--heads",type=int,nargs="+",default=[6,12])
     p.add_argument("--widths",type=int,nargs="+",default=[4,5,6,8])
     p.add_argument("--shapes",nargs="+",default=["512x256","1536x256","2048x256","2048x512"],
@@ -281,6 +382,9 @@ def main():
     a=p.parse_args()
     assert torch.cuda.get_device_capability()==(8,0)
     assert (torch.version.cuda or "").startswith("13.")
+    ge=a.global_experts or 2*a.experts
+    if not (1<=a.topk<=32 and a.topk<=a.experts and (a.moe_mode=="tp" or ge>=2*a.experts)):
+        p.error("require topk<=local experts and EP global count>=2*local experts")
     torch.manual_seed(2718)
     torch.backends.cuda.matmul.allow_tf32=False
     results=[]
@@ -293,7 +397,7 @@ def main():
                  [(32,64,1),(32,64,2),(32,64,4),(32,64,8),(32,32,2),
                   (32,128,2),(64,64,2),(16,64,2)])
         for (k,n),m,qdq in itertools.product(shapes,[1,5] if a.quick else a.rows,[False,True]):
-            results+=moe_case(k,n,m,qdq,configs)
+            results+=moe_case(k,n,m,qdq,configs,a.experts,ge,a.topk,a.moe_mode)
             print("MoE",k,n,m,qdq,"passed",flush=True)
     if a.op in ("all","kda"):
         cases=itertools.product(a.heads,[5] if a.quick else a.widths,[1,2],["SD","DS"])

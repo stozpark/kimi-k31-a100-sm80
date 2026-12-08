@@ -41,11 +41,11 @@ def active_plan(device):
         return None
     return _load(name,device.index)
 
-def moe_config(p,k,n,m,qdq,has_map):
+def moe_config(p,k,n,m,qdq,has_map,e,ge,r):
     q=p.get("moe")
     if not q:
         return None
-    if ([k,n]!=q["shape"] or m not in q["rows"] or
+    if ([k,n]!=q["shape"] or [e,ge,r]!=q["routing"] or m not in q["rows"] or
         bool(qdq) not in q["qdq"] or ("ep" if has_map else "tp")!=q["mode"]):
         return None
     return tuple(q["config"])

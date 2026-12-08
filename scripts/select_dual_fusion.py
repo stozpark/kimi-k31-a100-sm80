@@ -38,6 +38,9 @@ def main():
     p.add_argument("--rows",type=int,nargs="+",default=[1,5])
     p.add_argument("--qdq",choices=["on","off","both"],default="both")
     p.add_argument("--moe-mode",choices=["tp","ep"],default="tp")
+    p.add_argument("--experts",type=int,default=64)
+    p.add_argument("--global-experts",type=int)
+    p.add_argument("--topk",type=int,default=16)
     p.add_argument("--heads",type=int,choices=[6,12],required=True)
     p.add_argument("--width",type=int,default=5)
     p.add_argument("--layout",choices=["SD","DS","both"],default="both")
@@ -52,8 +55,10 @@ def main():
         p.error("report is not a completed fingerprinted hot/cold parity sweep")
     k,n=map(int,a.moe_shape.lower().split("x"))
     qdq=[False,True] if a.qdq=="both" else [a.qdq=="on"]
+    ge=a.experts if a.moe_mode=="tp" else (a.global_experts or 2*a.experts)
     mr=[r for r in data["results"] if r.get("op")=="moe" and
-        (r["k"],r["n"],r.get("mode"))==(k,n,a.moe_mode)]
+        (r["k"],r["n"],r.get("mode"),r.get("experts"),r.get("global_experts"),r.get("topk"))==
+        (k,n,a.moe_mode,a.experts,ge,a.topk) and r.get("cold_min_bytes",0)>=96*2**20]
     m=choose(mr,set(itertools.product(a.rows,qdq)),
              lambda r:(r["m"],r["qdq"]),lambda r:tuple(r["config"]),a.min_gain)
     kr=[r for r in data["results"] if r.get("op")=="kda" and
@@ -66,7 +71,7 @@ def main():
     flags=[]
     if m:
         bn,bk,rg=m["config"]
-        plan["moe"]=dict(shape=[k,n],rows=a.rows,qdq=qdq,mode=a.moe_mode,config=[bn,bk,rg])
+        plan["moe"]=dict(shape=[k,n],routing=[a.experts,ge,a.topk],rows=a.rows,qdq=qdq,mode=a.moe_mode,config=[bn,bk,rg])
         flags+=["--fused-moe"]
     if d:
         bv,prep=d["config"]

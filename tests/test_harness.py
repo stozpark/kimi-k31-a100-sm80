@@ -9,6 +9,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import launch
 import profile_bench
 import rank
+import select_dual_fusion
 import target_profiles
 import verify_runtime
 
@@ -71,6 +72,17 @@ class Tests(unittest.TestCase):
             launch.command(self.args(extra=["--fused-kda-verify"]))
         with self.assertRaises(ValueError):
             launch.command(self.args(extra=["--fused-moe","--moe","auto"]))
+
+    def test_fusion_selection_rejects_incomplete_or_regressed_cases(self):
+        choose=select_dual_fusion.choose
+        records=[{"case":1,"config":[32,64,2],"speedup":1.3},
+                 {"case":5,"config":[32,64,2],"speedup":1.1},
+                 {"case":1,"config":[64,64,2],"speedup":2.0},
+                 {"case":1,"config":[16,32,1],"speedup":1.5},
+                 {"case":5,"config":[16,32,1],"speedup":0.99}]
+        winner=choose(records,{1,5},lambda r:r["case"],lambda r:tuple(r["config"]),1.05)
+        self.assertEqual(winner["config"],(32,64,2))
+        self.assertIsNone(choose(records,{1,5,8},lambda r:r["case"],lambda r:tuple(r["config"]),1.05))
 
     def test_invalid_pp_partition(self):
         with self.assertRaises(ValueError):

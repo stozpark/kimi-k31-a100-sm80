@@ -118,6 +118,7 @@ def parser():
     p.add_argument("--moe-tile-n",type=int,choices=[16,32,64],default=32)
     p.add_argument("--moe-tile-k",type=int,choices=[32,64,128],default=64)
     p.add_argument("--moe-route-group",type=int,choices=[1,2,4,8,16,32],default=2)
+    p.add_argument("--kda-prep",choices=["vector","serial"],default="vector")
     p.add_argument("--kda-v-tile",type=int,choices=[4,8,16,32],default=8)
     p.add_argument("--mla-vector-reduce",action="store_true",help="opt-in vectorized split merge after parity")
     p.add_argument("--mla-splits", type=int, choices=[0,1,2,4,8,16,32], default=0, help="0 uses stock heuristic")
@@ -153,6 +154,7 @@ def main():
     env['KIMI_SM80_MOE_TILE_K']=str(a.moe_tile_k)
     env['KIMI_SM80_MOE_ROUTE_GROUP']=str(a.moe_route_group)
     env['KIMI_SM80_KDA_V_TILE']=str(a.kda_v_tile)
+    env['KIMI_SM80_KDA_PREP']=a.kda_prep
     env['VLLM_PP_TRANSPORT']='nccl'
     if a.pp_layers:
         env['VLLM_PP_LAYER_PARTITION']=a.pp_layers

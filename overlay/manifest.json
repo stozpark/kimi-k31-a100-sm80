@@ -214,7 +214,7 @@
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_kda_verify.py",
       "base_blob": null,
-      "origin": "Local opt-in two-stage SM80 speculative KDA: conv4+SiLU+QK normalization+decay/beta, tiled register recurrence, original candidate state slots; physical parity pending"
+      "origin": "Local opt-in two-stage SM80 speculative KDA: conv4+SiLU+QK normalization+decay/beta, tiled register recurrence, original candidate state slots; physical parity pending; vectorized all-verify-position preparation per Q/K/V/head, serial reference candidate preserved"
     },
     {
       "path": "vllm/model_executor/layers/quantization/utils/mxfp8_utils.py",

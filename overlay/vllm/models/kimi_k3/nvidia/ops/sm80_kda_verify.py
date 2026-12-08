@@ -104,6 +104,69 @@ def _prepare(X,Wgt,Conv,RawG,RawB,A,Dt,CU,IDX,ACC,P,Beta,
 
 
 @triton.jit
+def _prepare_vector(X,Wgt,Conv,RawG,RawB,A,Dt,CU,IDX,ACC,P,Beta,
+                    T:tl.constexpr,H:tl.constexpr,W:tl.constexpr,
+                    CS:tl.constexpr,SS:tl.constexpr,
+                    XS:tl.constexpr,WD:tl.constexpr,WW:tl.constexpr,
+                    C0:tl.constexpr,C1:tl.constexpr,C2:tl.constexpr,
+                    GS:tl.constexpr,BS:tl.constexpr,IS:tl.constexpr,AS:tl.constexpr,
+                    LOWER:tl.constexpr,D:tl.constexpr,BT:tl.constexpr):
+    # One CTA per (request,head,Q/K/V). Parallelize ALL verify positions.
+    # Each CTA owns its cache channels, so it may roll history after loading
+    # all original accepted history; no inter-CTA dependency or race.
+    r=tl.program_id(0)
+    h=tl.program_id(1)
+    c=tl.program_id(2)
+    bos,length,accepted,conv,initial,range_ok,valid=_sequence(
+        CU,IDX,ACC,r,T,W,IS,AS,CS,SS)
+    if not valid:
+        return
+    d=tl.arange(0,D)
+    t=tl.arange(0,BT)
+    ch=(c*H+h)*D+d
+    cache=Conv+conv*C0+ch*C1
+    previous=cache+(accepted-1)*C2
+    h0=tl.load(previous).to(tl.float32)
+    h1=tl.load(previous+C2).to(tl.float32)
+    h2=tl.load(previous+2*C2).to(tl.float32)
+    acc=tl.full((BT,D),0,tl.float32)
+    for j in tl.static_range(4):
+        offset=t+j-3
+        x=tl.load(X+(bos+offset[:,None])*XS+ch[None,:],
+                  (offset[:,None]>=0)&(t[:,None]<length),other=0.).to(tl.float32)
+        past=tl.where(offset[:,None]==-3,h0[None,:],
+                     tl.where(offset[:,None]==-2,h1[None,:],h2[None,:]))
+        x=tl.where(offset[:,None]>=0,x,past)
+        w=tl.load(Wgt+ch*WD+j*WW).to(tl.float32)
+        acc+=x*w[None,:]
+    y=(acc/(1.+tl.exp(-acc))).to(tl.bfloat16).to(tl.float32)
+    if c<2:
+        y=y/tl.sqrt(tl.sum(y*y,1)[:,None]+1.e-6)
+    if c==0:
+        y=y*(D**-0.5)
+    tl.store(P+((bos+t[:,None])*H+h)*4*D+c*D+d[None,:],
+             y,t[:,None]<length)
+    x=tl.load(X+(bos+t[:,None])*XS+ch[None,:],
+              t[:,None]<length,other=0.)
+    tl.debug_barrier()
+    tl.store(cache,h1)
+    tl.store(cache+C2,h2)
+    tl.store(cache[None,:]+(t[:,None]+2)*C2,x,t[:,None]<length)
+
+    if c==2:
+        # Fold the independent gate and beta into the V CTA.
+        a=exp(tl.load(A+h).to(tl.float32))
+        dt=tl.load(Dt+h*D+d).to(tl.float32)
+        raw=tl.load(RawG+(bos+t[:,None])*GS+h*D+d[None,:],
+                    t[:,None]<length,other=0.).to(tl.float32)
+        decay=exp(LOWER*tl.sigmoid(a*(raw+dt[None,:])))
+        tl.store(P+((bos+t[:,None])*H+h)*4*D+3*D+d[None,:],
+                 decay,t[:,None]<length)
+        beta=tl.sigmoid(tl.load(RawB+(bos+t)*BS+h,t<length,other=0.).to(tl.float32))
+        tl.store(Beta+(bos+t)*H+h,beta,t<length)
+
+
+@triton.jit
 def _recur(P,Beta,State,CU,IDX,ACC,Out,
            T:tl.constexpr,H:tl.constexpr,W:tl.constexpr,
            CS:tl.constexpr,SS:tl.constexpr,IS:tl.constexpr,AS:tl.constexpr,
@@ -142,7 +205,7 @@ def _recur(P,Beta,State,CU,IDX,ACC,Out,
 
 def try_sm80_kda_verify(x,weight,conv,raw_g,raw_beta,a_log,dt_bias,state,
                         cu_seqlens,indices,accepted,lower_bound,out=None,
-                        *,v_tile=None):
+                        *,v_tile=None,prep_mode=None):
     """Return None before any mutation if unsupported. Otherwise run both
     kernels. All tensors are local rank tensors; no new collective or slot.
     """
@@ -193,12 +256,18 @@ def try_sm80_kda_verify(x,weight,conv,raw_g,raw_beta,a_log,dt_bias,state,
     logger.info_once("SM80 fused KDA speculative verification selected.")
     p=torch.empty((t,h,4,d),dtype=torch.float32,device=x.device)
     b=torch.empty((t,h),dtype=torch.float32,device=x.device)
-    _prepare[(nr,h)](x,weight,conv,raw_g,raw_beta,a_log,dt_bias,
+    mode=prep_mode or os.environ.get("KIMI_SM80_KDA_PREP","vector")
+    if mode not in ("vector","serial"):
+        raise ValueError("invalid KIMI_SM80_KDA_PREP")
+    prep=_prepare_vector if mode=="vector" else _prepare
+    grid=(nr,h,3) if mode=="vector" else (nr,h)
+    extra={"BT":triton.next_power_of_2(w)} if mode=="vector" else {}
+    prep[grid](x,weight,conv,raw_g,raw_beta,a_log,dt_bias,
         cu_seqlens,indices,accepted,p,b,t,h,w,conv.shape[0],state.shape[0],
         x.stride(0),weight.stride(0),weight.stride(1),
         conv.stride(0),conv.stride(1),conv.stride(2),raw_g.stride(1),
         raw_beta.stride(1),indices.stride(0),accepted.stride(0),
-        float(lower_bound),d,num_warps=4,num_stages=1)
+        float(lower_bound),d,num_warps=4,num_stages=1,**extra)
     _recur[(nr,h,triton.cdiv(d,bv))](p,b,state,cu_seqlens,indices,accepted,
         out,t,h,w,conv.shape[0],state.shape[0],indices.stride(0),
         accepted.stride(0),state.stride(0),out.stride(1),d,bv,

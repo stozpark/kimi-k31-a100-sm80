@@ -163,7 +163,7 @@ def make_conv(slots,dim,width,layout):
         return torch.randn(slots,width,dim,device=DEV,dtype=BF).transpose(1,2)*.125
     return torch.randn(slots,dim,width,device=DEV,dtype=BF)*.125
 
-def kda_case(h,width,nr,layout,bvs):
+def kda_case(h,width,nr,layout,bvs,prep_modes):
     d=128
     slots=nr*width+2
     conv0=make_conv(slots,3*h*d,width+2,layout)
@@ -193,18 +193,18 @@ def kda_case(h,width,nr,layout,bvs):
         return fused_recurrent_kda(q=q,k=k,v=v,raw_g=g,raw_beta=b,
                  A_log=a,dt_bias=dt,lower_bound=-5.,initial_state=s,
                  cu_seqlens=cu,ssm_state_indices=idx,num_accepted_tokens=acc)[0]
-    def fast(args,c,s,bv,ii=idx):
+    def fast(args,c,s,bv,mode,ii=idx):
         x,g,b,cu,acc=args
-        y=try_sm80_kda_verify(x,weight,c,g,b,a,dt,s,cu,ii,acc,-5.,v_tile=bv)
+        y=try_sm80_kda_verify(x,weight,c,g,b,a,dt,s,cu,ii,acc,-5.,v_tile=bv,prep_mode=mode)
         assert y is not None
         return y
     records=[]
-    for bv in bvs:
+    for bv,mode in itertools.product(bvs,prep_modes):
         c1,c2=conv0.clone(),conv0.clone()
         s1,s2=seed.clone(),seed.clone()
         for ar in (full,short,full):
             z=stock(ar,c1,s1)
-            y=fast(ar,c2,s2,bv)
+            y=fast(ar,c2,s2,bv,mode)
             torch.testing.assert_close(y,z,rtol=.03,atol=.004)
             torch.testing.assert_close(c2,c1,rtol=0,atol=0)
             torch.testing.assert_close(s2,s1,rtol=.03,atol=.003)
@@ -215,7 +215,7 @@ def kda_case(h,width,nr,layout,bvs):
         if nr==1:
             bad[0,:]=slots+1
         cb,sb=conv0.clone(),seed.clone()
-        out=fast(full,cb,sb,bv,bad)
+        out=fast(full,cb,sb,bv,mode,bad)
         if nr<=2:
             assert (out==0).all().item()
             torch.testing.assert_close(cb,conv0,rtol=0,atol=0)
@@ -224,9 +224,9 @@ def kda_case(h,width,nr,layout,bvs):
         c1,c2=conv0.clone(),conv0.clone()
         s1,s2=seed.clone(),seed.clone()
         old=graph_us([lambda:stock(full,c1,s1)])
-        new=graph_us([lambda:fast(full,c2,s2,bv)])
+        new=graph_us([lambda:fast(full,c2,s2,bv,mode)])
         records.append(dict(op="kda",heads=h,width=width,requests=nr,layout=layout,
-                            v_tile=bv,stock_us=old,fast_us=new,speedup=old/new))
+                            v_tile=bv,prep_mode=mode,stock_us=old,fast_us=new,speedup=old/new))
     return records
 
 def main():
@@ -247,13 +247,14 @@ def main():
         if a.quick:
             shapes=shapes[:1]
         configs=[(32,64,2)] if a.quick else list(itertools.product((16,32,64),(32,64,128),(1,2,4,8,16)))
-        for (k,n),m,qdq in itertools.product(shapes,[1,5] if a.quick else [1,4,5,8],[False,True]):
+        for (k,n),m,qdq in itertools.product(shapes,[1,5] if a.quick else [1,4,5,6,8],[False,True]):
             results+=moe_case(k,n,m,qdq,configs)
             print("MoE",k,n,m,qdq,"passed",flush=True)
     if a.op in ("all","kda"):
         cases=itertools.product([6,12],[5] if a.quick else [4,5,6,8],[1,2],["SD","DS"])
         for h,w,r,layout in cases:
-            results+=kda_case(h,w,r,layout,[8] if a.quick else [4,8,16,32])
+            results+=kda_case(h,w,r,layout,[8] if a.quick else [4,8,16,32],
+                              ['vector'] if a.quick else ['vector','serial'])
             print("KDA",h,w,r,layout,"passed",flush=True)
     output=Path(a.out);output.parent.mkdir(parents=True,exist_ok=True)
     output.write_text(json.dumps(dict(status="component_checks_passed",

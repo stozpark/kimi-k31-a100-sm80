@@ -1,5 +1,8 @@
 # Kimi K3.1 Pro / A100 SM80 / CUDA 13
 
+## Target decode candidate
+See [FINAL_TARGET.md](docs/FINAL_TARGET.md) for the integrated fast branch, build commands, launch profiles and real acceptance benchmark. This branch is experimental and has no measured 50/100 tok/s result yet.
+
 **Experimental source-pinned SM80 port with build, kernel checks and latency tuning. Not GPU-certified.**
 
 Target: moonshotai/Kimi-K3.1-Pro, original compressed MXFP4 weights, 3 or 4 nodes of 8 A100 80GB GPUs, CUDA 13.x only. Text-first for coding agents. Primary metric: single-request decode tok/s, with quality and long-context parity gates. 50 and 100 tok/s are engineering targets, not predictions.

@@ -115,6 +115,11 @@
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_gemv.py",
       "base_blob": null,
       "origin": "Local Triton FP32 accumulation GEMV with split-K; must pass physical GPU parity and graph timing."
+    },
+    {
+      "path": "tests/models/kimi_k3/test_kda.py",
+      "base_blob": "b35bb7ffc7d37f316078efaa880b92eef0a21985",
+      "origin": "Extend upstream native KDA regression to TP16 H=6, SD/DS state; run with KIMI_SM80_NATIVE_KDA=1"
     }
   ]
 }

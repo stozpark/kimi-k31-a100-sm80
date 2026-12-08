@@ -20,6 +20,18 @@ def command(a):
         raise ValueError("TP24/32 requires explicit --experimental-tp and kernel shape audit")
     if a.kv != "bfloat16":
         raise ValueError("SM80 baseline requires explicit BF16 latent KV")
+    if a.native_kda and a.spec:
+        raise ValueError("native fused KDA is non-speculative only")
+    if a.fused_markov and not a.spec:
+        raise ValueError("fused Markov requires DSpark")
+    if a.native_kda and tp not in (8,16):
+        raise ValueError("native KDA TP8/16 only in this candidate")
+    if a.draft_tp not in (None,1,tp):
+        raise ValueError("draft TP must be 1 or target TP")
+    if a.pp_layers:
+        parts=[int(x) for x in a.pp_layers.split(",")]
+        if len(parts)!=pp or min(parts)<1 or sum(parts)!=93:
+            raise ValueError("PP layer partition must contain PP positive counts summing to 93")
     if a.spec and not a.draft:
         raise ValueError("local pinned draft path required")
     if a.spec and pp > 1 and not a.experimental_spec_pp:
@@ -36,6 +48,8 @@ def command(a):
            "--max-num-batched-tokens", str(a.batch_tokens),
            "--gpu-memory-utilization", str(a.mem), "--kv-cache-dtype", a.kv,
            "--attention-backend", "TRITON_MLA_SPARSE",
+           "--mamba-ssm-cache-dtype", "float32",
+           "--additional-config", json.dumps({"decode_backend":"stock","kda_decode_backend":"native" if a.native_kda else "triton"}),
            "--tokenizer-mode", "kimi_k3", "--reasoning-parser", "kimi_k3", "--enable-auto-tool-choice", "--tool-call-parser", "kimi_k3",
            "--enable-prefix-caching" if a.prefix else "--no-enable-prefix-caching"]
     if a.rank:
@@ -45,15 +59,23 @@ def command(a):
     if a.graph == "eager":
         cmd += ["--enforce-eager"]
     else:
-        cmd += ["--compilation-config", json.dumps({"cudagraph_mode":"FULL_DECODE_ONLY"})]
+        config={"cudagraph_mode":"FULL_DECODE_ONLY"}
+        if a.seqs<=8:
+            config["decode_cudagraph_capture_request_sizes"]=list(range(1,a.seqs+1))
+        cmd += ["--compilation-config",json.dumps(config)]
     if a.moe:
         cmd += ["--moe-backend", a.moe]
     if a.ep:
         cmd += ["--enable-expert-parallel"]
     if a.spec:
-        cmd += ["--speculative-config", json.dumps({"method":"dspark", "model":a.draft,
-                "num_speculative_tokens":a.spec, "draft_sample_method":"probabilistic",
-                "rejection_sample_method":"block", "enable_adaptive_verification":False})]
+        spec={"method":"dspark", "model":a.draft,
+              "num_speculative_tokens":a.spec,"draft_sample_method":"probabilistic",
+              "rejection_sample_method":"block","enable_adaptive_verification":False,
+              "draft_tensor_parallel_size":a.draft_tp or tp,
+              "kv_cache_dtype":"bfloat16"}
+        if a.draft_attention != "auto":
+            spec["attention_backend"]=a.draft_attention
+        cmd += ["--speculative-config",json.dumps(spec)]
     if a.api_key_env and not os.environ.get("VLLM_API_KEY"):
         raise ValueError("set VLLM_API_KEY")
     return cmd
@@ -65,6 +87,9 @@ def parser():
     p.add_argument("--head", required=True)
     p.add_argument("--model", required=True)
     p.add_argument("--draft")
+    p.add_argument("--draft-tp",type=int)
+    p.add_argument("--draft-attention",choices=["auto","FLASH_ATTN","TRITON_MLA"],default="auto")
+    p.add_argument("--pp-layers",help="comma-separated explicit layer counts, sum=93")
     p.add_argument("--bind", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--master-port", type=int, default=29501)
@@ -76,7 +101,8 @@ def parser():
     p.add_argument("--moe", choices=["auto","marlin"], default="marlin", help="verify MXFP4+SiTU+QDQ on SM80 before serving")
     p.add_argument("--graph", choices=["eager","decode"], default="eager")
     p.add_argument("--spec", type=int, choices=[0,3,4,5,7], default=0)
-    for flag in ("prefix","ep","text-only","experimental-tp","experimental-spec-pp","api-key-env","run"):
+    for flag in ("prefix","ep","text-only","experimental-tp","experimental-spec-pp","api-key-env","run",
+                 "native-kda","fused-markov","pack-dsa"):
         p.add_argument("--"+flag, action="store_true")
     p.add_argument("--iface", help="verified private network interface")
     p.add_argument("--mqa-ctas-per-sm", type=int, choices=[2,4,6,8,12,16], default=8)
@@ -103,6 +129,14 @@ def main():
     env.setdefault('NCCL_DEBUG','WARN')
     env['KIMI_SM80_MQA_CTAS_PER_SM']=str(a.mqa_ctas_per_sm)
     env['KIMI_SM80_MLA_SPLITS']=str(a.mla_splits)
+    env['KIMI_SM80_NATIVE_KDA']='1' if a.native_kda else '0'
+    env['KIMI_SM80_FUSED_MARKOV']='1' if a.fused_markov else '0'
+    env['KIMI_SM80_PACK_DSA']='1' if a.pack_dsa else '0'
+    env['VLLM_PP_TRANSPORT']='nccl'
+    if a.pp_layers:
+        env['VLLM_PP_LAYER_PARTITION']=a.pp_layers
+    else:
+        env.pop('VLLM_PP_LAYER_PARTITION',None)
     os.execvpe(cmd[0],cmd,env)
 
 if __name__=='__main__': main()

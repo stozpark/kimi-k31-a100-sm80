@@ -721,7 +721,7 @@ class KimiK3DSAAttention(nn.Module):
             and os.environ.get("KIMI_SM80_PACK_DSA") == "1"
             and not getattr(attn, "use_shardq", False)
             and not getattr(self.mla_attn, "dcp_q_replicate", False)
-            and self.qk_rope_head_dim == 0
+            and self.qk_rope_head_dim in (0, 64)
         )
         if not (
             indexer.use_fused_k_insert

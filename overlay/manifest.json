@@ -54,12 +54,12 @@
     {
       "path": "vllm/model_executor/layers/mamba/ops/causal_conv1d.py",
       "base_blob": "bec2b97c9a462643bb77917d7925e28baa1c2d59",
-      "origin": "PR #50021 NVIDIA KDA/causal conv/state-copy bounds, relevant hunks rebased onto pinned main; 2 hunks; CUDA runtime untested"
+      "origin": "PR #50021 NVIDIA KDA/causal conv/state-copy bounds, relevant hunks rebased onto pinned main; 2 hunks; CUDA runtime untested; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/third_party/kda/fused_recurrent.py",
       "base_blob": "e65c95670d62cbd54457db6915eacb249a5594be",
-      "origin": "PR #50021 NVIDIA KDA/causal conv/state-copy bounds, relevant hunks rebased onto pinned main; 3 hunks; CUDA runtime untested; guard actual index width and state-slot upper bound in fallback"
+      "origin": "PR #50021 NVIDIA KDA/causal conv/state-copy bounds, relevant hunks rebased onto pinned main; 3 hunks; CUDA runtime untested; guard actual index width and state-slot upper bound in fallback; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable"
     },
     {
       "path": "vllm/v1/worker/mamba_utils.py",
@@ -79,12 +79,12 @@
     {
       "path": "csrc/kimi_k3/fused_kda_decode_kernel.cu",
       "base_blob": "60628e12c7e7d87a8bb980df57a344ecb30860c3",
-      "origin": "Local opt-in SM80 native fused KDA candidate: Ampere cp.async/BF16, disable pre-SM90 PDL, add H=6 specialization; requires CUDA build/parity. Based on pinned upstream.; guard negative and out-of-range cache slots, check cp.async alignment and launch result"
+      "origin": "Local opt-in SM80 native fused KDA candidate: Ampere cp.async/BF16, disable pre-SM90 PDL, add H=6 specialization; requires CUDA build/parity. Based on pinned upstream.; guard negative and out-of-range cache slots, check cp.async alignment and launch result; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/kda.py",
       "base_blob": "738c9f37e0dcb23d0ad112259949f65974933f93",
-      "origin": "Local opt-in SM80 native fused KDA candidate: Ampere cp.async/BF16, disable pre-SM90 PDL, add H=6 specialization; requires CUDA build/parity. Based on pinned upstream.; optional SM80 two-stage speculative verification integration"
+      "origin": "Local opt-in SM80 native fused KDA candidate: Ampere cp.async/BF16, disable pre-SM90 PDL, add H=6 specialization; requires CUDA build/parity. Based on pinned upstream.; optional SM80 two-stage speculative verification integration; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable"
     },
     {
       "path": "tests/v1/spec_decode/test_dspark_fused_markov.py",
@@ -119,7 +119,7 @@
     {
       "path": "tests/models/kimi_k3/test_kda.py",
       "base_blob": "b35bb7ffc7d37f316078efaa880b92eef0a21985",
-      "origin": "Extend upstream native KDA regression to TP16 H=6, SD/DS state; run with KIMI_SM80_NATIVE_KDA=1; invalid index and padding memory safety regression"
+      "origin": "Extend upstream native KDA regression to TP16 H=6, SD/DS state; run with KIMI_SM80_NATIVE_KDA=1; invalid index and padding memory safety regression; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable"
     },
     {
       "path": "vllm/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py",
@@ -204,7 +204,7 @@
     {
       "path": "vllm/model_executor/layers/fused_moe/experts/sm80_mxfp4_fused.py",
       "base_blob": null,
-      "origin": "Local SM80 MXFP4 direct Marlin layout fused W13+SiTU+software MXFP8 QDQ and grouped W2+router+reduce; experimental, no new weight copy"
+      "origin": "Local SM80 MXFP4 direct Marlin layout fused W13+SiTU+software MXFP8 QDQ and grouped W2+router+reduce; experimental, no new weight copy; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable"
     },
     {
       "path": "vllm/model_executor/layers/fused_moe/experts/marlin_moe.py",
@@ -214,7 +214,7 @@
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_kda_verify.py",
       "base_blob": null,
-      "origin": "Local opt-in two-stage SM80 speculative KDA: conv4+SiLU+QK normalization+decay/beta, tiled register recurrence, original candidate state slots; physical parity pending; vectorized all-verify-position preparation per Q/K/V/head, serial reference candidate preserved"
+      "origin": "Local opt-in two-stage SM80 speculative KDA: conv4+SiLU+QK normalization+decay/beta, tiled register recurrence, original candidate state slots; physical parity pending; vectorized all-verify-position preparation per Q/K/V/head, serial reference candidate preserved; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable"
     },
     {
       "path": "vllm/model_executor/layers/quantization/utils/mxfp8_utils.py",

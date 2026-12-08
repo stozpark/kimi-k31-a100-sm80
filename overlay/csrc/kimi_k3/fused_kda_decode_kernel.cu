@@ -335,9 +335,10 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
   constexpr int kLocalDim = kFixedHeads * kDimK;
   // Graph padding may carry negative state indices. Never form pointers into
   // an invalid recurrent or convolution cache slot, even for a dummy row.
-  if (slot < 0 || static_cast<int64_t>(slot) >= strides.num_slots) {
+  if (slot < 0 || (ssm_state_indices != nullptr && slot == 0) ||
+      static_cast<int64_t>(slot) >= strides.num_slots) {
     if (tid < kDimV) {
-      out[static_cast<int64_t>(i_n) * kLocalDim + i_hv * kDimV + tid] =
+      out[static_cast<int64_t>(bos) * kLocalDim + i_hv * kDimV + tid] =
           bf16_store(0.0f);
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900

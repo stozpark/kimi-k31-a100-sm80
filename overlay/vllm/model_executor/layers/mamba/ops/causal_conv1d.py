@@ -827,12 +827,10 @@ def _causal_conv1d_update_kernel(
         conv_state_indices_ptr + idx_seq * stride_state_indices
     ).to(tl.int64)
 
-    if HAS_NULL_BLOCK:  # noqa
-        if conv_states_input_coord == null_block_id:
-            # not processing as this is not the actual sequence
-            if PDL_SUPPORTED:
-                tl.extra.cuda.gdc_launch_dependents()
-            return
+    # Reject invalid slots before ANY history read or cache store.
+    invalid_slot = (conv_states_input_coord < 0) | (conv_states_input_coord >= num_cache_lines)
+    if HAS_NULL_BLOCK:
+        invalid_slot = invalid_slot | (conv_states_input_coord == null_block_id)
 
     max_seqlen = seqlen  # launch-wide max_query_len: the spec-decode state row width
     if IS_VARLEN:
@@ -850,6 +848,16 @@ def _causal_conv1d_update_kernel(
         o_offset = idx_seq * stride_o_seq
 
     if query_start_index == query_end_index:
+        if PDL_SUPPORTED:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+
+    if invalid_slot:
+        if PDL_SUPPORTED:
+            tl.extra.cuda.gdc_wait()
+        for idx_token in tl.range(seqlen):
+            tl.store(o_ptr + o_offset + idx_token * stride_o_token +
+                     idx_feats * stride_o_dim, 0., mask=idx_feats < dim)
         if PDL_SUPPORTED:
             tl.extra.cuda.gdc_launch_dependents()
         return

@@ -516,6 +516,7 @@ def fused_recurrent_kda_packed_decode_kernel(
     stride_beta_token,
     stride_state_token: tl.constexpr,
     stride_state_indices,
+    NUM_STATE_SLOTS: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -540,7 +541,7 @@ def fused_recurrent_kda_packed_decode_kernel(
 
     state_idx = tl.load(state_indices + i_n * stride_state_indices).to(tl.int64)
     p_out = out + (i_n * H + i_h) * V + o_v
-    if state_idx <= 0:
+    if (state_idx <= 0) | (state_idx >= NUM_STATE_SLOTS):
         tl.store(p_out, tl.zeros([BV], dtype=tl.float32), mask=mask_v)
         return
 
@@ -673,6 +674,7 @@ def fused_recurrent_kda_packed_decode(
         stride_beta_token=raw_beta.stride(1),
         stride_state_token=initial_state.stride(0),
         stride_state_indices=state_indices.stride(0),
+        NUM_STATE_SLOTS=initial_state.shape[0],
         H=H,
         K=K,
         V=V,

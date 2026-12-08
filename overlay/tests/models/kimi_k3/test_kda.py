@@ -2004,13 +2004,13 @@ def test_native_kda_invalid_state_slots(num_heads):
         conv_state_dtype=torch.bfloat16, recurrent_state_dtype=torch.float32
     ):
         pytest.skip("native KDA unavailable")
-    h, d, b, slots = num_heads, 128, 3, 2
+    h, d, b, slots = num_heads, 128, 4, 2
     dim = h * d
     x = torch.zeros(b, 3 * dim, device=DEVICE, dtype=torch.bfloat16)
     weight = torch.zeros(3, 4, dim, device=DEVICE, dtype=torch.float32)
     conv = torch.ones(slots, 3, 3 * dim, device=DEVICE, dtype=torch.bfloat16).transpose(1, 2)
     state = torch.ones(slots, h, d, d, device=DEVICE, dtype=torch.float32)
-    indices = torch.tensor([-1, slots, 1], device=DEVICE, dtype=torch.int32)
+    indices = torch.tensor([-1, 0, slots, 1], device=DEVICE, dtype=torch.int32)
     conv_seed, state_seed = conv[0].clone(), state[0].clone()
     out = ops.fused_kda_decode(
         x=x, weight=weight, bias=None, conv_state=conv,
@@ -2021,6 +2021,6 @@ def test_native_kda_invalid_state_slots(num_heads):
         state_indices=indices, state=state, lower_bound=-5.0,
     )
     torch.cuda.synchronize()
-    assert (out[:, :2] == 0).all().item()
+    assert (out[:, :3] == 0).all().item()
     torch.testing.assert_close(conv[0], conv_seed, rtol=0, atol=0)
     torch.testing.assert_close(state[0], state_seed, rtol=0, atol=0)

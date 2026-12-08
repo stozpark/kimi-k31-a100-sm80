@@ -26,7 +26,7 @@ logger = init_logger(__name__)
 
 
 @triton.jit
-def _sequence(CU, IDX, ACC, r, T:tl.constexpr, W:tl.constexpr,
+def _sequence(CU, IDX, ACC, r, T, W:tl.constexpr,
               IS:tl.constexpr, AS:tl.constexpr, CS:tl.constexpr,
               SS:tl.constexpr):
     bos=tl.load(CU+r).to(tl.int64)
@@ -41,9 +41,9 @@ def _sequence(CU, IDX, ACC, r, T:tl.constexpr, W:tl.constexpr,
     return bos,length,accepted,conv,initial,range_ok,valid
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _prepare(X,Wgt,Conv,RawG,RawB,A,Dt,CU,IDX,ACC,P,Beta,
-             T:tl.constexpr,H:tl.constexpr,W:tl.constexpr,
+             T,H:tl.constexpr,W:tl.constexpr,
              CS:tl.constexpr,SS:tl.constexpr,
              XS:tl.constexpr,WD:tl.constexpr,WW:tl.constexpr,
              C0:tl.constexpr,C1:tl.constexpr,C2:tl.constexpr,
@@ -103,9 +103,9 @@ def _prepare(X,Wgt,Conv,RawG,RawB,A,Dt,CU,IDX,ACC,P,Beta,
         tl.store(Beta+(bos+t)*H+h,beta)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _prepare_vector(X,Wgt,Conv,RawG,RawB,A,Dt,CU,IDX,ACC,P,Beta,
-                    T:tl.constexpr,H:tl.constexpr,W:tl.constexpr,
+                    T,H:tl.constexpr,W:tl.constexpr,
                     CS:tl.constexpr,SS:tl.constexpr,
                     XS:tl.constexpr,WD:tl.constexpr,WW:tl.constexpr,
                     C0:tl.constexpr,C1:tl.constexpr,C2:tl.constexpr,
@@ -166,17 +166,25 @@ def _prepare_vector(X,Wgt,Conv,RawG,RawB,A,Dt,CU,IDX,ACC,P,Beta,
         tl.store(Beta+(bos+t)*H+h,beta,t<length)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _recur(P,Beta,State,CU,IDX,ACC,Out,
-           T:tl.constexpr,H:tl.constexpr,W:tl.constexpr,
+           T,H:tl.constexpr,W:tl.constexpr,
            CS:tl.constexpr,SS:tl.constexpr,IS:tl.constexpr,AS:tl.constexpr,
-           ST:tl.constexpr,OS:tl.constexpr,D:tl.constexpr,BV:tl.constexpr):
+           ST:tl.constexpr,OS:tl.constexpr,D:tl.constexpr,BV:tl.constexpr,
+           NR:tl.constexpr):
     r=tl.program_id(0)
     h=tl.program_id(1)
     v=tl.program_id(2)*BV+tl.arange(0,BV)
     k=tl.arange(0,D)
     bos,length,accepted,conv,initial,range_ok,valid=_sequence(
         CU,IDX,ACC,r,T,W,IS,AS,CS,SS)
+    # Graph replay may have fewer real query tokens than the captured tensor.
+    # Only the last request CTA owns the trailing padded output rows.
+    if r == NR-1:
+        last=tl.load(CU+NR).to(tl.int64)
+        if (last>=0)&(last<=T):
+            for t in range(last,T):
+                tl.store(Out+t*OS+h*D+v,0.,v<D)
     if not valid:
         if range_ok:
             for t in range(length):
@@ -209,7 +217,7 @@ def try_sm80_kda_verify(x,weight,conv,raw_g,raw_beta,a_log,dt_bias,state,
     """Return None before any mutation if unsupported. Otherwise run both
     kernels. All tensors are local rank tensors; no new collective or slot.
     """
-    if not (current_platform.is_cuda() and current_platform.is_device_capability(80)):
+    if not (x.is_cuda and current_platform.is_cuda() and current_platform.is_device_capability(80)):
         return None
     if (raw_g.ndim!=4 or raw_beta.ndim!=3 or x.ndim!=2 or
             indices.ndim!=2 or accepted is None or accepted.ndim!=1 or
@@ -225,7 +233,8 @@ def try_sm80_kda_verify(x,weight,conv,raw_g,raw_beta,a_log,dt_bias,state,
             state.ndim==4 and state.shape[1:]==(h,d,d) and
             raw_beta.shape==(1,t,h) and raw_g.stride()[2:]==(d,1) and
             raw_beta.stride(2)==1 and x.stride(1)==1 and
-            indices.shape[0]>=nr and indices.stride(1)==1 and accepted.numel()>=nr and
+            x.stride(0)>=3*h*d and raw_g.stride(1)>=h*d and raw_beta.stride(1)>=h and
+            indices.shape[0]>=nr and indices.stride(1)==1 and indices.stride(0)>=w and accepted.numel()>=nr and
             cu_seqlens.is_contiguous() and indices.dtype in (torch.int32,torch.int64) and
             cu_seqlens.dtype in (torch.int32,torch.int64) and
             accepted.dtype in (torch.int32,torch.int64) and
@@ -248,7 +257,7 @@ def try_sm80_kda_verify(x,weight,conv,raw_g,raw_beta,a_log,dt_bias,state,
     if out is None:
         out=torch.empty((1,t,h,d),dtype=x.dtype,device=x.device)
     if not (out.shape==(1,t,h,d) and out.device==x.device and
-            out.dtype==x.dtype and out.stride()[2:]==(d,1)):
+            out.dtype==x.dtype and out.stride()[2:]==(d,1) and out.stride(1)>=h*d):
         return None
     bv=int(os.environ.get("KIMI_SM80_KDA_V_TILE","8")) if v_tile is None else int(v_tile)
     if bv not in (4,8,16,32):
@@ -270,6 +279,6 @@ def try_sm80_kda_verify(x,weight,conv,raw_g,raw_beta,a_log,dt_bias,state,
         float(lower_bound),d,num_warps=4,num_stages=1,**extra)
     _recur[(nr,h,triton.cdiv(d,bv))](p,b,state,cu_seqlens,indices,accepted,
         out,t,h,w,conv.shape[0],state.shape[0],indices.stride(0),
-        accepted.stride(0),state.stride(0),out.stride(1),d,bv,
+        accepted.stride(0),state.stride(0),out.stride(1),d,bv,nr,
         num_warps=1 if bv<=8 else 2 if bv==16 else 4,num_stages=1)
     return out

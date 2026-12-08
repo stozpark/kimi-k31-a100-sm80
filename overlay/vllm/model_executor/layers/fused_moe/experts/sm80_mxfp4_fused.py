@@ -12,7 +12,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, triton, tldevice
 from vllm.v1.attention.ops.common import (
     e4m3_uint8_to_f32,
     f32_to_e4m3_uint8,
@@ -65,12 +65,13 @@ def _weight(w, scale, e, n, k, N:tl.constexpr, K:tl.constexpr, valid):
 
 @triton.jit
 def _situ(g,u,BETA:tl.constexpr, LINEAR:tl.constexpr):
-    # Stable tanh expressed with sigmoid; stock rounds GEMM1 before SiTU.
+    # Match the stock tanhf form and BF16 boundary; avoid cancellation
+    # in 2*sigmoid(x)-1 near zero.
     g = g.to(tl.bfloat16).to(tl.float32)
     u = u.to(tl.bfloat16).to(tl.float32)
-    a = BETA*(2.*tl.sigmoid(2.*g/BETA)-1.)*tl.sigmoid(g)
+    a = (0.5*BETA)*tldevice.tanh(g/BETA)*(1.+tldevice.tanh(g*.5))
     if LINEAR>0.:
-        u=LINEAR*(2.*tl.sigmoid(2.*u/LINEAR)-1.)
+        u=LINEAR*tldevice.tanh(u/LINEAR)
     return (a*u).to(tl.bfloat16).to(tl.float32)
 
 

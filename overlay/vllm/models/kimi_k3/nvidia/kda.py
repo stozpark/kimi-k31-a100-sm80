@@ -1304,7 +1304,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     if not envs.VLLM_BATCH_INVARIANT:
                         core_attn_out_spec = try_sm80_kda_verify(
                             mixed_qkv_spec,conv_weights,conv_state,g1_spec,beta_spec,
-                            self.A_log,self.dt_bias,recurrent_state,spec_cu_seqlens,
+                            self.A_log,self.dt_bias,recurrent_state,
+                            spec_query_start_loc if m.num_prefills == 0 and m.num_decodes == 0 else spec_cu_seqlens,
                             spec_state_indices_tensor,num_accepted_tokens,
                             self.gate_lower_bound,spec_out,
                         )

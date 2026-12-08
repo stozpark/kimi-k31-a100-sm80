@@ -105,6 +105,16 @@
       "path": "vllm/models/kimi_k3/nvidia/dsa.py",
       "base_blob": "93a9cf68cddd8a887b806c95281db43ed51dfba7",
       "origin": "Local opt-in SM80 BF16 DSA projection packing using upstream packed-weight views and standard cache insertion; gate overlap uses upstream stream events. GPU parity pending."
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/low_latency_gemm.py",
+      "base_blob": "7064fbdd33aed6c1341527df35b83c15a10334be",
+      "origin": "Local measured-only SM80 BF16 C1 GEMV dispatch; no change for unmeasured shapes or other batch sizes."
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/ops/sm80_gemv.py",
+      "base_blob": null,
+      "origin": "Local Triton FP32 accumulation GEMV with split-K; must pass physical GPU parity and graph timing."
     }
   ]
 }

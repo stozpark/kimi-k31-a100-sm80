@@ -887,7 +887,7 @@ class KimiK3DSAAttention(nn.Module):
         indexer = self.dsa_indexer
         attn = cast(Any, self.mla_attn.mla_attn)
         input_weight, query_weight = self._packed
-        q_c, kv_c, k_pe, index_k, index_weights = F.linear(
+        q_c, kv_c, k_pe, index_k, index_weights = low_latency_linear(
             hidden_states, input_weight
         ).split(
             [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim,
@@ -897,7 +897,7 @@ class KimiK3DSAAttention(nn.Module):
         q_c = self.q_a_layernorm(q_c.contiguous())
         kv_c = self.kv_a_layernorm(kv_c.contiguous())
         indexer._fused_k_insert(index_k, hidden_states.shape[0])
-        q, index_q = F.linear(q_c, query_weight).split(
+        q, index_q = low_latency_linear(q_c, query_weight).split(
             [self.num_local_heads * self.qk_head_dim,
              indexer.index_num_heads * indexer.index_head_dim], dim=-1
         )

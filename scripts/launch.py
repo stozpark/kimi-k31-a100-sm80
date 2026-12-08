@@ -55,7 +55,7 @@ def command(a):
            "--gpu-memory-utilization", str(a.mem), "--kv-cache-dtype", a.kv,
            "--attention-backend", "TRITON_MLA_SPARSE",
            "--mamba-ssm-cache-dtype", "float32",
-           "--additional-config", json.dumps({"decode_backend":"stock","kda_decode_backend":"native" if a.native_kda else "triton"}),
+           "--additional-config", json.dumps({"decode_backend":"auto","kda_decode_backend":"native" if a.native_kda else "triton"}),
            "--tokenizer-mode", "kimi_k3", "--reasoning-parser", "kimi_k3", "--enable-auto-tool-choice", "--tool-call-parser", "kimi_k3",
            "--enable-prefix-caching" if a.prefix else "--no-enable-prefix-caching"]
     if a.rank:

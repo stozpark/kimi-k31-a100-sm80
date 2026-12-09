@@ -235,6 +235,16 @@
       "path": "vllm/v1/worker/gpu_worker.py",
       "base_blob": "8056ada9723fcd641178e0b65c0ea8573dddb7b5",
       "origin": "Pinned worker with guarded static PP initialization and scheduler-driven direct/packed transport; default NCCL unchanged"
+    },
+    {
+      "path": "vllm/distributed/pp_transport/sm80_pp_graph.py",
+      "base_blob": null,
+      "origin": "Local opt-in per-edge raw NCCL send/receive CUDA Graphs, dedicated TP gather, startup wire check and teardown"
+    },
+    {
+      "path": "vllm/distributed/pp_transport/sm80_pp_pack.py",
+      "base_blob": null,
+      "origin": "Local opt-in bitwise SM80 Triton packet pack/unpack with per-field CTA ranges"
     }
   ]
 }

@@ -39,6 +39,15 @@ def command(a):
         parts=[int(x) for x in a.pp_layers.split(",")]
         if len(parts)!=pp or min(parts)<1 or sum(parts)!=93:
             raise ValueError("PP layer partition must contain PP positive counts summing to 93")
+    if a.pp_static != "off":
+        if pp <= 1 or tp not in (8, 16) or a.seqs != 1 or not a.text_only:
+            raise ValueError("static PP requires PP>1, TP8/16, C1 and --text-only")
+        if a.pp_static_rows > a.batch_tokens or a.pp_static_rows < a.spec+1:
+            raise ValueError("static PP rows must cover spec width+1 and fit batch tokens")
+        if a.draft_tp not in (None, tp):
+            raise ValueError("static PP qualification requires draft TP=target TP")
+    elif a.pp_pack_sampled:
+        raise ValueError("packed sampled broadcast requires --pp-static direct/packed")
     if a.spec and not a.draft:
         raise ValueError("local pinned draft path required")
     if a.spec and pp > 1 and not a.experimental_spec_pp:
@@ -119,6 +128,11 @@ def parser():
                  "native-kda","fused-markov","pack-dsa","fused-moe","fused-kda-verify","marlin-situ-qdq"):
         p.add_argument("--"+flag, action="store_true")
     p.add_argument("--iface", help="verified private network interface")
+    p.add_argument("--pp-static", choices=["off","direct","packed"], default="off",
+                   help="experimental metadata-free C1 NCCL PP; GPU parity required")
+    p.add_argument("--pp-static-rows", type=int, choices=range(1,9), default=8)
+    p.add_argument("--pp-pack-sampled", action="store_true",
+                   help="opt-in packed sampled tokens/counts broadcast; drafts remain separate")
     p.add_argument("--nsys-output", help="opt-in Nsight Systems capture prefix; node rank appended")
     p.add_argument("--nsys-delay", type=int, default=8, help="skip worker steps before capture")
     p.add_argument("--nsys-steps", type=int, default=20, help="maximum captured worker steps")
@@ -172,6 +186,9 @@ def main():
             p.error("fusion plan missing")
         env['KIMI_SM80_FUSION_PLAN']=str(plan)
     env['VLLM_PP_TRANSPORT']='nccl'
+    env['KIMI_SM80_STATIC_PP']=a.pp_static
+    env['KIMI_SM80_STATIC_PP_ROWS']=str(a.pp_static_rows)
+    env['KIMI_SM80_PP_PACK_SAMPLED']='1' if a.pp_pack_sampled else '0'
     if a.pp_layers:
         env['VLLM_PP_LAYER_PARTITION']=a.pp_layers
     else:

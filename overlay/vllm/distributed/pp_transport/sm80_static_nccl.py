@@ -251,6 +251,8 @@ class StaticNcclPP:
             fields = fields_of(self.persistent)
             if not fields:
                 reasons.append("empty receiver schema")
+            if fused_pack and len(fields) > 16:
+                reasons.append("fused pack supports at most 16 fields per PP edge")
             for t in self.persistent.values():
                 if (not t.is_cuda or not t.is_contiguous() or t.ndim < 1
                         or t.shape[0] < max_rows or math.prod(t.shape[1:]) == 0

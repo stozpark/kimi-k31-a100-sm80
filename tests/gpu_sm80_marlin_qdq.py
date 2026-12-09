@@ -126,6 +126,7 @@ def qdq_case(kind, rows, cols, configs):
             baseline()
             valid = same_bits(y,y_ref)
             del graph
+        x.copy_(original)
         elapsed = graph_us(lambda: candidate(config)) if valid else None
         record = dict(kind=kind,rows=rows,cols=cols,config=config,
                       bitwise=valid,stock_us=stock_us,candidate_us=elapsed,

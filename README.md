@@ -1,5 +1,11 @@
 # Kimi K3.1 Pro / A100 SM80 / CUDA 13
 
+## Static PP transport candidate
+
+See [STATIC_PP.md](docs/STATIC_PP.md) for opt-in metadata-free NCCL PP,
+synthetic distributed parity tests and same-image C1 comparisons. Default
+transport stays stock NCCL; no measured static PP speedup or GPU certification.
+
 ## Target decode candidate
 See [FINAL_TARGET.md](docs/FINAL_TARGET.md) for the integrated fast branch, build commands, launch profiles and real acceptance benchmark. This branch is experimental and has no measured 50/100 tok/s result yet.
 

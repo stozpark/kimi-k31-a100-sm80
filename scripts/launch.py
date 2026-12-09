@@ -42,6 +42,8 @@ def command(a):
         raise ValueError("local greedy requires C1 TP8, --text-only, greedy-standard, draft TP8")
     if a.draft_local_greedy and a.fused_markov:
         raise ValueError("local greedy replaces fused probabilistic Markov path")
+    if a.tp_ar != "auto" and tp != 8:
+        raise ValueError("explicit TP AR policy is restricted to TP8")
     if (a.ar_threads or a.ar_blocks or a.ar_algo != "auto") and (tp != 8 or a.tp_ar == "nccl"):
         raise ValueError("custom AR tuning needs node-local TP8 and custom/auto backend")
     if a.fused_markov and not a.spec:
@@ -205,13 +207,7 @@ def main():
     for key,value in [('KIMI_SM80_AR_THREADS',a.ar_threads),('KIMI_SM80_AR_BLOCKS',a.ar_blocks),('VLLM_CUSTOM_ALLREDUCE_ALGO',None if a.ar_algo=='auto' else a.ar_algo)]:
         if value is None: env.pop(key,None)
         else: env[key]=str(value)
-    if a.tp_ar=='custom':
-        env['VLLM_ALLREDUCE_USE_FLASHINFER']='0'
-        env['VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC']='0'
-        env['VLLM_ALLREDUCE_USE_SYMM_MEM']='0'
-        env['KIMI_SM80_REQUIRE_CUSTOM_AR']='1'
-    else:
-        env.pop('KIMI_SM80_REQUIRE_CUSTOM_AR',None)
+    env['KIMI_SM80_TP_AR']=a.tp_ar
     env['KIMI_SM80_MQA_CTAS_PER_SM']=str(a.mqa_ctas_per_sm)
     env['KIMI_SM80_MLA_SPLITS']=str(a.mla_splits)
     env['KIMI_SM80_MLA_VECTOR_REDUCE']='1' if a.mla_vector_reduce else '0'

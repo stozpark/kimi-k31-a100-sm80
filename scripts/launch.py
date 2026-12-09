@@ -23,8 +23,12 @@ def command(a):
         raise ValueError("SM80 baseline requires explicit BF16 latent KV")
     if a.fused_kda_verify and not a.spec:
         raise ValueError("fused KDA verification requires DSpark")
-    if a.fused_moe and a.moe != "marlin":
-        raise ValueError("SM80 fused MoE requires Marlin packed weights")
+    if (a.fused_moe or a.moe_mma) and a.moe != "marlin":
+        raise ValueError("SM80 custom MoE requires Marlin packed weights")
+    if a.fused_moe and a.moe_mma:
+        raise ValueError("choose either --fused-moe or --moe-mma, not both")
+    if a.moe_mma and tp not in (8,16):
+        raise ValueError("SM80 MMA MoE is qualified for testing on TP8/16 only")
     if a.native_kda and a.spec:
         raise ValueError("native fused KDA is non-speculative only")
     if a.draft_head != "none" and not a.spec:
@@ -142,6 +146,12 @@ def parser():
     p.add_argument("--nsys-steps", type=int, default=20, help="maximum captured worker steps")
     p.add_argument("--mqa-ctas-per-sm", type=int, choices=[2,4,6,8,12,16], default=8)
     p.add_argument("--fusion-plan",help="JSON plan from select_dual_fusion; same path on every rank")
+    p.add_argument("--moe-mma", action="store_true", help="experimental grouped BF16 Tensor Core MXFP4 MoE")
+    p.add_argument("--mma-n", type=int, choices=[32,64], default=32)
+    p.add_argument("--mma-k", type=int, choices=[32,64,128], default=64)
+    p.add_argument("--mma-split-w13", type=int, choices=[1,2,4,8], default=2)
+    p.add_argument("--mma-split-w2", type=int, choices=[1,2,4,8], default=2)
+    p.add_argument("--mma-warps", type=int, choices=[4,8], default=4)
     p.add_argument("--moe-tile-n",type=int,choices=[16,32,64],default=32)
     p.add_argument("--moe-tile-k",type=int,choices=[32,64,128],default=64)
     p.add_argument("--moe-route-group",type=int,choices=[1,2,4,8,16,32],default=2)
@@ -176,6 +186,14 @@ def main():
     env['KIMI_SM80_FUSED_MARKOV']='1' if a.fused_markov else '0'
     env['KIMI_SM80_PACK_DSA']='1' if a.pack_dsa else '0'
     env['KIMI_SM80_FUSED_MOE']='1' if a.fused_moe else '0'
+    env['KIMI_SM80_MOE_MMA']='1' if a.moe_mma else '0'
+    env['KIMI_SM80_MMA_N']=str(a.mma_n)
+    env['KIMI_SM80_MMA_K']=str(a.mma_k)
+    env['KIMI_SM80_MMA_SPLIT_W13']=str(a.mma_split_w13)
+    env['KIMI_SM80_MMA_SPLIT_W2']=str(a.mma_split_w2)
+    env['KIMI_SM80_MMA_WARPS']=str(a.mma_warps)
+    if a.moe_mma:
+        env['VLLM_ENABLE_STARTUP_PLAN']='0'
     env['KIMI_SM80_MARLIN_SITU_QDQ']='1' if a.marlin_situ_qdq else '0'
     env['KIMI_SM80_FUSED_KDA_VERIFY']='1' if a.fused_kda_verify else '0'
     env['KIMI_SM80_MOE_TILE_N']=str(a.moe_tile_n)

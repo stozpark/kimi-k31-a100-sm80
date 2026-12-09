@@ -11,11 +11,6 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def _minimum(a, b):
-    return tl.minimum(a, b)
-
-
-@triton.jit
 def _maximum(a, b):
     return tl.maximum(a, b)
 
@@ -24,8 +19,9 @@ def _maximum(a, b):
 def _align(Ids, Sorted, Experts, Total, C: tl.constexpr, E: tl.constexpr,
            B: tl.constexpr, R: tl.constexpr, CAP: tl.constexpr):
     i = tl.arange(0, R)
-    ids = tl.load(Ids + i, i < C, other=-1).to(tl.int32)
-    valid = (i < C) & (ids >= 0) & (ids < E)
+    raw = tl.load(Ids + i, i < C, other=-1)
+    valid = (i < C) & (raw >= 0) & (raw < E)
+    ids = tl.where(valid, raw, 0).to(tl.int32)
     # Unique keys sort stably by expert and then original route ID.
     key = tl.where(valid, ids * R + i, E * R + i)
     key = tl.sort(key, descending=False)

@@ -39,6 +39,8 @@ def command(a):
         parts=[int(x) for x in a.pp_layers.split(",")]
         if len(parts)!=pp or min(parts)<1 or sum(parts)!=93:
             raise ValueError("PP layer partition must contain PP positive counts summing to 93")
+    if a.pp_fused_pack and a.pp_static not in ("packed", "graph"):
+        raise ValueError("fused packing requires --pp-static packed/graph")
     if a.pp_static != "off":
         if pp <= 1 or tp not in (8, 16) or a.seqs != 1 or not a.text_only:
             raise ValueError("static PP requires PP>1, TP8/16, C1 and --text-only")
@@ -47,7 +49,7 @@ def command(a):
         if a.draft_tp not in (None, tp):
             raise ValueError("static PP qualification requires draft TP=target TP")
     elif a.pp_pack_sampled:
-        raise ValueError("packed sampled broadcast requires --pp-static direct/packed")
+        raise ValueError("packed sampled broadcast requires an enabled static PP transport")
     if a.spec and not a.draft:
         raise ValueError("local pinned draft path required")
     if a.spec and pp > 1 and not a.experimental_spec_pp:
@@ -128,9 +130,11 @@ def parser():
                  "native-kda","fused-markov","pack-dsa","fused-moe","fused-kda-verify","marlin-situ-qdq"):
         p.add_argument("--"+flag, action="store_true")
     p.add_argument("--iface", help="verified private network interface")
-    p.add_argument("--pp-static", choices=["off","direct","packed"], default="off",
+    p.add_argument("--pp-static", choices=["off","direct","packed","graph"], default="off",
                    help="experimental metadata-free C1 NCCL PP; GPU parity required")
     p.add_argument("--pp-static-rows", type=int, choices=range(1,9), default=8)
+    p.add_argument("--pp-fused-pack", action="store_true",
+                   help="one-launch Triton packing/unpacking; compare against copies")
     p.add_argument("--pp-pack-sampled", action="store_true",
                    help="opt-in packed sampled tokens/counts broadcast; drafts remain separate")
     p.add_argument("--nsys-output", help="opt-in Nsight Systems capture prefix; node rank appended")
@@ -188,6 +192,10 @@ def main():
     env['VLLM_PP_TRANSPORT']='nccl'
     env['KIMI_SM80_STATIC_PP']=a.pp_static
     env['KIMI_SM80_STATIC_PP_ROWS']=str(a.pp_static_rows)
+    env['KIMI_SM80_PP_FUSED_PACK']='1' if a.pp_fused_pack else '0'
+    if a.pp_static != 'off':
+        # Re-profile memory: raw comms and graph pools change the budget.
+        env['VLLM_ENABLE_STARTUP_PLAN']='0'
     env['KIMI_SM80_PP_PACK_SAMPLED']='1' if a.pp_pack_sampled else '0'
     if a.pp_layers:
         env['VLLM_PP_LAYER_PARTITION']=a.pp_layers

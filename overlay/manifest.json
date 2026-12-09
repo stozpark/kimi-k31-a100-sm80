@@ -259,17 +259,17 @@
     {
       "path": "csrc/custom_all_reduce.cuh",
       "base_blob": "1a4d12ec3269f8b169aea13372f613217253de8c",
-      "origin": "SM80 TP8 custom IPC small-message geometry tuning, unchanged synchronization and math"
+      "origin": "SM80 TP8 custom IPC small-message geometry tuning, unchanged synchronization and math; guarded latent TP8 AR+RMSNorm fusion"
     },
     {
       "path": "vllm/distributed/device_communicators/custom_all_reduce.py",
       "base_blob": "3c6609b4f5ac7068e62c7e84e33c5e029b48ffc4",
-      "origin": "Collective agreement for custom AR launch geometry"
+      "origin": "Collective agreement for custom AR launch geometry; guarded latent TP8 AR+RMSNorm fusion"
     },
     {
       "path": "vllm/distributed/device_communicators/cuda_communicator.py",
       "base_blob": "1d938970b2a87ea47a1eaa89aea71a2cb429219b",
-      "origin": "Opt-in TP8 custom-vs-NCCL dispatch, collective startup validation"
+      "origin": "Opt-in TP8 custom-vs-NCCL dispatch, collective startup validation; guarded latent TP8 AR+RMSNorm fusion"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/dspark_mla.py",
@@ -310,6 +310,26 @@
       "path": "csrc/moe/marlin_moe_wna16/sm80_situ_epilogue.cuh",
       "base_blob": null,
       "origin": "Paired final W13 tile publication, non-spinning acquire/release epilogue; bitwise parity gate required"
+    },
+    {
+      "path": "csrc/custom_all_reduce.cu",
+      "base_blob": "07fca99ddd9e58874c5b26164579686dd6fbd37a",
+      "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary"
+    },
+    {
+      "path": "csrc/ops.h",
+      "base_blob": "912967422e623615d237f01cfcd784015705bd56",
+      "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary"
+    },
+    {
+      "path": "csrc/torch_bindings.cpp",
+      "base_blob": "a4e96a2b2ab5c4b468ce5b60b7827d7d6669fbfa",
+      "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/latent_moe_runner.py",
+      "base_blob": "724bfcbf44107204f4deb6c4b399506b9b31a5db",
+      "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary"
     }
   ]
 }

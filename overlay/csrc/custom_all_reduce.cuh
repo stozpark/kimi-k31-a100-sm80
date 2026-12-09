@@ -1,6 +1,9 @@
 #pragma once
 
 #include "custom_collective_common.cuh"
+#ifndef USE_ROCM
+#include "cub_helpers.h"
+#endif
 
 namespace vllm {
 
@@ -21,6 +24,40 @@ __global__ void __launch_bounds__(512, 1)
   }
   barrier_at_end<ngpus, true>(sg, self_sg, rank);
 }
+
+#if !defined(USE_ROCM) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+__global__ void sm80_tp8_reduce_rmsnorm(RankData* dp, RankSignals sg,
+    Signal* self_sg, nv_bfloat16* result, const nv_bfloat16* weight,
+    int rank, int width, float epsilon) {
+  // One CTA per token, exactly the stock BF16 RMSNorm vector width (8).
+  // The existing IPC protocol and absolute rank accumulation order remain.
+  using P = packed_t<nv_bfloat16>::P;
+  using A = packed_t<nv_bfloat16>::A;
+  const int idx = blockIdx.x * (width / P::size) + threadIdx.x;
+  const auto ranks = *dp;
+  barrier_at_start<8>(sg,self_sg,rank);
+  const P reduced = packed_reduce<P,8,A>((const P**)&ranks.ptrs[0],idx);
+  float variance=0.f;
+  #pragma unroll
+  for (int j=0;j<P::size;++j) {
+    float x=upcast_s(reduced.data[j]); // preserve AR BF16 round
+    variance += x*x;
+  }
+  using Reduce = cub::BlockReduce<float,1024>;
+  __shared__ typename Reduce::TempStorage storage;
+  __shared__ float inv;
+  variance=Reduce(storage).Reduce(variance,CubAddOp{},blockDim.x);
+  if (threadIdx.x==0) inv=rsqrtf(variance/width+epsilon);
+  __syncthreads();
+  P w=reinterpret_cast<const P*>(weight)[threadIdx.x];
+  P y;
+  #pragma unroll
+  for(int j=0;j<P::size;++j)
+    y.data[j]=downcast_s<nv_bfloat16>(upcast_s(reduced.data[j])*inv*upcast_s(w.data[j]));
+  reinterpret_cast<P*>(result)[idx]=y;
+  barrier_at_end<8,true>(sg,self_sg,rank);
+}
+#endif
 
 template <typename P>
 DINLINE P* get_tmp_buf(Signal* sg) {
@@ -352,6 +389,30 @@ class CustomAllreduce {
 #undef REDUCE_CASE
 #undef KL
   }
+
+#ifndef USE_ROCM
+  void allreduce_rmsnorm_sm80(cudaStream_t stream, nv_bfloat16* input,
+      nv_bfloat16* output, const nv_bfloat16* weight, int rows, int width, float eps) {
+    if (world_size_!=8 || !fully_connected_ || rows<1 || rows>8 ||
+        width<256 || width>8192 || width%256!=0)
+      throw std::runtime_error("unsupported SM80 TP8 latent AR+RMSNorm shape");
+    RankData* ptrs;
+    cudaStreamCaptureStatus status;
+    CUDACHECK(cudaStreamIsCapturing(stream,&status));
+    if(status==cudaStreamCaptureStatusActive) {
+      check_rank_data_capacity(graph_unreg_buffers_.size()+1);
+      ptrs=d_rank_data_base_+graph_unreg_buffers_.size();
+      graph_unreg_buffers_.push_back(input);
+    } else {
+      auto it=buffers_.find(input);
+      if(it==buffers_.end()) throw std::runtime_error("unregistered fused AR input");
+      ptrs=it->second;
+    }
+    sm80_tp8_reduce_rmsnorm<<<rows,width/8,0,stream>>>(
+        ptrs,sg_,self_sg_,output,weight,rank_,width,eps);
+    CUDACHECK(cudaGetLastError());
+  }
+#endif
 
   void allgather(cudaStream_t stream, void* input, void* output, int size_bytes,
                  int threads = 512, int block_limit = defaultBlockLimit);

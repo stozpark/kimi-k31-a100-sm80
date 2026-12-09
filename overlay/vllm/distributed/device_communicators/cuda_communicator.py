@@ -209,6 +209,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
 
         self._sm80_tp_ar = "auto"
+        self._sm80_latent_ar_norm = False
         if unique_name.split(":")[0] == "tp" and self.world_size > 1:
             mode = os.environ.get("KIMI_SM80_TP_AR", "auto")
             # Compare policies across ranks even when one rank uses auto.
@@ -220,12 +221,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 supported = (supported and self.ca_comm is not None
                              and not self.ca_comm.disabled
                              and self.ca_comm.fully_connected)
+            fused_norm = os.environ.get("KIMI_SM80_LATENT_AR_NORM","0") == "1"
+            supported = supported and (not fused_norm or mode == "custom")
             choices = [None] * self.world_size
             torch.distributed.all_gather_object(
-                choices, (mode, supported), group=self.cpu_group)
-            if any(choice != (mode, True) for choice in choices):
+                choices, (mode, fused_norm, supported), group=self.cpu_group)
+            if any(choice != (mode, fused_norm, True) for choice in choices):
                 raise RuntimeError("SM80 TP AR policy/topology inconsistent or unsupported")
             self._sm80_tp_ar = mode
+            self._sm80_latent_ar_norm = fused_norm
             if mode != "auto":
                 logger.info("SM80 TP all-reduce policy: %s", mode)
         if self.world_size > 1:

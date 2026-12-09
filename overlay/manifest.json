@@ -39,7 +39,7 @@
     {
       "path": "vllm/v1/attention/ops/mqa_logits_triton.py",
       "base_blob": null,
-      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob 689286442def9356ed15037a3872eb8f77de10ff; local bounded SM80 launch tuning; invalid physical pages masked to -inf; bounds-check logical request index and mask invalid rows"
+      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob 689286442def9356ed15037a3872eb8f77de10ff; local bounded SM80 launch tuning; invalid physical pages masked to -inf; bounds-check logical request index and mask invalid rows; opt-in same-request paired query tile reuse, stock kernel preserved"
     },
     {
       "path": "vllm/v1/attention/ops/triton_mla_sparse.py",
@@ -99,7 +99,7 @@
     {
       "path": "vllm/v1/worker/gpu/spec_decode/dspark/speculator.py",
       "base_blob": "2aeafb2b60ffee92e73e572a6756e893cfe5c921",
-      "origin": "PR #71753 head 39cdce0b596cce0eb94b2c963956ebb7b6529784, pinned and exact context rebased; runtime opt-in via KIMI_SM80_FUSED_MARKOV; no GPU validation"
+      "origin": "PR #71753 head 39cdce0b596cce0eb94b2c963956ebb7b6529784, pinned and exact context rebased; runtime opt-in via KIMI_SM80_FUSED_MARKOV; no GPU validation; guarded vocab-local greedy draft startup and dispatch"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/dsa.py",
@@ -255,6 +255,31 @@
       "path": "vllm/model_executor/layers/fused_moe/experts/sm80_mxfp4_mma.py",
       "base_blob": null,
       "origin": "Local experimental low-M SM80 BF16 MMA on MXFP4 Marlin layout; grouped expert routes, split-K, SiTU/QDQ and BF16 weighted reduction; GPU validation required"
+    },
+    {
+      "path": "csrc/custom_all_reduce.cuh",
+      "base_blob": "1a4d12ec3269f8b169aea13372f613217253de8c",
+      "origin": "SM80 TP8 custom IPC small-message geometry tuning, unchanged synchronization and math"
+    },
+    {
+      "path": "vllm/distributed/device_communicators/custom_all_reduce.py",
+      "base_blob": "3c6609b4f5ac7068e62c7e84e33c5e029b48ffc4",
+      "origin": "Collective agreement for custom AR launch geometry"
+    },
+    {
+      "path": "vllm/distributed/device_communicators/cuda_communicator.py",
+      "base_blob": "1d938970b2a87ea47a1eaa89aea71a2cb429219b",
+      "origin": "Opt-in TP8 custom-vs-NCCL dispatch, collective startup validation"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/dspark_mla.py",
+      "base_blob": "8b3118b25f638f090e11d3416e32133c8d7d7319",
+      "origin": "C1 local greedy draft with exact vocabulary coverage and compact rank-max gather"
+    },
+    {
+      "path": "vllm/v1/worker/gpu/spec_decode/dspark/config.py",
+      "base_blob": "946a49f3f0d6e9f92487d6119084c73711b47979",
+      "origin": "Opt-in SM80 TP8 K3 shared draft LM-head FP8 W8A16 private copy"
     }
   ]
 }

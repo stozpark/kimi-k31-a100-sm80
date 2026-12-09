@@ -36,6 +36,7 @@ class GraphPP:
     The stock lazy intermediate wrapper waits for the receive event on first
     use. The receiving stage's model CUDA graph uses the same input addresses.
     """
+    @torch.inference_mode()
     def __init__(self, transport, device):
         from vllm.distributed.pp_transport.sm80_static_nccl import unpack_packet
 

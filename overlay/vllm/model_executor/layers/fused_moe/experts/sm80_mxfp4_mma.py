@@ -77,6 +77,17 @@ def _qdq_rows(z, BM: tl.constexpr, BN: tl.constexpr):
 
 
 @triton.jit
+def _split_bounds(split, K: tl.constexpr, BK: tl.constexpr, SK: tl.constexpr):
+    # Balanced contiguous K-tile ranges, without entirely masked splits.
+    TILES: tl.constexpr = tl.cdiv(K, BK)
+    BASE: tl.constexpr = TILES // SK
+    REM: tl.constexpr = TILES % SK
+    start = split * BASE + tl.minimum(split, REM)
+    end = start + BASE + (split < REM).to(tl.int32)
+    return start, end
+
+
+@triton.jit
 def _w13_mma(X, W, S, Ids, Map, Experts, Rows, Act, Partial,
              M: tl.constexpr, R: tl.constexpr, E: tl.constexpr, GE: tl.constexpr,
              K: tl.constexpr, N: tl.constexpr, BM: tl.constexpr,
@@ -91,8 +102,9 @@ def _w13_mma(X, W, S, Ids, Map, Experts, Rows, Act, Partial,
         safe = tl.maximum(rr, 0)
         gate = tl.full((BM, BN), 0., tl.float32)
         up = tl.full((BM, BN), 0., tl.float32)
-        for step in range(tl.cdiv(K, BK * SK)):
-            k = (split * tl.cdiv(K, BK * SK) + step) * BK + tl.arange(0, BK)
+        start, end = _split_bounds(split, K, BK, SK)
+        for step in range(start, end):
+            k = step * BK + tl.arange(0, BK)
             x = tl.load(X + (safe[:, None] // R) * K + k[None, :],
                         (rr[:, None] >= 0) & (k[None, :] < K), other=0.).to(tl.bfloat16)
             # Dequantization uses the existing pinned Marlin inverse layout.
@@ -133,7 +145,7 @@ def _w13_merge(Partial, Ids, Map, Act, M: tl.constexpr, R: tl.constexpr,
 
 
 @triton.jit
-def _w2_mma(Act, W, S, Ids, Map, Experts, Rows, Partial,
+def _w2_mma(Act, W, S, Ids, Map, Experts, Rows, Router, Partial,
             M: tl.constexpr, R: tl.constexpr, E: tl.constexpr, GE: tl.constexpr,
             K: tl.constexpr, N: tl.constexpr, BM: tl.constexpr,
             BN: tl.constexpr, BK: tl.constexpr, SK: tl.constexpr,
@@ -145,12 +157,19 @@ def _w2_mma(Act, W, S, Ids, Map, Experts, Rows, Partial,
     if valid:
         safe = tl.maximum(rr, 0)
         acc = tl.full((BM, BN), 0., tl.float32)
-        for step in range(tl.cdiv(N, BK * SK)):
-            k = (split * tl.cdiv(N, BK * SK) + step) * BK + tl.arange(0, BK)
+        start, end = _split_bounds(split, N, BK, SK)
+        for step in range(start, end):
+            k = step * BK + tl.arange(0, BK)
             a = tl.load(Act + safe[:, None] * N + k[None, :],
                         (rr[:, None] >= 0) & (k[None, :] < N), other=0.).to(tl.bfloat16)
             w = tl.trans(_weight_bf16(W, S, e, n, k, K, N, valid))
             acc = tl.dot(a, w, acc)
+        if SK == 1:
+            # Fused BF16 router epilogue: halve route-output traffic when
+            # there is no split-K FP32 accumulation to preserve.
+            score = tl.load(Router + safe, rr >= 0, other=0.).to(tl.bfloat16).to(tl.float32)
+            z = acc.to(tl.bfloat16).to(tl.float32)
+            acc = (z * score[:, None]).to(tl.bfloat16).to(tl.float32)
         tl.store(Partial + (split * M * R + safe[:, None]) * K + n[None, :],
                  acc, (rr[:, None] >= 0) & (n[None, :] < K))
 
@@ -176,9 +195,12 @@ def _w2_merge(Partial, Ids, Map, Router, Out, M: tl.constexpr, R: tl.constexpr,
         v = tl.load(Partial + (split * M * R + row[:, None]) * K + n[None, :],
                     valid[:, None] & (n[None, :] < K), other=0.)
         acc += v
-    z = acc.to(tl.bfloat16).to(tl.float32)
-    score = tl.load(Router + row, valid, other=0.).to(tl.bfloat16).to(tl.float32)
-    weighted = (z * score[:, None]).to(tl.bfloat16).to(tl.float32)
+    if SK == 1:
+        weighted = acc
+    else:
+        z = acc.to(tl.bfloat16).to(tl.float32)
+        score = tl.load(Router + row, valid, other=0.).to(tl.bfloat16).to(tl.float32)
+        weighted = (z * score[:, None]).to(tl.bfloat16).to(tl.float32)
     tl.store(Out + m * K + n, tl.sum(weighted, 0), n < K)
 
 
@@ -226,7 +248,7 @@ def try_mma_mxfp4(x, w1, w2, s1, s2, ids, router, expert_map, output,
         return False
     c, bm = m*r, 16
     # Bound additional graph-pool workspace for the candidate, not model KV.
-    scratch_bytes = 2*c*n + 4*c*k*sk2 + (8*c*n*sk1 if sk1 > 1 else 0) + 4*c*(bm+1)
+    scratch_bytes = 2*c*n + (2 if sk2 == 1 else 4)*c*k*sk2 + (8*c*n*sk1 if sk1 > 1 else 0) + 4*c*(bm+1)
     if scratch_bytes > 64 * 2**20:
         return False
     ge = e if expert_map is None else expert_map.numel()
@@ -236,7 +258,8 @@ def try_mma_mxfp4(x, w1, w2, s1, s2, ids, router, expert_map, output,
     rows = torch.empty((c, bm), device=x.device, dtype=torch.int32) if m > 1 else ids
     act = torch.empty((c, n), device=x.device, dtype=x.dtype)
     partial1 = torch.empty((sk1, c, 2*n), device=x.device, dtype=torch.float32) if sk1 > 1 else act
-    partial2 = torch.empty((sk2, c, k), device=x.device, dtype=torch.float32)
+    partial2 = torch.empty((sk2, c, k), device=x.device,
+                           dtype=x.dtype if sk2 == 1 else torch.float32)
     if m > 1:
         _group_routes[(c,)](ids, emap, experts, rows, e, ge, c,
                             triton.next_power_of_2(c), bm, has_map, num_warps=4)
@@ -249,7 +272,7 @@ def try_mma_mxfp4(x, w1, w2, s1, s2, ids, router, expert_map, output,
                               bn, sk1, float(beta), float(linear_beta or 0.),
                               has_map, qdq, num_warps=4)
     g2 = _w2_mma[(c, k//bn, sk2)](
-        act, w2, s2.view(torch.uint8), ids, emap, experts, rows, partial2,
+        act, w2, s2.view(torch.uint8), ids, emap, experts, rows, router, partial2,
         m, r, e, ge, k, n, bm, bn, bk, sk2, has_map,
         num_warps=warps, num_stages=2)
     _w2_merge[(m, triton.cdiv(k, 64))](

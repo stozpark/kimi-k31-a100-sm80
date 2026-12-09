@@ -8,6 +8,8 @@ import argparse
 import itertools
 import json
 import math
+import os
+from types import SimpleNamespace
 from pathlib import Path
 import statistics
 
@@ -198,6 +200,58 @@ def align_cases():
     return rows
 
 
+def check_marlin_alignment():
+    # Compare complete W13 -> SiTU/QDQ -> W2 -> route reduction, not just
+    # sorted metadata. Real model shapes/weights must still be qualified.
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.marlin_moe import fused_marlin_moe
+    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+        prepare_moe_mxfp4_layer_for_marlin,
+    )
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import get_marlin_workspace
+    from vllm.scalar_type import scalar_types
+
+    e,k,n,r = 160,512,256,16
+    w1 = torch.randint(0,256,(e,2*n,k//2),device="cuda",dtype=torch.uint8)
+    w2 = torch.randint(0,256,(e,k,n//2),device="cuda",dtype=torch.uint8)
+    s1 = torch.full((e,2*n,k//32),120,device="cuda",dtype=torch.uint8)
+    s2 = torch.full((e,k,n//32),120,device="cuda",dtype=torch.uint8)
+    p1,p2,q1,q2,_,_ = prepare_moe_mxfp4_layer_for_marlin(
+        SimpleNamespace(params_dtype=torch.bfloat16),w1,w2,s1,s2,None,None)
+    workspace = get_marlin_workspace(torch.device("cuda"))
+    def activation(act,output,input,**kw):
+        assert act == MoEActivation.SITU
+        assert try_marlin_situ_qdq(input,output,4.,25.,config=(128,4,False))
+    prior = os.environ.get("KIMI_SM80_MARLIN_ALIGN")
+    try:
+        for m in (1,5,8):
+            x = mxfp8_e4m3_quant_dequant(torch.randn(m,k,device="cuda",dtype=torch.bfloat16)*.25)
+            weights = torch.rand(m,r,device="cuda")
+            weights /= weights.sum(-1,keepdim=True)
+            ids = torch.stack([torch.randperm(e,device="cuda")[:r] for _ in range(m)]).int()
+            for shared in (False,True):
+                if shared:
+                    ids.copy_(torch.arange(r,device="cuda").expand(m,r))
+                def run(enabled):
+                    os.environ["KIMI_SM80_MARLIN_ALIGN"] = str(int(enabled))
+                    return fused_marlin_moe(
+                        x,p1,p2,None,None,q1,q2,weights,ids,
+                        scalar_types.float4_e2m1f.id,
+                        global_num_experts=e,activation=MoEActivation.SITU,
+                        activation_func=activation,workspace=workspace)
+                baseline=run(False).clone()
+                candidate=run(True)
+                assert torch.isfinite(baseline).all()
+                if not same_bits(candidate,baseline):
+                    raise RuntimeError("full Marlin alignment output mismatch")
+    finally:
+        if prior is None:
+            os.environ.pop("KIMI_SM80_MARLIN_ALIGN",None)
+        else:
+            os.environ["KIMI_SM80_MARLIN_ALIGN"]=prior
+    print("MARLIN_ALIGNMENT_OUTPUT_BITWISE_PASS",flush=True)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--quick",action="store_true")
@@ -225,6 +279,7 @@ def main():
         for r,w in itertools.product(rs,ws):
             records.extend(qdq_case(kind,r,w,configs))
     records.extend(align_cases())
+    check_marlin_alignment()
     a.out.parent.mkdir(parents=True,exist_ok=True)
     report=dict(status="component_sweep_complete",gpu=torch.cuda.get_device_name(),
                 cuda=torch.version.cuda,torch=torch.__version__,quick=a.quick,

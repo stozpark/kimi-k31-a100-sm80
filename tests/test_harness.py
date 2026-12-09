@@ -190,6 +190,33 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             launch.command(self.args("4n-tp16-pp2",["--tp-ar","custom"]))
 
+    def test_marlin_qdq_matched_profiles(self):
+        self.assertEqual(target_profiles.DEFAULT, "spec4-marlin-qdq")
+        for width in range(1,8):
+            a=self.args(extra=["--draft","/draft",
+                *target_profiles.profile_args(f"spec{width}-marlin-qdq",1)])
+            launch.command(a)
+            self.assertEqual(a.spec,width)
+            self.assertTrue(a.marlin_situ_qdq and a.fused_markov and a.pack_dsa)
+            self.assertFalse(a.fused_moe or a.moe_mma or a.fused_kda_verify)
+        args=["--draft","/draft","--text-only",
+              *target_profiles.profile_args("spec4-marlin-qdq",1)]
+        a=self.args(extra=[*args,"--pp-static","direct","--pp-static-rows","5",
+                           "--qdq-input-config","1,128,1","--qdq-epilogue-config","128,1",
+                           "--qdq-round","both","--marlin-route-align","--markov-block","1024"])
+        launch.command(a)
+        self.assertEqual((a.qdq_input_config,a.qdq_epilogue_config,a.qdq_round),
+                         ("1,128,1","128,1","both"))
+        self.assertTrue(a.marlin_route_align)
+        self.assertEqual(a.markov_block,1024)
+        for extra in (["--qdq-round","both"],["--marlin-route-align"],
+                      ["--markov-block","512"]):
+            with self.assertRaises(ValueError):
+                launch.command(self.args(extra=extra))
+        for bad in (["--fused-moe"],["--moe-mma"],["--seqs","2"],["--ep"]):
+            with self.assertRaises(ValueError):
+                launch.command(self.args(extra=[*args,"--marlin-route-align",*bad]))
+
     def test_invalid_pp_partition(self):
         with self.assertRaises(ValueError):
             launch.command(self.args(extra=["--pp-layers","30,30,30"]))

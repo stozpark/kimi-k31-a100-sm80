@@ -7,6 +7,10 @@ or graph capture of inter-node communication.
 """
 import argparse
 import os
+import statistics
+import time
+import json
+from pathlib import Path
 from datetime import timedelta
 from types import SimpleNamespace as NS
 
@@ -20,7 +24,14 @@ def main():
     p.add_argument("--pp", type=int, choices=(2, 3, 4), required=True)
     p.add_argument("--max-rows", type=int, choices=range(1, 9), default=8)
     p.add_argument("--rounds", type=int, default=2)
-    p.add_argument("--mode", choices=("direct", "packed", "both"), default="both")
+    p.add_argument("--mode", choices=("direct", "packed", "graph", "both", "all"), default="both")
+    p.add_argument("--fused-pack", action="store_true", help="test optional Triton pack/unpack in packed/graph modes")
+    p.add_argument("--bench-iters", type=int, default=0, help="optional sequential PP-only round-trip timing per mode")
+    p.add_argument("--bench-repeats", type=int, default=3)
+    p.add_argument("--hidden-size", type=int, default=128, help="set real model hidden width for performance probe")
+    p.add_argument("--residual-blocks", type=int, nargs="+", help="real residual block count at each receiving stage")
+    p.add_argument("--aux-counts", type=int, nargs="+", help="real upstream aux count at each receiving stage")
+    p.add_argument("--out", type=Path, help="rank0 JSON report")
     p.add_argument("--graph", action="store_true",
                    help="replay a local CUDA graph reading the persistent receive buffer")
     a = p.parse_args()
@@ -28,6 +39,15 @@ def main():
                           ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
     if world != a.tp * a.pp or a.rounds < 1:
         p.error("require world=TP*PP and positive rounds")
+    if min(a.hidden_size, a.bench_repeats) < 1 or a.bench_iters < 0:
+        p.error("invalid benchmark dimensions")
+    if a.fused_pack and a.mode == "direct":
+        p.error("fused pack is only used by packed/graph")
+    residual_blocks = a.residual_blocks or list(range(2, a.pp+1))
+    aux_counts = a.aux_counts or list(range(1, a.pp))
+    if (len(residual_blocks) != a.pp-1 or len(aux_counts) != a.pp-1
+            or min(residual_blocks) < 1 or min(aux_counts) < 0):
+        p.error("provide PP-1 positive residual counts and nonnegative aux counts")
     torch.cuda.set_device(local)
     device = torch.device("cuda", local)
     if torch.cuda.get_device_capability(device) != (8, 0):
@@ -56,14 +76,14 @@ def main():
         # Different residual widths and number of DSpark auxiliary fields
         # at each PP boundary; odd int32 field exercises non-TP-split case.
         result = {
-            "hidden_states": torch.empty((rows, 128), dtype=torch.bfloat16, device=device),
-            "residual": torch.empty((rows, receiver_stage + 1, 128),
+            "hidden_states": torch.empty((rows, a.hidden_size), dtype=torch.bfloat16, device=device),
+            "residual": torch.empty((rows, residual_blocks[receiver_stage-1], a.hidden_size),
                                     dtype=torch.bfloat16, device=device),
             "odd": torch.empty((rows, 3), dtype=torch.int32, device=device),
         }
-        for i in range(receiver_stage):
+        for i in range(aux_counts[receiver_stage-1]):
             result[f"aux_hidden_states_{i}"] = torch.empty(
-                (rows, 128), dtype=torch.bfloat16, device=device)
+                (rows, a.hidden_size), dtype=torch.bfloat16, device=device)
         return result
 
     def values(receiver_stage, rows, step, noncontiguous=False):
@@ -72,6 +92,10 @@ def main():
             val = ((torch.arange(tensor.numel(), device=device,
                                  dtype=torch.int32) + 13 * step + i
                     + 7 * receiver_stage) % 127 - 63).reshape(tensor.shape)
+            # The stock path replicates TP-split fields and sends unsplit
+            # fields lane-locally. Distinguish lanes for the latter.
+            if tensor.numel() % a.tp:
+                val = val + tp.rank_in_group
             tensor.copy_(val)
             if noncontiguous and key == "residual":
                 wide = torch.empty((*tensor.shape[:-1], tensor.shape[-1] * 2),
@@ -86,7 +110,7 @@ def main():
     persistent = None if pp.is_first_rank else schema(stage, cap)
     handler = PPHandler(1, 7, device)
     handler.upstream_aux_keys = tuple(
-        f"aux_hidden_states_{i}" for i in range(stage))
+        f"aux_hidden_states_{i}" for i in range(aux_counts[stage-1] if stage else 0))
     stock_broadcast = handler.broadcasts["sampled"]
     fake_worker = NS(
         device=device, _pp_transport=None, _pp_all_gather_tensors=None,
@@ -114,11 +138,17 @@ def main():
             torch.mul(source, 2, out=graph_out)
 
     errors = []
-    modes = ("direct", "packed") if a.mode == "both" else (a.mode,)
+    modes = (("direct", "packed", "graph") if a.mode == "all" else
+             ("direct", "packed") if a.mode == "both" else (a.mode,))
+    variants = [(mode, False) for mode in modes]
+    if a.fused_pack:
+        variants += [(mode, True) for mode in modes if mode != "direct"]
+    timings = []
     try:
-        for mode in modes:
+        for mode, fused in variants:
             handler.broadcasts["sampled"] = stock_broadcast
-            transport = StaticNcclPP(fake_worker, mode, a.max_rows, True)
+            transport = StaticNcclPP(fake_worker, mode, a.max_rows, True, fused)
+            label = mode + ("-fused" if fused else "")
             # All legal widths (including 1 and spec4 verify=5), then prefill
             # fallback and a zero-token/cancel-like scheduler step.
             widths = list(range(1, a.max_rows + 1)) + [cap, 0, 1, a.max_rows]
@@ -190,6 +220,54 @@ def main():
                             errors.append(f"{mode} {step}: sampled broadcast mismatch")
                 torch.cuda.synchronize()
                 dist.barrier(group=cpu_group)
+            # Separate timing from correctness checks. A final sampled
+            # broadcast is the completion dependency for this C1 PP-only
+            # round trip. No CPU barrier is inserted in the timed loop.
+            if a.bench_iters:
+                def probe(stock, rows):
+                    outgoing = None if pp.is_last_rank else values(stage+1, rows, 0)
+                    token = torch.zeros((1, min(rows, 8)), dtype=torch.int64, device=device)
+                    count = torch.zeros((2, 1), dtype=torch.int32, device=device)
+                    bcast = stock_broadcast if stock else handler.broadcasts["sampled"]
+                    def iteration():
+                        if not pp.is_first_rank:
+                            if stock:
+                                pp.recv_tensor_dict(all_gather_group=tp)
+                            else:
+                                transport.recv(rows).tensors
+                        if not pp.is_last_rank:
+                            work = (pp.isend_tensor_dict(outgoing, all_gather_group=tp)
+                                    if stock else transport.send(outgoing, rows))
+                            for handle in work:
+                                handle.wait()
+                        if pp.is_last_rank:
+                            bcast.send({"tokens": token, "counts": count})
+                        else:
+                            bcast.recv({"tokens": tuple(token.shape),
+                                        "counts": tuple(count.shape)})
+                    for _ in range(10):
+                        iteration()
+                    torch.cuda.synchronize()
+                    samples = []
+                    for _ in range(a.bench_repeats):
+                        dist.barrier(group=cpu_group)
+                        start = time.perf_counter()
+                        for _ in range(a.bench_iters):
+                            iteration()
+                        torch.cuda.synchronize()
+                        elapsed_ms = 1000 * (time.perf_counter() - start) / a.bench_iters
+                        slowest = torch.tensor([elapsed_ms], device=device)
+                        dist.all_reduce(slowest, op=dist.ReduceOp.MAX)
+                        samples.append(slowest.item())
+                    return dict(rows=rows, mode="stock" if stock else label,
+                                samples_ms=samples, median_round_trip_ms=statistics.median(samples))
+
+                for rows in sorted({1, min(5, a.max_rows), a.max_rows}):
+                    if (mode, fused) == variants[0]:
+                        timings.append(probe(True, rows))
+                    timings.append(probe(False, rows))
+            transport.close()
+            handler.broadcasts["sampled"] = stock_broadcast
             del transport
             dist.barrier(group=cpu_group)
 
@@ -200,8 +278,18 @@ def main():
         if total_errors.item():
             raise RuntimeError(f"static PP parity failed: {total_errors.item()} errors")
         if rank == 0:
-            print(f"STATIC_PP_PARITY_PASS tp={a.tp} pp={a.pp} modes={modes} "
-                  f"graph_input_replay={a.graph}", flush=True)
+            report = dict(status="STATIC_PP_PARITY_PASS", tp=a.tp, pp=a.pp,
+                          variants=variants, graph_input_replay=a.graph,
+                          hidden_size=a.hidden_size, residual_blocks=residual_blocks,
+                          aux_counts=aux_counts, max_rows=a.max_rows, timings=timings,
+                          warning="Synthetic transport round trip only; no model forward/draft. "
+                                  "Stock includes dictionary metadata and its normal broadcast. "
+                                  "Candidates use persistent buffers and packed sampled broadcast.")
+            print(json.dumps(report, indent=2), flush=True)
+            if a.out:
+                a.out.parent.mkdir(parents=True, exist_ok=True)
+                with a.out.open("x") as f:
+                    json.dump(report, f, indent=2)
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()

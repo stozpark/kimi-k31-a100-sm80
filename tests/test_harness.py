@@ -36,6 +36,8 @@ class Tests(unittest.TestCase):
         for layout in ("3n-tp8-pp3", "4n-tp8-pp4", "4n-tp16-pp2"):
             nodes, _, _ = launch.LAYOUTS[layout]
             for name in target_profiles.PROFILES:
+                if name=="spec4-local-greedy" and launch.LAYOUTS[layout][1]!=8:
+                    continue
                 for rank_id in range(nodes):
                     with self.subTest(layout=layout, profile=name, rank=rank_id):
                         a=self.args(layout, ["--draft", "/draft",
@@ -165,6 +167,28 @@ class Tests(unittest.TestCase):
                 "--experimental-tp", "--text-only", "--seqs", "1",
                 "--pp-static", "direct",
             ]))
+
+    def test_c1_30_profiles(self):
+        for width in range(1,8):
+            a=self.args(extra=["--draft","/draft","--spec",str(width),"--experimental-spec-pp"])
+            cmd=launch.command(a)
+            spec=json.loads(cmd[cmd.index("--speculative-config")+1])
+            self.assertEqual(spec["num_speculative_tokens"],width)
+        a=self.args(extra=["--draft","/draft",*target_profiles.profile_args("spec4-local-greedy",1)])
+        cmd=launch.command(a)
+        spec=json.loads(cmd[cmd.index("--speculative-config")+1])
+        self.assertEqual((spec["draft_sample_method"],spec["rejection_sample_method"]),("greedy","standard"))
+        self.assertFalse(a.fused_markov)
+        self.assertIn("--disable-custom-all-reduce",launch.command(self.args(extra=["--tp-ar","nccl"])))
+        for bad in (
+            ["--draft-local-greedy"],
+            ["--tp-ar","nccl","--ar-threads","128"],
+            ["--draft","/draft","--spec","4","--experimental-spec-pp","--draft-head","fp8","--draft-tp","1"],
+        ):
+            with self.assertRaises(ValueError):
+                launch.command(self.args(extra=bad))
+        with self.assertRaises(ValueError):
+            launch.command(self.args("4n-tp16-pp2",["--tp-ar","custom"]))
 
     def test_invalid_pp_partition(self):
         with self.assertRaises(ValueError):

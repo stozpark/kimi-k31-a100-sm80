@@ -94,7 +94,7 @@
     {
       "path": "vllm/v1/worker/gpu/spec_decode/dspark/fused_markov.py",
       "base_blob": null,
-      "origin": "PR #71753 head 39cdce0b596cce0eb94b2c963956ebb7b6529784, pinned and exact context rebased; runtime opt-in via KIMI_SM80_FUSED_MARKOV; no GPU validation"
+      "origin": "PR #71753 head 39cdce0b596cce0eb94b2c963956ebb7b6529784, pinned and exact context rebased; runtime opt-in via KIMI_SM80_FUSED_MARKOV; no GPU validation; bounded C1 tile sweep, original tile default"
     },
     {
       "path": "vllm/v1/worker/gpu/spec_decode/dspark/speculator.py",
@@ -204,12 +204,12 @@
     {
       "path": "vllm/model_executor/layers/fused_moe/experts/sm80_mxfp4_fused.py",
       "base_blob": null,
-      "origin": "Local SM80 MXFP4 direct Marlin layout fused W13+SiTU+software MXFP8 QDQ and grouped W2+router+reduce; experimental, no new weight copy; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable; restrict measured plan to tested shape/mode/verify window; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs"
+      "origin": "Local SM80 MXFP4 direct Marlin layout fused W13+SiTU+software MXFP8 QDQ and grouped W2+router+reduce; experimental, no new weight copy; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable; restrict measured plan to tested shape/mode/verify window; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs; opt-in epilogue launch geometry and direct E4M3 round"
     },
     {
       "path": "vllm/model_executor/layers/fused_moe/experts/marlin_moe.py",
       "base_blob": "cb5d8d29819137e4d1d21e8b31c3fef476b98c3c",
-      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs; opt-in grouped BF16 Tensor Core dispatch"
+      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs; opt-in grouped BF16 Tensor Core dispatch; guarded input QDQ geometry and active-route alignment"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_kda_verify.py",
@@ -219,7 +219,7 @@
     {
       "path": "vllm/model_executor/layers/quantization/utils/mxfp8_utils.py",
       "base_blob": "8598b647b72efff807959dd2627f0b65bfa6ed39",
-      "origin": "Local SM80/SM86 software E4M3 QDQ fallback in stock Marlin emulation; exact per-32 scale rule retained, no change on native FP8 platforms"
+      "origin": "Local SM80/SM86 software E4M3 QDQ fallback in stock Marlin emulation; exact per-32 scale rule retained, no change on native FP8 platforms; optional low-M geometry and direct E4M3 round"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_fusion_plan.py",
@@ -280,6 +280,16 @@
       "path": "vllm/v1/worker/gpu/spec_decode/dspark/config.py",
       "base_blob": "946a49f3f0d6e9f92487d6119084c73711b47979",
       "origin": "Opt-in SM80 TP8 K3 shared draft LM-head FP8 W8A16 private copy"
+    },
+    {
+      "path": "vllm/model_executor/layers/quantization/utils/sm80_qdq.py",
+      "base_blob": null,
+      "origin": "Local opt-in direct E4M3 round/decode, exact parity gate and low-M QDQ launch geometry"
+    },
+    {
+      "path": "vllm/model_executor/layers/fused_moe/experts/sm80_marlin_align.py",
+      "base_blob": null,
+      "origin": "Local opt-in TP small-route stable align and disjoint pad fill"
     }
   ]
 }

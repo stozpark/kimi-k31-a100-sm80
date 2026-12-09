@@ -28,6 +28,7 @@
 #include "quantization/marlin/dequant.h"
 #include "quantization/marlin/marlin_mma.h"
 #include "core/scalar_type.hpp"
+#include "sm80_situ_epilogue.cuh"
 
 #define STATIC_ASSERT_SCALAR_TYPE_VALID(scalar_t)               \
   static_assert(std::is_same<scalar_t, half>::value ||          \
@@ -247,7 +248,8 @@ __global__ void Marlin(
     int* locks,             // extra global storage for barrier synchronization
     bool has_bias,
     bool use_atomic_add,  // whether to use atomic add to reduce
-    bool use_fp32_reduce  // whether to use fp32 global reduce
+    bool use_fp32_reduce, // whether to use fp32 global reduce
+    void* situ_out, int* situ_done, float situ_beta, float situ_linear_beta
 ) {
   // Each threadblock processes one "stripe" of the B matrix with (roughly) the
   // same size, which might involve multiple column "slices" (of width 16 *
@@ -1680,9 +1682,22 @@ __global__ void Marlin(
 
       if (use_atomic_add && slice_count > 1 && slice_idx != 0)
         wait_negative_and_add(&locks[locks_off]);
-      if (last || use_atomic_add)
-        // only the last block in a slice actually writes the result
+      if (last || use_atomic_add) {
+        // Only the last block in a slice actually writes the result.
         write_result(last);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (c_type_id == vllm::kBFloat16.id() &&
+                      b_type_id == vllm::kFE2M1f.id() &&
+                      s_type_id == vllm::kFE8M0fnu.id()) {
+          if (situ_out != nullptr && last) {
+            sm80_finish_situ_pair<16 * thread_n_blocks, threads>(
+                C, situ_out, situ_done, block_id, slice_col, prob_n,
+                block_num_valid_tokens, sh_block_sorted_ids,
+                situ_beta, situ_linear_beta);
+          }
+        }
+#endif
+      }
       slice_row = 0;
       if (!in_part2) {
         slice_col_par += gridDim.x;

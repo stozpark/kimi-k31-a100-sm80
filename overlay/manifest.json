@@ -139,7 +139,7 @@
     {
       "path": "csrc/moe/marlin_moe_wna16/marlin_template.h",
       "base_blob": "47ed8e755add57bf6d40e3c12ddefa7dbdc44181",
-      "origin": "PR #71489 exact hunk backport to pinned source; closed unmerged; GPU-scope memory ordering candidate, not a reproduced local error; GPU/host regression pending"
+      "origin": "PR #71489 exact hunk backport to pinned source; closed unmerged; GPU-scope memory ordering candidate, not a reproduced local error; GPU/host regression pending; opt-in paired final-tile native epilogue"
     },
     {
       "path": "csrc/quantization/marlin/marlin_template.h",
@@ -209,7 +209,7 @@
     {
       "path": "vllm/model_executor/layers/fused_moe/experts/marlin_moe.py",
       "base_blob": "cb5d8d29819137e4d1d21e8b31c3fef476b98c3c",
-      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs; opt-in grouped BF16 Tensor Core dispatch; guarded input QDQ geometry and active-route alignment"
+      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs; opt-in grouped BF16 Tensor Core dispatch; guarded input QDQ geometry and active-route alignment; opt-in paired final-tile native epilogue"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_kda_verify.py",
@@ -290,6 +290,26 @@
       "path": "vllm/model_executor/layers/fused_moe/experts/sm80_marlin_align.py",
       "base_blob": null,
       "origin": "Local opt-in TP small-route stable align and disjoint pad fill"
+    },
+    {
+      "path": "csrc/moe/marlin_moe_wna16/kernel.h",
+      "base_blob": "baf1a364e465e818a078ddc40082a05eee765702",
+      "origin": "Experimental optional last-writer Marlin W13 SiTU-QDQ native epilogue ABI; original op preserved"
+    },
+    {
+      "path": "csrc/moe/marlin_moe_wna16/ops.cu",
+      "base_blob": "6b6d5c02c738ac6e256662f4db7fce04554d1034",
+      "origin": "Experimental optional last-writer Marlin W13 SiTU-QDQ native epilogue ABI; original op preserved"
+    },
+    {
+      "path": "csrc/moe/torch_bindings.cpp",
+      "base_blob": "c013aec0946d78e0ae30fa7b3fc072374b69dbc3",
+      "origin": "Experimental optional last-writer Marlin W13 SiTU-QDQ native epilogue ABI; original op preserved"
+    },
+    {
+      "path": "csrc/moe/marlin_moe_wna16/sm80_situ_epilogue.cuh",
+      "base_blob": null,
+      "origin": "Paired final W13 tile publication, non-spinning acquire/release epilogue; bitwise parity gate required"
     }
   ]
 }

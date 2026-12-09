@@ -95,6 +95,7 @@ def _fused_marlin_moe(
     output: torch.Tensor | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
     mul_topk_weights_in_gemm2: bool = True,
+    native_situ_qdq: tuple[float, float] | None = None,
 ) -> torch.Tensor:
     assert hidden_states.ndim == 2
     M, K = hidden_states.size()
@@ -125,53 +126,66 @@ def _fused_marlin_moe(
 
     intermediate_cache2 = _resize_cache(intermediate_cache2, (M * num_topk, N))
 
-    intermediate_cache1 = ops.moe_wna16_marlin_gemm(
-        hidden_states,
-        intermediate_cache1,
-        w1,
-        bias1,
-        w1_scale,
-        global_scale1,
-        w1_zeros,
-        workspace,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        topk_weights,
-        moe_block_size=block_size_m,
-        top_k=num_topk,
-        mul_topk_weights=apply_router_weight_on_input,
-        b_q_type=quant_type,
-        size_m=M,
-        size_n=w13_num_shards * N,
-        size_k=K,
-        use_atomic_add=False,
-        use_fp32_reduce=True,
-        is_zp_float=False,
-    )
-    activation_input = intermediate_cache1.view(-1, w13_num_shards * N)
-    if activation_func is None:
-        config = (
-            ApplyMoEActivationConfig()
-            if activation_config is None
-            else activation_config
-        )
-        apply_moe_activation(
-            activation,
-            intermediate_cache2,
-            activation_input,
-            activation_config=config,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-        )
+    if native_situ_qdq is not None:
+        beta, linear = native_situ_qdq
+        # The new CUDA operator writes both original W13 BF16 output and
+        # the completed SiTU-QDQ activation, after both paired tiles finish.
+        intermediate_cache1 = torch.ops._moe_C.moe_wna16_marlin_gemm_situ_qdq(
+            hidden_states, intermediate_cache1, w1, bias1, w1_scale,
+            global_scale1, w1_zeros, workspace, sorted_token_ids, expert_ids,
+            num_tokens_post_padded, topk_weights, block_size_m, num_topk,
+            apply_router_weight_on_input, quant_type.id, M,
+            w13_num_shards * N, K, False, True, False, -1, -1, -1,
+            intermediate_cache2, beta, linear)
     else:
-        activation_func(
-            activation,
-            intermediate_cache2,
-            activation_input,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
+        intermediate_cache1 = ops.moe_wna16_marlin_gemm(
+            hidden_states,
+            intermediate_cache1,
+            w1,
+            bias1,
+            w1_scale,
+            global_scale1,
+            w1_zeros,
+            workspace,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            topk_weights,
+            moe_block_size=block_size_m,
+            top_k=num_topk,
+            mul_topk_weights=apply_router_weight_on_input,
+            b_q_type=quant_type,
+            size_m=M,
+            size_n=w13_num_shards * N,
+            size_k=K,
+            use_atomic_add=False,
+            use_fp32_reduce=True,
+            is_zp_float=False,
         )
+    if native_situ_qdq is None:
+        activation_input = intermediate_cache1.view(-1, w13_num_shards * N)
+        if activation_func is None:
+            config = (
+                ApplyMoEActivationConfig()
+                if activation_config is None
+                else activation_config
+            )
+            apply_moe_activation(
+                activation,
+                intermediate_cache2,
+                activation_input,
+                activation_config=config,
+                topk_ids=topk_ids,
+                expert_map=expert_map,
+            )
+        else:
+            activation_func(
+                activation,
+                intermediate_cache2,
+                activation_input,
+                topk_ids=topk_ids,
+                expert_map=expert_map,
+            )
 
     if output is None:
         output = intermediate_cache3
@@ -231,6 +245,7 @@ def fused_marlin_moe(
     output: torch.Tensor | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
     mul_topk_weights_in_gemm2: bool = True,
+    native_situ_qdq: tuple[float, float] | None = None,
 ) -> torch.Tensor:
     """This function computes a Mixture of Experts (MoE) layer using two sets of
     weights, w1 and w2, and top-k gating mechanism.
@@ -337,6 +352,17 @@ def fused_marlin_moe(
     sorted_token_ids, expert_ids, num_tokens_post_padded = aligned
 
     assert activation is not None
+    if native_situ_qdq is not None and not (
+        current_platform.is_cuda() and current_platform.is_device_capability(80)
+        and quant_type == scalar_types.float4_e2m1f
+        and activation == MoEActivation.SITU and expert_map is None
+        and block_size_m == 8 and 1 <= hidden_states.shape[0] <= 8
+        and 1 <= topk <= 16 and marlin_moe_intermediate_size(w1,w2)%256==0
+        and hidden_states.dtype == torch.bfloat16 and bias1 is None
+        and w1_zeros is None and global_scale1 is None
+        and not apply_router_weight_on_input
+    ):
+        native_situ_qdq = None
     moe_output = _fused_marlin_moe(
         hidden_states=hidden_states,
         w1=w1,
@@ -367,6 +393,7 @@ def fused_marlin_moe(
         intermediate_cache2=intermediate_cache2,
         output=None,
         mul_topk_weights_in_gemm2=mul_topk_weights_in_gemm2,
+        native_situ_qdq=native_situ_qdq,
     ).view(-1, topk, K)
 
     if output is None:
@@ -819,6 +846,16 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 ):
                     return
         if ctx is None:
+            native_situ_qdq = None
+            if (os.getenv("KIMI_SM80_NATIVE_SITU_QDQ") == "1" and not hooked
+                    and self.emulate_mxfp8_activations
+                    and os.getenv("KIMI_SM80_MARLIN_SITU_QDQ") == "1"):
+                from vllm import envs
+                if not envs.VLLM_BATCH_INVARIANT:
+                    beta = self.activation_config.activation_situ_beta
+                    linear = self.activation_config.activation_situ_linear_beta or 0.
+                    if beta is not None and math.isfinite(beta) and beta > 0 and math.isfinite(linear):
+                        native_situ_qdq = (float(beta),float(linear))
 
             def finalize_expert_output(input, output, topk_ids, expert_map):
                 if hooked:
@@ -859,6 +896,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 intermediate_cache13=workspace2,
                 intermediate_cache2=workspace13,
                 mul_topk_weights_in_gemm2=not hooked,
+                native_situ_qdq=native_situ_qdq,
             )
             return
 

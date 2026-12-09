@@ -27,6 +27,15 @@ def command(a):
         raise ValueError("SM80 custom MoE requires Marlin packed weights")
     if a.fused_moe and a.moe_mma:
         raise ValueError("choose either --fused-moe or --moe-mma, not both")
+    qdq_tuning = (a.qdq_input_config != "stock" or a.qdq_epilogue_config != "stock"
+                  or a.qdq_round != "stock" or a.marlin_route_align)
+    if qdq_tuning and not (a.moe == "marlin" and a.marlin_situ_qdq
+                           and not a.fused_moe and not a.moe_mma and a.seqs == 1):
+        raise ValueError("QDQ/align tuning requires C1 Marlin SiTU-QDQ, no custom MoE")
+    if a.marlin_route_align and (a.ep or tp != 8):
+        raise ValueError("active-route alignment is qualified for testing on TP8 without EP only")
+    if a.markov_block != 2048 and not (a.spec and a.fused_markov and a.seqs == 1):
+        raise ValueError("Markov tile tuning needs C1 fused Markov speculation")
     if a.moe_mma and tp not in (8,16):
         raise ValueError("SM80 MMA MoE is qualified for testing on TP8/16 only")
     if a.native_kda and a.spec:
@@ -175,6 +184,17 @@ def parser():
     p.add_argument("--mma-split-w13", type=int, choices=[1,2,4,8], default=2)
     p.add_argument("--mma-split-w2", type=int, choices=[1,2,4,8], default=2)
     p.add_argument("--mma-warps", type=int, choices=[4,8], default=4)
+    p.add_argument("--qdq-input-config", choices=["stock","4,512,2","1,64,1","1,128,1",
+                   "1,256,1","1,512,2","2,128,1","2,256,2"], default="stock",
+                   help="low-M input QDQ BLOCK_M,BLOCK_K,warps")
+    p.add_argument("--qdq-epilogue-config", choices=["stock","128,4","32,1","64,1",
+                   "128,1","128,2","256,2","256,4"], default="stock",
+                   help="SiTU-QDQ output tile,warps")
+    p.add_argument("--qdq-round", choices=["stock","input","epilogue","both"], default="stock",
+                   help="experimental directly rounded E4M3 decode; bitwise parity required")
+    p.add_argument("--marlin-route-align", action="store_true",
+                   help="experimental active-route-only TP8 alignment")
+    p.add_argument("--markov-block", type=int, choices=[512,1024,2048,4096], default=2048)
     p.add_argument("--moe-tile-n",type=int,choices=[16,32,64],default=32)
     p.add_argument("--moe-tile-k",type=int,choices=[32,64,128],default=64)
     p.add_argument("--moe-route-group",type=int,choices=[1,2,4,8,16,32],default=2)
@@ -224,6 +244,14 @@ def main():
     if a.moe_mma:
         env['VLLM_ENABLE_STARTUP_PLAN']='0'
     env['KIMI_SM80_MARLIN_SITU_QDQ']='1' if a.marlin_situ_qdq else '0'
+    env['KIMI_SM80_QDQ_INPUT']=a.qdq_input_config
+    env['KIMI_SM80_QDQ_EPILOGUE']=a.qdq_epilogue_config
+    env['KIMI_SM80_QDQ_ROUND']=a.qdq_round
+    env['KIMI_SM80_MARLIN_ALIGN']='1' if a.marlin_route_align else '0'
+    env['KIMI_SM80_MARKOV_BLOCK']=str(a.markov_block)
+    if (a.qdq_input_config != 'stock' or a.qdq_epilogue_config != 'stock'
+            or a.qdq_round != 'stock' or a.marlin_route_align or a.markov_block != 2048):
+        env['VLLM_ENABLE_STARTUP_PLAN']='0'
     env['KIMI_SM80_FUSED_KDA_VERIFY']='1' if a.fused_kda_verify else '0'
     env['KIMI_SM80_MOE_TILE_N']=str(a.moe_tile_n)
     env['KIMI_SM80_MOE_TILE_K']=str(a.moe_tile_k)

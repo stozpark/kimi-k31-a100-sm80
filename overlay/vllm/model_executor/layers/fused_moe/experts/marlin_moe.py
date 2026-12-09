@@ -319,13 +319,22 @@ def fused_marlin_moe(
         if M * topk / E / block_size_m < 0.9:
             break
 
-    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-        topk_ids,
-        block_size_m,
-        global_num_experts,
-        expert_map,
-        ignore_invalid_experts=True,
-    )
+    aligned = None
+    if (quant_type == scalar_types.float4_e2m1f
+            and activation == MoEActivation.SITU
+            and os.getenv("KIMI_SM80_MARLIN_ALIGN", "0") == "1"):
+        from vllm.model_executor.layers.fused_moe.experts.sm80_marlin_align import try_align
+
+        aligned = try_align(topk_ids, block_size_m, global_num_experts, expert_map)
+    if aligned is None:
+        aligned = moe_align_block_size(
+            topk_ids,
+            block_size_m,
+            global_num_experts,
+            expert_map,
+            ignore_invalid_experts=True,
+        )
+    sorted_token_ids, expert_ids, num_tokens_post_padded = aligned
 
     assert activation is not None
     moe_output = _fused_marlin_moe(

@@ -17,6 +17,7 @@ Triton kernels per draft position:
      `DSparkConfidenceHead`).
 """
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -284,11 +285,15 @@ class FusedMarkovChainSampler:
         markov_rank: int | None = None,
         embed_dtype: torch.dtype | None = None,
         record_markov_embeds: bool = False,
+        block_size: int = _BLOCK_SIZE,
     ) -> None:
         self.max_num_reqs = max_num_reqs
         self.num_steps = num_steps
         self.vocab_size = vocab_size
-        self.num_blocks = triton.cdiv(vocab_size, _BLOCK_SIZE)
+        if block_size not in (512, 1024, 2048, 4096):
+            raise ValueError("invalid fused Markov block size")
+        self.block_size = block_size
+        self.num_blocks = triton.cdiv(vocab_size, self.block_size)
         self.block_p = triton.next_power_of_2(self.num_blocks)
         self.record_markov_embeds = record_markov_embeds
         self.rank = markov_rank
@@ -353,6 +358,12 @@ class FusedMarkovChainSampler:
             # rank lazily via Python list stacking when markov_w1 is absent.
             markov_rank = None
 
+        block_size = _BLOCK_SIZE
+        requested = os.getenv("KIMI_SM80_MARKOV_BLOCK")
+        if (requested is not None and spec.max_num_reqs == 1
+                and current_platform.is_cuda()
+                and current_platform.is_device_capability(80)):
+            block_size = int(requested)
         return cls(
             max_num_reqs=spec.max_num_reqs,
             num_steps=spec.num_speculative_steps,
@@ -361,6 +372,7 @@ class FusedMarkovChainSampler:
             markov_rank=markov_rank,
             embed_dtype=embed_dtype,
             record_markov_embeds=spec.use_confidence_head,
+            block_size=block_size,
         )
 
     def run(
@@ -441,7 +453,7 @@ class FusedMarkovChainSampler:
                 self.partial_max,
                 self.partial_sum,
                 VOCAB=self.vocab_size,
-                BLOCK_SIZE=_BLOCK_SIZE,
+                BLOCK_SIZE=self.block_size,
                 BLOCK_P=self.block_p,
                 num_warps=2,
             )
@@ -493,7 +505,7 @@ class FusedMarkovChainSampler:
                 VOCAB=self.vocab_size,
                 RANK=self.rank or 1,
                 BLOCK_R=self.block_r,
-                BLOCK_SIZE=_BLOCK_SIZE,
+                BLOCK_SIZE=self.block_size,
                 BLOCK_P=self.block_p,
                 GATHER_NEXT_EMBED=gather_next,
             )

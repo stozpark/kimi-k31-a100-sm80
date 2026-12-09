@@ -102,6 +102,43 @@ class Tests(unittest.TestCase):
         self.assertEqual(winner["config"],(32,64,2))
         self.assertIsNone(choose(records,{1,5,8},lambda r:r["case"],lambda r:tuple(r["config"]),1.05))
 
+    def test_static_pp_opt_in(self):
+        for layout in ("3n-tp8-pp3", "4n-tp8-pp4", "4n-tp16-pp2"):
+            for mode in ("direct", "packed"):
+                with self.subTest(layout=layout, mode=mode):
+                    a = self.args(layout, [
+                        "--draft", "/draft", "--text-only",
+                        "--pp-static", mode, "--pp-pack-sampled",
+                        *target_profiles.profile_args("spec4-dual-fusion", 1),
+                    ])
+                    self.assertEqual(a.pp_static, mode)
+                    self.assertEqual(a.pp_static_rows, 8)
+                    self.assertIn("--compilation-config", launch.command(a))
+                    self.assertIn("--speculative-config", launch.command(a))
+        self.assertEqual(self.args().pp_static, "off")
+
+    def test_static_pp_rejects_incompatible_config(self):
+        for extra in (
+            ["--pp-static", "direct", "--text-only"],  # default C4
+            ["--pp-static", "direct", "--seqs", "1"],  # not text-only
+            ["--pp-pack-sampled"],  # static not enabled
+            ["--pp-static", "packed", "--seqs", "1", "--text-only",
+             "--pp-static-rows", "8", "--batch-tokens", "4"],
+            ["--pp-static", "direct", "--seqs", "1", "--text-only",
+             "--spec", "4", "--draft", "/draft", "--experimental-spec-pp",
+             "--pp-static-rows", "4"],
+            ["--pp-static", "direct", "--seqs", "1", "--text-only",
+             "--spec", "4", "--draft", "/draft", "--experimental-spec-pp",
+             "--draft-tp", "1"],
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                launch.command(self.args(extra=extra))
+        with self.assertRaises(ValueError):
+            launch.command(self.args("3n-tp24-pp1", [
+                "--experimental-tp", "--text-only", "--seqs", "1",
+                "--pp-static", "direct",
+            ]))
+
     def test_invalid_pp_partition(self):
         with self.assertRaises(ValueError):
             launch.command(self.args(extra=["--pp-layers","30,30,30"]))

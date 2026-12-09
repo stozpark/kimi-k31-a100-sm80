@@ -33,6 +33,17 @@ def command(a):
         raise ValueError("native fused KDA is non-speculative only")
     if a.draft_head != "none" and not a.spec:
         raise ValueError("draft-head quantization requires DSpark")
+    if a.draft_head != "none" and a.draft_tp not in (None,tp):
+        raise ValueError("quantized shared draft head requires draft TP=target TP")
+    if a.draft_mode != "probabilistic-block" and not a.spec:
+        raise ValueError("draft mode requires speculation")
+    if a.draft_local_greedy and not (a.spec and a.draft_mode == "greedy-standard" and
+            tp == 8 and a.seqs == 1 and a.draft_tp in (None,8) and a.text_only):
+        raise ValueError("local greedy requires C1 TP8, --text-only, greedy-standard, draft TP8")
+    if a.draft_local_greedy and a.fused_markov:
+        raise ValueError("local greedy replaces fused probabilistic Markov path")
+    if (a.ar_threads or a.ar_blocks or a.ar_algo != "auto") and (tp != 8 or a.tp_ar == "nccl"):
+        raise ValueError("custom AR tuning needs node-local TP8 and custom/auto backend")
     if a.fused_markov and not a.spec:
         raise ValueError("fused Markov requires DSpark")
     if a.native_kda and tp not in (8,16):
@@ -93,10 +104,13 @@ def command(a):
         cmd += ["--moe-backend", a.moe]
     if a.ep:
         cmd += ["--enable-expert-parallel"]
+    if a.tp_ar == "nccl":
+        cmd += ["--disable-custom-all-reduce"]
     if a.spec:
+        proposal, rejection = a.draft_mode.split("-")
         spec={"method":"dspark", "model":a.draft,
-              "num_speculative_tokens":a.spec,"draft_sample_method":"probabilistic",
-              "rejection_sample_method":"block","enable_adaptive_verification":False,
+              "num_speculative_tokens":a.spec,"draft_sample_method":proposal,
+              "rejection_sample_method":rejection,"enable_adaptive_verification":False,
               "draft_tensor_parallel_size":a.draft_tp or tp,
               "kv_cache_dtype":"bfloat16"}
         if a.draft_head == "fp8":
@@ -116,6 +130,8 @@ def parser():
     p.add_argument("--model", required=True)
     p.add_argument("--draft")
     p.add_argument("--draft-tp",type=int)
+    p.add_argument("--draft-mode",choices=["probabilistic-block","probabilistic-standard","greedy-standard"],default="probabilistic-block",help="lossless proposal/rejection pairs only")
+    p.add_argument("--draft-local-greedy",action="store_true",help="C1 TP8 vocab-sharded greedy Markov candidate")
     p.add_argument("--draft-head",choices=["none","fp8"],default="none",help="opt-in FP8 W8A16 drafter LM head; target unchanged")
     p.add_argument("--draft-attention",choices=["auto","FLASH_ATTN","TRITON_MLA"],default="auto")
     p.add_argument("--pp-layers",help="comma-separated explicit layer counts, sum=93")
@@ -129,7 +145,7 @@ def parser():
     p.add_argument("--kv", choices=["bfloat16"], default="bfloat16")
     p.add_argument("--moe", choices=["auto","marlin"], default="marlin", help="verify MXFP4+SiTU+QDQ on SM80 before serving")
     p.add_argument("--graph", choices=["eager","decode"], default="eager")
-    p.add_argument("--spec", type=int, choices=[0,3,4,5,7], default=0)
+    p.add_argument("--spec", type=int, choices=list(range(8)), default=0)
     for flag in ("prefix","ep","text-only","experimental-tp","experimental-spec-pp","api-key-env","run",
                  "native-kda","fused-markov","pack-dsa","fused-moe","fused-kda-verify","marlin-situ-qdq"):
         p.add_argument("--"+flag, action="store_true")
@@ -144,6 +160,11 @@ def parser():
     p.add_argument("--nsys-output", help="opt-in Nsight Systems capture prefix; node rank appended")
     p.add_argument("--nsys-delay", type=int, default=8, help="skip worker steps before capture")
     p.add_argument("--nsys-steps", type=int, default=20, help="maximum captured worker steps")
+    p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
+    p.add_argument("--tp-ar",choices=["auto","custom","nccl"],default="auto")
+    p.add_argument("--ar-threads",type=int,choices=[128,256,512])
+    p.add_argument("--ar-blocks",type=int,choices=[8,16,24,36])
+    p.add_argument("--ar-algo",choices=["auto","1stage","2stage"],default="auto")
     p.add_argument("--mqa-ctas-per-sm", type=int, choices=[2,4,6,8,12,16], default=8)
     p.add_argument("--fusion-plan",help="JSON plan from select_dual_fusion; same path on every rank")
     p.add_argument("--moe-mma", action="store_true", help="experimental grouped BF16 Tensor Core MXFP4 MoE")
@@ -179,6 +200,18 @@ def main():
     env=dict(os.environ, NCCL_SOCKET_IFNAME=a.iface, GLOO_SOCKET_IFNAME=a.iface)
     env.setdefault('VLLM_ENGINE_READY_TIMEOUT_S','3600')
     env.setdefault('NCCL_DEBUG','WARN')
+    env['KIMI_SM80_MQA_PAIR']='1' if a.mqa_pair else '0'
+    env['KIMI_SM80_DRAFT_LOCAL_GREEDY']='1' if a.draft_local_greedy else '0'
+    for key,value in [('KIMI_SM80_AR_THREADS',a.ar_threads),('KIMI_SM80_AR_BLOCKS',a.ar_blocks),('VLLM_CUSTOM_ALLREDUCE_ALGO',None if a.ar_algo=='auto' else a.ar_algo)]:
+        if value is None: env.pop(key,None)
+        else: env[key]=str(value)
+    if a.tp_ar=='custom':
+        env['VLLM_ALLREDUCE_USE_FLASHINFER']='0'
+        env['VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC']='0'
+        env['VLLM_ALLREDUCE_USE_SYMM_MEM']='0'
+        env['KIMI_SM80_REQUIRE_CUSTOM_AR']='1'
+    else:
+        env.pop('KIMI_SM80_REQUIRE_CUSTOM_AR',None)
     env['KIMI_SM80_MQA_CTAS_PER_SM']=str(a.mqa_ctas_per_sm)
     env['KIMI_SM80_MLA_SPLITS']=str(a.mla_splits)
     env['KIMI_SM80_MLA_VECTOR_REDUCE']='1' if a.mla_vector_reduce else '0'

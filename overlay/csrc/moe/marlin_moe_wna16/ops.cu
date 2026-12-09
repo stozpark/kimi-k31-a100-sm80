@@ -650,7 +650,7 @@ torch::stable::Tensor moe_wna16_marlin_gemm_impl(
         size_m*top_k>0 && size_n%512==0 && situ_beta>0.0 &&
         std::isfinite(situ_beta) && std::isfinite(situ_linear_beta),
         "unsupported native SM80 SiTU-QDQ contract");
-    STD_TORCH_CHECK(act.device()==a.device() && act.is_contiguous() &&
+    STD_TORCH_CHECK(act.device().is_cuda() && act.get_device()==a.get_device() && act.is_contiguous() &&
         act.scalar_type()==a.scalar_type() && act.dim()==2 &&
         act.size(0)==size_m*top_k && act.size(1)==size_n/2 &&
         act.const_data_ptr()!=c.const_data_ptr(), "invalid native epilogue output");

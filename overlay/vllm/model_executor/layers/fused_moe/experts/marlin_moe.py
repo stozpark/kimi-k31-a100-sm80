@@ -128,6 +128,8 @@ def _fused_marlin_moe(
 
     if native_situ_qdq is not None:
         beta, linear = native_situ_qdq
+        from vllm.logger import init_logger
+        init_logger(__name__).info_once("SM80 native W13 SiTU-QDQ epilogue selected")
         # The new CUDA operator writes both original W13 BF16 output and
         # the completed SiTU-QDQ activation, after both paired tiles finish.
         intermediate_cache1 = torch.ops._moe_C.moe_wna16_marlin_gemm_situ_qdq(
@@ -356,6 +358,7 @@ def fused_marlin_moe(
         current_platform.is_cuda() and current_platform.is_device_capability(80)
         and quant_type == scalar_types.float4_e2m1f
         and activation == MoEActivation.SITU and expert_map is None
+        and global_num_experts == E and w1_scale.dtype == torch.float8_e8m0fnu
         and block_size_m == 8 and 1 <= hidden_states.shape[0] <= 8
         and 1 <= topk <= 16 and marlin_moe_intermediate_size(w1,w2)%256==0
         and hidden_states.dtype == torch.bfloat16 and bias1 is None

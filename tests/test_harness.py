@@ -217,6 +217,23 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launch.command(self.args(extra=[*args,"--marlin-route-align",*bad]))
 
+    def test_quality_core_candidate_guards(self):
+        common=["--draft","/draft","--text-only",
+                *target_profiles.profile_args("spec4-marlin-qdq",1)]
+        for flags in (["--native-marlin-epilogue"],
+                      ["--latent-ar-norm","--tp-ar","custom"],
+                      ["--draft-mode","probabilistic-standard",
+                       "--history-prefix-costs","30,31,32,33"]):
+            with self.assertRaises(ValueError):
+                launch.command(self.args(extra=[*common,*flags]))
+            launch.command(self.args(extra=[*common,"--quality-experiment",*flags]))
+        for flags in (["--latent-ar-norm"],["--history-prefix-costs","30,31,32,33"],
+                      ["--native-marlin-epilogue","--latent-ar-norm","--tp-ar","custom"],
+                      ["--native-marlin-epilogue","--pp-static","direct"],
+                      ["--native-marlin-epilogue","--qdq-round","both"]):
+            with self.assertRaises(ValueError):
+                launch.command(self.args(extra=[*common,"--quality-experiment",*flags]))
+
     def test_invalid_pp_partition(self):
         with self.assertRaises(ValueError):
             launch.command(self.args(extra=["--pp-layers","30,30,30"]))

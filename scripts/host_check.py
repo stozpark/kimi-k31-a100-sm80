@@ -19,6 +19,7 @@ def main():
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_mma_contract.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_c1_metrics.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_marlin_qdq_contract.py","-v"],cwd=root,check=True)
+    subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_quality_core_cpu.py","-v"],cwd=root,check=True)
     print(f"Host checks passed ({count} Python files). CUDA build/runtime still unverified.")
 
 if __name__=="__main__":

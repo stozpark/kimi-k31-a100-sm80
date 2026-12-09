@@ -2,6 +2,7 @@
 """Render a guarded multi-node vLLM command; experimental until GPU parity passes."""
 import argparse
 import json
+import math
 import os
 import pathlib
 import shlex
@@ -34,6 +35,28 @@ def command(a):
         raise ValueError("QDQ/align tuning requires C1 Marlin SiTU-QDQ, no custom MoE")
     if a.marlin_route_align and (a.ep or tp != 8):
         raise ValueError("active-route alignment is qualified for testing on TP8 without EP only")
+    core_candidates = int(a.native_marlin_epilogue) + int(a.latent_ar_norm) + int(bool(a.history_prefix_costs))
+    if core_candidates:
+        if not a.quality_experiment or core_candidates != 1:
+            raise ValueError("new core kernels require --quality-experiment and one candidate per run")
+        if not (a.layout == "3n-tp8-pp3" and a.seqs == 1 and a.text_only
+                and a.moe == "marlin" and a.marlin_situ_qdq and not a.ep
+                and not a.fused_moe and not a.moe_mma and not a.fused_kda_verify
+                and a.qdq_input_config == "stock" and a.qdq_epilogue_config == "stock"
+                and a.qdq_round == "stock" and not a.marlin_route_align
+                and a.draft_head == "none" and not a.draft_local_greedy
+                and a.markov_block == 2048 and a.pp_static == "off"
+                and not a.mqa_pair and not a.mla_vector_reduce and a.mla_splits == 0):
+            raise ValueError("first qualify each core candidate against unchanged C1 TP8 PP3 Marlin-QDQ")
+        if a.latent_ar_norm and a.tp_ar != "custom":
+            raise ValueError("latent AR+RMSNorm requires --tp-ar custom")
+        if a.history_prefix_costs:
+            if not (2 <= a.spec <= 7 and a.draft_mode == "probabilistic-standard"):
+                raise ValueError("history prefix requires probabilistic-standard rejection, spec 2..7")
+            costs = tuple(float(x) for x in a.history_prefix_costs.split(","))
+            if (len(costs) != a.spec or any(not math.isfinite(x) or x <= 0 for x in costs)
+                    or any(b < a for a,b in zip(costs,costs[1:]))):
+                raise ValueError("history-prefix-costs must be measured nondecreasing positive ms for widths 1..spec")
     if a.markov_block != 2048 and not (a.spec and a.fused_markov and a.seqs == 1):
         raise ValueError("Markov tile tuning needs C1 fused Markov speculation")
     if a.moe_mma and tp not in (8,16):
@@ -184,6 +207,14 @@ def parser():
     p.add_argument("--mma-split-w13", type=int, choices=[1,2,4,8], default=2)
     p.add_argument("--mma-split-w2", type=int, choices=[1,2,4,8], default=2)
     p.add_argument("--mma-warps", type=int, choices=[4,8], default=4)
+    p.add_argument("--quality-experiment", action="store_true",
+                   help="explicit research-only opt-in; no production quality certification")
+    p.add_argument("--native-marlin-epilogue", action="store_true",
+                   help="experimental paired last-writer W13 SiTU-QDQ CUDA epilogue")
+    p.add_argument("--latent-ar-norm", action="store_true",
+                   help="experimental TP8 IPC all-reduce+latent RMSNorm")
+    p.add_argument("--history-prefix-costs",
+                   help="experimental past-only verify width; measured cycle ms for widths 1..spec")
     p.add_argument("--qdq-input-config", choices=["stock","4,512,2","1,64,1","1,128,1",
                    "1,256,1","1,512,2","2,128,1","2,256,2"], default="stock",
                    help="low-M input QDQ BLOCK_M,BLOCK_K,warps")
@@ -244,6 +275,13 @@ def main():
     if a.moe_mma:
         env['VLLM_ENABLE_STARTUP_PLAN']='0'
     env['KIMI_SM80_MARLIN_SITU_QDQ']='1' if a.marlin_situ_qdq else '0'
+    env['KIMI_SM80_NATIVE_SITU_QDQ']='1' if a.native_marlin_epilogue else '0'
+    env['KIMI_SM80_LATENT_AR_NORM']='1' if a.latent_ar_norm else '0'
+    env.pop('KIMI_SM80_HISTORY_PREFIX_COSTS',None)
+    if a.history_prefix_costs:
+        env['KIMI_SM80_HISTORY_PREFIX_COSTS']=a.history_prefix_costs
+    if a.native_marlin_epilogue or a.latent_ar_norm or a.history_prefix_costs:
+        env['VLLM_ENABLE_STARTUP_PLAN']='0'
     env['KIMI_SM80_QDQ_INPUT']=a.qdq_input_config
     env['KIMI_SM80_QDQ_EPILOGUE']=a.qdq_epilogue_config
     env['KIMI_SM80_QDQ_ROUND']=a.qdq_round

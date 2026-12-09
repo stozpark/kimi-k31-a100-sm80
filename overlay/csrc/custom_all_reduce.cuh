@@ -26,7 +26,7 @@ __global__ void __launch_bounds__(512, 1)
 }
 
 #if !defined(USE_ROCM) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
-__global__ void sm80_tp8_reduce_rmsnorm(RankData* dp, RankSignals sg,
+static __global__ void sm80_tp8_reduce_rmsnorm(RankData* dp, RankSignals sg,
     Signal* self_sg, nv_bfloat16* result, const nv_bfloat16* weight,
     int rank, int width, float epsilon) {
   // One CTA per token, exactly the stock BF16 RMSNorm vector width (8).
@@ -34,7 +34,7 @@ __global__ void sm80_tp8_reduce_rmsnorm(RankData* dp, RankSignals sg,
   using P = packed_t<nv_bfloat16>::P;
   using A = packed_t<nv_bfloat16>::A;
   const int idx = blockIdx.x * (width / P::size) + threadIdx.x;
-  const auto ranks = *dp;
+  auto ranks = *dp;
   barrier_at_start<8>(sg,self_sg,rank);
   const P reduced = packed_reduce<P,8,A>((const P**)&ranks.ptrs[0],idx);
   float variance=0.f;

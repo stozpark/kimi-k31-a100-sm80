@@ -21,6 +21,14 @@ fail at startup; no unilateral fallback once a peer expects a fast transfer.
   all-gather when required, then unpack into persistent buffers. Preserves
   bit patterns, including mixed dtypes. Extra copy/zero kernels can lose to
   direct, so measure both.
+- `--pp-static graph`: reuse the packed wire protocol; capture each supported
+  row count on dedicated raw NCCL edge communicators and a dedicated TP
+  gather communicator. Send replay is fenced before reuse; receive-side
+  graph includes NCCL receive, TP all-gather and unpack, on a side stream.
+  A startup replay with changed bytes checks every edge and width.
+- `--pp-fused-pack`: optional one-launch Triton packing/unpacking for packed
+  or graph mode (up to 16 fields per edge). Alignment holes are zeroed in
+  the pack kernel; tile ranges avoid empty CTAs. Reference copies stay available.
 - `--pp-pack-sampled`: optionally combine sampled tokens and counts into
   one NCCL broadcast. Draft proposals remain a separate broadcast because
   they are produced later. Receive packet ownership is per pending step.
@@ -32,10 +40,13 @@ Adaptive verification, prompt embeddings, pooling and sleep/reload are not
 qualified. Launch every rank with the same flags and image. Do not change
 the process group protocol on a subset of ranks.
 
-The existing CUDA Graph model replay is retained. **NCCL P2P itself is not
-graph-captured** by this change. Distributed communication graph capture
-requires separately qualifying rank ordering, scheduler mode transitions and
-buffer lifetimes; it is not silently enabled.
+The existing CUDA Graph model replay is retained. Only explicit `graph`
+transport captures NCCL P2P and receive reconstruction; the send pack is
+outside the graph (model output addresses can vary), and sampled/draft
+broadcasts stay outside the communication graph. Dedicated NCCL comms add
+memory and startup cost; startup-plan reuse is disabled for static modes.
+Do not force graph mode if the real distributed parity test hangs or fails.
+See [NVIDIA NCCL CUDA Graph requirements](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/cudagraph.html).
 
 ## Build a separate image
 
@@ -65,17 +76,31 @@ node rank, head and private network interface as serving. Example TP8 PP3:
 export NCCL_SOCKET_IFNAME="$IFACE" GLOO_SOCKET_IFNAME="$IFACE"
 torchrun --nnodes 3 --nproc-per-node 8 --node-rank "$RANK" \
   --master-addr "$HEAD" --master-port 29499 \
-  tests/gpu_sm80_static_pp.py --tp 8 --pp 3 --graph
+  tests/gpu_sm80_static_pp.py --tp 8 --pp 3 --graph --mode all --fused-pack
 ```
 
 Four nodes TP16 PP2: use `--nnodes 4 --tp 16 --pp 2`. Four nodes TP8 PP4:
 use `--nnodes 4 --tp 8 --pp 4`. Use a free rendezvous port and run once
 on every participating node with distinct node rank. Require
-`STATIC_PP_PARITY_PASS` (both modes), no timeout or rank failure.
+`STATIC_PP_PARITY_PASS` (all five variants), no timeout or rank failure.
 The test exercises varying rows, TP-split and non-split fields, mixed
 dtypes, non-contiguous sends, a stock prefill fallback, zero-token steps,
-packed sampled broadcast ownership and local graph replay into the
-persistent buffers. It does not certify full-model quality.
+packed sampled broadcast ownership, graph-captured P2P/gather/unpack and
+local model graph-input replay. It does not certify full-model quality.
+
+For a synthetic PP-only round-trip comparison append:
+
+```bash
+--bench-iters 100 --bench-repeats 3 --out reports/pp-round-trip.json
+```
+
+The test accepts `--hidden-size`, `--residual-blocks` and `--aux-counts`
+for each receiving stage. Use measured model schemas; defaults are small
+synthetic fields, including an artificial odd-size field for parity. The
+probe includes the completion broadcast but excludes target/draft compute,
+so its latency is NOT the full model step. Do not subtract it blindly
+from measured ITL. Each variant includes packed sampled broadcast; stock
+uses the original broadcast. Serving ablations below isolate that effect.
 
 ## Serving ablations (same layout, image, model/draft, memory and graph)
 
@@ -94,7 +119,15 @@ Run these independently, on all ranks:
 1. `--pp-static off` (same-image dual-fusion control).
 2. `--pp-static direct --pp-static-rows 5`.
 3. `--pp-static packed --pp-static-rows 5`.
-4. Winning direct/packed mode plus `--pp-pack-sampled`.
+4. `--pp-static packed --pp-static-rows 5 --pp-fused-pack`.
+5. `--pp-static graph --pp-static-rows 5`.
+6. `--pp-static graph --pp-static-rows 5 --pp-fused-pack`.
+7. Winning mode plus `--pp-pack-sampled`.
+
+For a quick performance screen after parity, compare control, direct,
+packed, and graph+fused at 4K; refine graph/pack and sampled broadcast
+ablations only for promising candidates. Require `SM80 static PP NCCL graph
+capture ready` when testing graph mode, in addition to send/recv selection.
 
 Each change requires a controlled restart. Inspect all participating workers'
 logs: `SM80 static PP enabled`, `SM80 static PP send selected` and
@@ -134,7 +167,12 @@ performance; benchmark with profiling disabled. Compare kernel timeline
 and CPU Gloo metadata calls; do not add durations across overlapping GPU
 streams/ranks to claim critical-path savings.
 
-No A100 or full model is available to the authoring environment; no CUDA
-build, distributed parity test, full-model run, or speedup has been measured.
+The committed CPU reference helper and CPU test were copied byte-for-byte
+(Git blob hashes verified) and executed on PyTorch 2.10 CPU: 2 tests pass,
+including all TP8/16 x rows 1..8 cases, bitwise reconstruction, padding,
+noncontiguous sources and persistent address checks. This does not test
+Triton or NCCL. No A100 or full model is available to the authoring
+environment; no CUDA build, distributed parity test, full-model run, or
+speedup has been measured.
 This is a source-integrated candidate, not a production-qualified release.
 Fallback to `--pp-static off` (and the known working image if needed).

@@ -79,7 +79,7 @@ def _qdq_rows(z, BM: tl.constexpr, BN: tl.constexpr):
 @triton.jit
 def _split_bounds(split, K: tl.constexpr, BK: tl.constexpr, SK: tl.constexpr):
     # Balanced contiguous K-tile ranges, without entirely masked splits.
-    TILES: tl.constexpr = tl.cdiv(K, BK)
+    TILES: tl.constexpr = (K + BK - 1) // BK
     BASE: tl.constexpr = TILES // SK
     REM: tl.constexpr = TILES % SK
     start = split * BASE + tl.minimum(split, REM)

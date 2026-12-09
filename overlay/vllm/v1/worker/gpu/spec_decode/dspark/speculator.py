@@ -114,6 +114,12 @@ class DSparkSpeculator(DFlashSpeculator):
         if os.environ.get("KIMI_SM80_FUSED_MARKOV") == "1":
             self._fused_markov_sampler = FusedMarkovChainSampler.maybe_create(self)
             logger.info("SM80 fused Markov sampler selected: %s", self._fused_markov_sampler is not None)
+        if os.environ.get("KIMI_SM80_DRAFT_LOCAL_GREEDY") == "1":
+            prepare = getattr(self.model, "prepare_sm80_local_greedy", None)
+            if prepare is None:
+                raise RuntimeError("local greedy draft requires the K3 MLA drafter")
+            prepare(self)
+            logger.info("SM80 TP8 vocab-local greedy draft enabled")
 
     def _try_enable_sharded_sequential_sampling(self) -> None:
         tp_group = get_tp_group()
@@ -257,6 +263,9 @@ class DSparkSpeculator(DFlashSpeculator):
         return self.model.markov_embed(prev), None
 
     def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+        if getattr(self.model, "_sm80_local_greedy_bounds", None) is not None:
+            if self.model.try_sm80_local_greedy(self, num_reqs, head_hidden):
+                return
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
             return

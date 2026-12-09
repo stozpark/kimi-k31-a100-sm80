@@ -174,6 +174,12 @@ class Tests(unittest.TestCase):
         self.assertEqual(r["acceptance_rate"],.75)
         with self.assertRaises(RuntimeError):
             profile_bench.difference(a,b)
+        missing=profile_bench.difference({"num_drafts":10},{"num_drafts":20})
+        self.assertIsNone(missing["acceptance_length"])
+        self.assertIn("num_accepted_tokens",missing["missing_spec_counters"])
+        with self.assertRaises(RuntimeError):
+            profile_bench.difference({"num_drafts":0,"num_draft_tokens":0,"num_accepted_tokens":0},
+                                     {"num_drafts":1,"num_draft_tokens":1,"num_accepted_tokens":2})
 
     def test_overlay_manifest(self):
         manifest=json.loads((ROOT/"overlay"/"manifest.json").read_text())

@@ -525,63 +525,83 @@ class K3DSparkForCausalLM(nn.Module):
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.compute_logits(hidden_states)
 
-    def try_sm80_local_greedy(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
-        """C1 greedy draft: shard the Markov bias and gather only argmax pairs.
-
-        The target still uses standard rejection with one-hot draft proposals.
-        Do not enter this path for probabilistic drafting, adaptive budgets,
-        watermarking, recurrent Markov heads, LoRA or unsupported vocab maps.
-        """
+    def prepare_sm80_local_greedy(self, spec) -> None:
+        """Collective startup qualification before selecting vocab-local draft."""
         import math
+        import torch.distributed as dist
         from vllm import envs
-        from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
+        from vllm.distributed import get_tp_group
         from vllm.model_executor.layers.linear import UnquantizedLinearMethod
         from vllm.model_executor.layers.vocab_parallel_embedding import (
             ParallelLMHead, UnquantizedEmbeddingMethod,
         )
         from vllm.platforms import current_platform
-        from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
-        if not (current_platform.is_cuda()
-                and current_platform.is_device_capability(80)
-                and get_tp_group().world_size == 8 and num_reqs == 1
-                and not envs.VLLM_BATCH_INVARIANT
-                and spec.draft_logits is None
-                and spec.draft_watermarker is None
-                and not spec.use_confidence_head
-                and not spec.use_acceptance_estimator
-                and spec.acceptance_estimator is None
-                and spec._draft_topk is None
-                and not getattr(self, "has_recurrent_markov_head", False)
-                and self.draft_id_to_target_id is None
-                and self.draft_model_config.hf_config.draft_vocab_size < 2**24
-                and spec.vllm_config.speculative_config.rejection_sample_method == "standard"
-                and spec.vllm_config.speculative_config.draft_sample_method == "greedy"
-                and spec.vllm_config.lora_config is None):
-            return False
+        tp = get_tp_group()
         head = self.lm_head
         w2 = self.model.markov_head.markov_w2
         processor = self.logits_processor
-        if not (isinstance(head, ParallelLMHead) and head.tp_size == 8
+        cfg = spec.vllm_config.speculative_config
+        bounds = None
+        if (current_platform.is_cuda()
+                and current_platform.is_device_capability(80)
+                and tp.world_size == 8
+                and spec.vllm_config.scheduler_config.max_num_seqs == 1
+                and not envs.VLLM_BATCH_INVARIANT
+                and spec.draft_logits is None and spec.draft_watermarker is None
+                and not spec.use_confidence_head and not spec.use_acceptance_estimator
+                and spec.acceptance_estimator is None and spec._draft_topk is None
+                and not getattr(self, "has_recurrent_markov_head", False)
+                and self.draft_id_to_target_id is None
+                and cfg.rejection_sample_method == "standard"
+                and cfg.draft_sample_method == "greedy"
+                and spec.vllm_config.lora_config is None
+                and isinstance(head, ParallelLMHead) and head.tp_size == 8
                 and isinstance(w2.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod))
                 and w2.tp_size == 1 and getattr(w2, "bias", None) is None
-                and w2.weight.dtype == head_hidden.dtype == torch.bfloat16
+                and w2.weight.dtype == torch.bfloat16
                 and processor.head_dtype in (None, torch.bfloat16)
                 and processor.soft_cap is None and not processor.logits_as_input
                 and math.isfinite(processor.scale) and processor.scale > 0
-                and processor.org_vocab_size == self.config.draft_vocab_size):
+                and processor.org_vocab_size == self.config.draft_vocab_size
+                and 0 < processor.org_vocab_size < 2**24):
+            shard = head.shard_indices
+            start = shard.org_vocab_start_index
+            valid = min(shard.num_org_elements, processor.org_vocab_size - start)
+            if (0 < valid and shard.num_added_elements == 0
+                    and start + valid <= w2.weight.shape[0]):
+                bounds = (start, valid)
+        gathered = [None] * tp.world_size
+        dist.all_gather_object(gathered, bounds, group=tp.cpu_group)
+        # Rank order must be an exact contiguous cover of the original vocab.
+        cursor = 0
+        for part in gathered:
+            if part is None or part[0] != cursor or part[1] <= 0:
+                raise RuntimeError("SM80 local greedy unsupported or inconsistent TP shards")
+            cursor += part[1]
+        if cursor != processor.org_vocab_size:
+            raise RuntimeError("SM80 local greedy vocab coverage mismatch")
+        self._sm80_local_greedy_bounds = bounds
+
+    def try_sm80_local_greedy(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
+        """C1 greedy draft; gather only argmax pairs, not vocab-sized tensors."""
+        from vllm.distributed import tensor_model_parallel_all_gather
+        from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+
+        if num_reqs != 1:
+            return False  # identical request count on all TP ranks
+        bounds = getattr(self, "_sm80_local_greedy_bounds", None)
+        if bounds is None:
             return False
-        shard = head.shard_indices
-        start = shard.org_vocab_start_index
-        valid = min(shard.num_org_elements, processor.org_vocab_size - start)
-        if not (0 < valid and shard.num_added_elements == 0
-                and start + valid <= w2.weight.shape[0]):
-            return False
+        if head_hidden.dtype != torch.bfloat16:
+            raise RuntimeError("SM80 local greedy expected BF16 head hidden")
+        start, valid = bounds
+        processor = self.logits_processor
         # No extra weight copy: a row-range view of replicated Markov W2.
-        local_weight = w2.weight[start:start+valid]
+        local_weight = self.model.markov_head.markov_w2.weight[start:start+valid]
         width = spec.num_speculative_steps
         sample_hidden = head_hidden[spec.sample_indices[:width]]
-        base = processor(head, sample_hidden, skip_gather=True)
+        base = processor(self.lm_head, sample_hidden, skip_gather=True)
         if base is None or base.ndim != 2 or base.shape[0] != width or base.shape[1] < valid:
             raise RuntimeError("unexpected local draft logits shape")
         prev = spec.input_buffers.input_ids[spec._anchor_idx[:1]]
@@ -596,8 +616,6 @@ class K3DSparkForCausalLM(nn.Module):
             value = torch.where(value.isnan(), float("-inf"), value)
             local_pair = torch.cat((value, (idx[:, None]+start).float()), dim=-1)
             pairs = tensor_model_parallel_all_gather(local_pair, dim=-1).view(1,8,2)
-            # Rank order follows increasing vocab start. First-max matches
-            # greedy_argmax's lowest-ID tie rule, including all -inf scores.
             winner = pairs[:,:,0].argmax(dim=-1, keepdim=True)
             prev = pairs[:,:,1].gather(-1, winner).squeeze(-1).to(torch.int64)
             spec.draft_tokens[:1,i] = prev

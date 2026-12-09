@@ -330,6 +330,16 @@
       "path": "vllm/models/kimi_k3/nvidia/latent_moe_runner.py",
       "base_blob": "724bfcbf44107204f4deb6c4b399506b9b31a5db",
       "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary"
+    },
+    {
+      "path": "vllm/v1/core/sched/scheduler.py",
+      "base_blob": "dc2bb6f2d29dc292248a61c74286c6d93d6c2089",
+      "origin": "Opt-in central C1 TP8 PP3 history-only width cap before scheduling; standard probabilistic rejection unchanged"
+    },
+    {
+      "path": "vllm/v1/core/sched/sm80_history_prefix.py",
+      "base_blob": null,
+      "origin": "Prior-output-only censored survival/cycle-cost policy; no current-proposal-dependent selection"
     }
   ]
 }

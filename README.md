@@ -115,3 +115,7 @@ python -m compileall -q scripts tests overlay
 for f in scripts/*.sh; do bash -n "$f"; done
 ~~~
 No physical A100 or target checkpoint is accessible to the authoring environment. The experimental kernel overlay and build/test scripts exist; CUDA kernel compilation, complete checkpoint loading, full-model parity and measured throughput remain unverified.
+
+## Quality-critical native core candidates
+
+See [QUALITY_CORE_50.md](docs/QUALITY_CORE_50.md) for the three isolated research prototypes, strict GPU gates, and sequential reference/candidate model-quality comparison on a single 24-GPU cluster. None is production-qualified.

@@ -2,6 +2,7 @@
 """C1 real acceptance + TPOT, controlled benchmark of an already-running profile."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -29,13 +30,18 @@ def counters(url):
 
 def difference(before,after):
     delta={k:after[k]-before[k] for k in before.keys()&after.keys()}
-    if any(v<0 for v in delta.values()):
-        raise RuntimeError("counter reset during benchmark")
-    n=delta.get("num_drafts",0)
-    draft=delta.get("num_draft_tokens",0)
-    acc=delta.get("num_accepted_tokens",0)
-    return {"counters":delta,"acceptance_length":1+acc/n if n else None,
-            "acceptance_rate":acc/draft if draft else None}
+    if any(not math.isfinite(v) or v<0 for v in delta.values()):
+        raise RuntimeError("counter reset or invalid value during benchmark")
+    required={"num_drafts","num_draft_tokens","num_accepted_tokens"}
+    missing=sorted(required-set(delta))
+    n=delta.get("num_drafts")
+    draft=delta.get("num_draft_tokens")
+    acc=delta.get("num_accepted_tokens")
+    if not missing and (acc>draft or (not n and (draft or acc))):
+        raise RuntimeError("inconsistent speculative counters")
+    return {"counters":delta,"missing_spec_counters":missing,
+            "acceptance_length":1+acc/n if not missing and n else None,
+            "acceptance_rate":acc/draft if not missing and draft else None}
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -71,10 +77,18 @@ def main():
     if len(rows)!=1:
         raise RuntimeError("incomplete C1 trials or unexpected output length")
     stats=difference(before,after)
+    if a.spec and stats["missing_spec_counters"]:
+        raise RuntimeError("missing required DSpark counters: "+repr(stats["missing_spec_counters"]))
     if a.spec and stats["acceptance_length"] is None:
         raise RuntimeError("DSpark requested but no real speculative drafts recorded")
     row=rows[0]
     tps=row["median_decode_tps"]
+    acc=stats["acceptance_length"]
+    if acc is not None:
+        stats.update(cycle_proxy_ms=(1000/tps)*acc,
+                     target_50_cycle_ms_at_same_acceptance=20*acc,
+                     target_50_required_cycle_reduction=max(0.,1-tps/50),
+                     cycle_warning="Median TPOT times pooled mean acceptance is a proxy, not measured NCCL or step latency.")
     row.update(stats,baseline_tpot_ms=109.36,
                relative_to_reported_baseline=tps*109.36/1000,
                meets_50_tps=tps>=50,meets_100_tps=tps>=100,

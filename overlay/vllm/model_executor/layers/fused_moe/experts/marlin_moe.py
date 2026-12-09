@@ -777,20 +777,30 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             and self.w1_bias is None and self.w2_bias is None
             and self.w1_zp is None and self.w2_zp is None
             and self.g1_alphas is None and self.g2_alphas is None
-            and os.environ.get("KIMI_SM80_FUSED_MOE") == "1"
+            and (os.environ.get("KIMI_SM80_FUSED_MOE") == "1"
+                 or os.environ.get("KIMI_SM80_MOE_MMA") == "1")
         ):
             from vllm import envs
-            from vllm.model_executor.layers.fused_moe.experts.sm80_mxfp4_fused import (
-                try_fused_mxfp4,
-            )
-            if not envs.VLLM_BATCH_INVARIANT and try_fused_mxfp4(
-                hidden_states,w1,w2,self.w1_scale,self.w2_scale,topk_ids,
-                topk_weights,expert_map,output,
-                self.activation_config.activation_situ_beta,
-                self.activation_config.activation_situ_linear_beta,
-                self.emulate_mxfp8_activations,
-            ):
-                return
+
+            if not envs.VLLM_BATCH_INVARIANT:
+                if os.environ.get("KIMI_SM80_MOE_MMA") == "1":
+                    from vllm.model_executor.layers.fused_moe.experts.sm80_mxfp4_mma import (
+                        try_mma_mxfp4,
+                    )
+                    candidate = try_mma_mxfp4
+                else:
+                    from vllm.model_executor.layers.fused_moe.experts.sm80_mxfp4_fused import (
+                        try_fused_mxfp4,
+                    )
+                    candidate = try_fused_mxfp4
+                if candidate(
+                    hidden_states, w1, w2, self.w1_scale, self.w2_scale,
+                    topk_ids, topk_weights, expert_map, output,
+                    self.activation_config.activation_situ_beta,
+                    self.activation_config.activation_situ_linear_beta,
+                    self.emulate_mxfp8_activations,
+                ):
+                    return
         if ctx is None:
 
             def finalize_expert_output(input, output, topk_ids, expert_map):

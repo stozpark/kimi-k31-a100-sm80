@@ -104,14 +104,16 @@ class Tests(unittest.TestCase):
 
     def test_static_pp_opt_in(self):
         for layout in ("3n-tp8-pp3", "4n-tp8-pp4", "4n-tp16-pp2"):
-            for mode in ("direct", "packed"):
+            for mode in ("direct", "packed", "graph"):
                 with self.subTest(layout=layout, mode=mode):
                     a = self.args(layout, [
                         "--draft", "/draft", "--text-only",
                         "--pp-static", mode, "--pp-pack-sampled",
+                        *(["--pp-fused-pack"] if mode != "direct" else []),
                         *target_profiles.profile_args("spec4-dual-fusion", 1),
                     ])
                     self.assertEqual(a.pp_static, mode)
+                    self.assertEqual(a.pp_fused_pack, mode != "direct")
                     self.assertEqual(a.pp_static_rows, 8)
                     self.assertIn("--compilation-config", launch.command(a))
                     self.assertIn("--speculative-config", launch.command(a))
@@ -122,6 +124,9 @@ class Tests(unittest.TestCase):
             ["--pp-static", "direct", "--text-only"],  # default C4
             ["--pp-static", "direct", "--seqs", "1"],  # not text-only
             ["--pp-pack-sampled"],  # static not enabled
+            ["--pp-fused-pack"],
+            ["--pp-static", "direct", "--seqs", "1", "--text-only",
+             "--pp-fused-pack"],
             ["--pp-static", "packed", "--seqs", "1", "--text-only",
              "--pp-static-rows", "8", "--batch-tokens", "4"],
             ["--pp-static", "direct", "--seqs", "1", "--text-only",

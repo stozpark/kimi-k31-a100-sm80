@@ -34,7 +34,7 @@ def _local_expert(ids, emap, row, E:tl.constexpr, GE:tl.constexpr,
 
 
 @triton.jit
-def _weight(w, scale, e, n, k, N:tl.constexpr, K:tl.constexpr, valid):
+def _weight_bf16(w, scale, e, n, k, N:tl.constexpr, K:tl.constexpr, valid):
     # gptq_marlin_repack.cu: 16x64 tile, 128 int32 words.
     # Inverse of tc_col/th_id/warp_id and pack_idx={0,2,4,6,1,3,5,7}.
     nr = n[:,None] % 64
@@ -60,7 +60,13 @@ def _weight(w, scale, e, n, k, N:tl.constexpr, K:tl.constexpr, valid):
     # E8M0 code 0 is 2^-127 (subnormal fp32); 255 is NaN.
     s = tl.where(sb>0, sb<<23, 1<<22).to(tl.float32,bitcast=True)
     s = tl.where(sb==255, float("nan"), s)
-    return (value*s).to(tl.bfloat16).to(tl.float32)
+    return (value*s).to(tl.bfloat16)
+
+
+@triton.jit
+def _weight(w, scale, e, n, k, N:tl.constexpr, K:tl.constexpr, valid):
+    # Keep the original vector path's FP32 accumulation contract unchanged.
+    return _weight_bf16(w, scale, e, n, k, N, K, valid).to(tl.float32)
 
 
 @triton.jit

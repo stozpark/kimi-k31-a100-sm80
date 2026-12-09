@@ -214,10 +214,8 @@ def fp8_mqa_logits_triton(
     return out
 
 
-@triton.jit(
-    do_not_specialize=["max_model_len", "max_blocks", "num_blocks", "num_splits", "num_table_rows"]
-)
-def _fp8_paged_mqa_logits_kernel(
+@triton.jit
+def _paged_mqa_row(row, split,
     q_ptr,  # [B * next_n, H, D] uint8 (EMULATE_FP8) or fp8
     kv_u8_ptr,  # uint8 view of [num_blocks, block_size, (1,) D + 4]
     weights_ptr,  # [B * next_n, H] fp32
@@ -251,8 +249,6 @@ def _fp8_paged_mqa_logits_kernel(
     HAS_INDICES: tl.constexpr,
     EMULATE_FP8: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    split = tl.program_id(1)
 
     b = row // NEXT_N
     n = row % NEXT_N
@@ -362,6 +358,161 @@ def _fp8_paged_mqa_logits_kernel(
         )
 
 
+@triton.jit
+def _paged_mqa_context(ctx_lens_ptr, row, stride_ctx_b, stride_ctx_n,
+                       max_model_len, NEXT_N: tl.constexpr, CTX_2D: tl.constexpr):
+    b, n = row // NEXT_N, row % NEXT_N
+    if CTX_2D:
+        length = tl.load(ctx_lens_ptr + b*stride_ctx_b + n*stride_ctx_n)
+    else:
+        length = tl.load(ctx_lens_ptr + b*stride_ctx_b) - (NEXT_N-1-n.to(tl.int32))
+    return tl.minimum(tl.maximum(length, 0), max_model_len)
+
+
+@triton.jit
+def _sm80_paged_mqa_pair(row, split, req_idx,
+    q_ptr,  # [B * next_n, H, D] uint8 (EMULATE_FP8) or fp8
+    kv_u8_ptr,  # uint8 view of [num_blocks, block_size, (1,) D + 4]
+    weights_ptr,  # [B * next_n, H] fp32
+    ctx_lens_ptr,  # [B, next_n] or [B] int32
+    block_tables_ptr,  # [B_bt, max_blocks] int32
+    indices_ptr,  # optional [B * next_n] int32
+    out_ptr,  # [B * next_n, max_model_len] fp32
+    stride_qm: tl.int64,
+    stride_qh: tl.int64,
+    kv_block_stride_bytes: tl.int64,
+    stride_wm: tl.int64,
+    stride_wh: tl.int64,
+    stride_ctx_b: tl.int64,
+    stride_ctx_n: tl.int64,
+    stride_bt_b: tl.int64,
+    stride_bt_k: tl.int64,
+    stride_om: tl.int64,
+    max_model_len,
+    max_blocks,
+    num_blocks,
+    num_splits,
+    num_table_rows,
+    BLOCK_SIZE: tl.constexpr,
+    NEXT_N: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    CTX_2D: tl.constexpr,
+    HAS_INDICES: tl.constexpr,
+    EMULATE_FP8: tl.constexpr,
+):
+    # Same page-table row has already been verified on device. Combine
+    # the two query/head matrices, reuse one FP8 key load and BF16 decode,
+    # then reduce heads independently for each query. Keep causal lengths.
+    len0 = _paged_mqa_context(ctx_lens_ptr, row, stride_ctx_b, stride_ctx_n,
+                             max_model_len, NEXT_N, CTX_2D)
+    len1 = _paged_mqa_context(ctx_lens_ptr, row+1, stride_ctx_b, stride_ctx_n,
+                             max_model_len, NEXT_N, CTX_2D)
+    max_len = tl.maximum(len0, len1)
+    row_tiles = tl.cdiv(max_len, BLOCK_N)
+    if split >= row_tiles:
+        return
+    pair_heads = tl.arange(0, 2*BLOCK_H)
+    h = pair_heads % BLOCK_H
+    q_row = row + pair_heads // BLOCK_H
+    d = tl.arange(0, BLOCK_D)
+    q_offs = q_row[:, None] * stride_qm + h[:, None].to(tl.int64)*stride_qh + d[None, :]
+    q_raw = tl.load(q_ptr+q_offs, (h[:, None]<NUM_HEADS)&(d[None,:]<HEAD_DIM), other=0)
+    q = e4m3_uint8_to_f32(q_raw).to(tl.bfloat16)
+    w = tl.load(weights_ptr+q_row*stride_wm+h.to(tl.int64)*stride_wh,
+                h<NUM_HEADS, other=0.).to(tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+    for tile_id in range(split, row_tiles, num_splits):
+        pos = tile_id*BLOCK_N + offs_n
+        logical = pos // BLOCK_SIZE
+        offset = pos % BLOCK_SIZE
+        valid_blk = (pos < max_len) & (logical < max_blocks)
+        phys = tl.load(block_tables_ptr+req_idx*stride_bt_b+logical.to(tl.int64)*stride_bt_k,
+                       valid_blk, other=-1)
+        valid_k = valid_blk & (phys>=0)&(phys<num_blocks)
+        base = phys.to(tl.int64)*kv_block_stride_bytes
+        k_ptr = kv_u8_ptr + base[:,None] + offset[:,None].to(tl.int64)*HEAD_DIM + d[None,:]
+        k_raw = tl.load(k_ptr, valid_k[:,None]&(d[None,:]<HEAD_DIM), other=0)
+        k = e4m3_uint8_to_f32(k_raw).to(tl.bfloat16)
+        scale_ptr = (kv_u8_ptr+base+BLOCK_SIZE*HEAD_DIM+offset.to(tl.int64)*4).to(tl.pointer_type(tl.float32))
+        ks = tl.load(scale_ptr, valid_k, other=0.)
+        dot = tl.dot(q, tl.trans(k), out_dtype=tl.float32)
+        score = tl.sum(tl.reshape(tl.maximum(dot,0.)*w[:,None],
+                                  (2, BLOCK_H, BLOCK_N)), 1)
+        lane = tl.arange(0, 2)
+        lengths = tl.where(lane==0,len0,len1)
+        scores = tl.where(valid_k[None,:] & (pos[None,:]<lengths[:,None]),
+                          score*ks[None,:], float("-inf"))
+        tl.store(out_ptr+(row+lane[:,None])*stride_om+pos[None,:], scores,
+                 (pos[None,:]<max_model_len)&(tile_id<tl.cdiv(lengths[:,None],BLOCK_N)))
+
+
+@triton.jit(
+    do_not_specialize=["max_model_len", "max_blocks", "num_blocks", "num_splits", "num_table_rows"]
+)
+def _fp8_paged_mqa_logits_kernel(
+    q_ptr,  # [B * next_n, H, D] uint8 (EMULATE_FP8) or fp8
+    kv_u8_ptr,  # uint8 view of [num_blocks, block_size, (1,) D + 4]
+    weights_ptr,  # [B * next_n, H] fp32
+    ctx_lens_ptr,  # [B, next_n] or [B] int32
+    block_tables_ptr,  # [B_bt, max_blocks] int32
+    indices_ptr,  # optional [B * next_n] int32
+    out_ptr,  # [B * next_n, max_model_len] fp32
+    stride_qm: tl.int64,
+    stride_qh: tl.int64,
+    kv_block_stride_bytes: tl.int64,
+    stride_wm: tl.int64,
+    stride_wh: tl.int64,
+    stride_ctx_b: tl.int64,
+    stride_ctx_n: tl.int64,
+    stride_bt_b: tl.int64,
+    stride_bt_k: tl.int64,
+    stride_om: tl.int64,
+    max_model_len,
+    max_blocks,
+    num_blocks,
+    num_splits,
+    num_table_rows,
+    BLOCK_SIZE: tl.constexpr,
+    NEXT_N: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    CTX_2D: tl.constexpr,
+    HAS_INDICES: tl.constexpr,
+    EMULATE_FP8: tl.constexpr,
+    NUM_ROWS: tl.constexpr,
+    PAIR: tl.constexpr,
+):
+    split = tl.program_id(1)
+    if PAIR:
+        row = 2 * tl.program_id(0).to(tl.int64)
+        # Query grouping is conditional on actual request mapping, including
+        # the flattened MTP path. Never read a neighboring request's KV.
+        if row+1 < NUM_ROWS:
+            if HAS_INDICES:
+                req0 = tl.load(indices_ptr+row).to(tl.int64)
+                req1 = tl.load(indices_ptr+row+1).to(tl.int64)
+            else:
+                req0 = row // NEXT_N
+                req1 = (row+1) // NEXT_N
+            if (req0==req1)&(req0>=0)&(req0<num_table_rows):
+                _sm80_paged_mqa_pair(row, split, req0, q_ptr, kv_u8_ptr, weights_ptr, ctx_lens_ptr, block_tables_ptr, indices_ptr, out_ptr, stride_qm, stride_qh, kv_block_stride_bytes, stride_wm, stride_wh, stride_ctx_b, stride_ctx_n, stride_bt_b, stride_bt_k, stride_om, max_model_len, max_blocks, num_blocks, num_splits, num_table_rows, BLOCK_SIZE, NEXT_N, NUM_HEADS, HEAD_DIM, BLOCK_H, BLOCK_D, BLOCK_N, CTX_2D, HAS_INDICES, EMULATE_FP8)
+            else:
+                _paged_mqa_row(row, split, q_ptr, kv_u8_ptr, weights_ptr, ctx_lens_ptr, block_tables_ptr, indices_ptr, out_ptr, stride_qm, stride_qh, kv_block_stride_bytes, stride_wm, stride_wh, stride_ctx_b, stride_ctx_n, stride_bt_b, stride_bt_k, stride_om, max_model_len, max_blocks, num_blocks, num_splits, num_table_rows, BLOCK_SIZE, NEXT_N, NUM_HEADS, HEAD_DIM, BLOCK_H, BLOCK_D, BLOCK_N, CTX_2D, HAS_INDICES, EMULATE_FP8)
+                _paged_mqa_row(row+1, split, q_ptr, kv_u8_ptr, weights_ptr, ctx_lens_ptr, block_tables_ptr, indices_ptr, out_ptr, stride_qm, stride_qh, kv_block_stride_bytes, stride_wm, stride_wh, stride_ctx_b, stride_ctx_n, stride_bt_b, stride_bt_k, stride_om, max_model_len, max_blocks, num_blocks, num_splits, num_table_rows, BLOCK_SIZE, NEXT_N, NUM_HEADS, HEAD_DIM, BLOCK_H, BLOCK_D, BLOCK_N, CTX_2D, HAS_INDICES, EMULATE_FP8)
+        else:
+            _paged_mqa_row(row, split, q_ptr, kv_u8_ptr, weights_ptr, ctx_lens_ptr, block_tables_ptr, indices_ptr, out_ptr, stride_qm, stride_qh, kv_block_stride_bytes, stride_wm, stride_wh, stride_ctx_b, stride_ctx_n, stride_bt_b, stride_bt_k, stride_om, max_model_len, max_blocks, num_blocks, num_splits, num_table_rows, BLOCK_SIZE, NEXT_N, NUM_HEADS, HEAD_DIM, BLOCK_H, BLOCK_D, BLOCK_N, CTX_2D, HAS_INDICES, EMULATE_FP8)
+    else:
+        row = tl.program_id(0).to(tl.int64)
+        _paged_mqa_row(row, split, q_ptr, kv_u8_ptr, weights_ptr, ctx_lens_ptr, block_tables_ptr, indices_ptr, out_ptr, stride_qm, stride_qh, kv_block_stride_bytes, stride_wm, stride_wh, stride_ctx_b, stride_ctx_n, stride_bt_b, stride_bt_k, stride_om, max_model_len, max_blocks, num_blocks, num_splits, num_table_rows, BLOCK_SIZE, NEXT_N, NUM_HEADS, HEAD_DIM, BLOCK_H, BLOCK_D, BLOCK_N, CTX_2D, HAS_INDICES, EMULATE_FP8)
+
+
 def fp8_paged_mqa_logits_triton(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -454,11 +605,18 @@ def fp8_paged_mqa_logits_triton(
 
     block_h = max(16, triton.next_power_of_2(num_heads))
     block_d = max(16, triton.next_power_of_2(head_dim))
-    block_n = 64
+    pair = (os.environ.get("KIMI_SM80_MQA_PAIR") == "1"
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(80)
+            and emulate_fp8 and 2 <= num_rows <= 8
+            and block_h <= 64 and block_d <= 128)
+    # Narrower key tile bounds the register footprint of two query rows.
+    block_n = 32 if pair else 64
+    num_groups = triton.cdiv(num_rows,2) if pair else num_rows
     num_tiles = triton.cdiv(max_model_len, block_n)
-    num_splits = _compute_mqa_splits(num_rows, num_tiles, q.device.index)
+    num_splits = _compute_mqa_splits(num_groups, num_tiles, q.device.index)
 
-    _fp8_paged_mqa_logits_kernel[(num_rows, num_splits)](
+    _fp8_paged_mqa_logits_kernel[(num_groups, num_splits)](
         q_arg,
         kv_cache,
         weights,
@@ -491,6 +649,8 @@ def fp8_paged_mqa_logits_triton(
         CTX_2D=ctx_2d,
         HAS_INDICES=indices is not None,
         EMULATE_FP8=emulate_fp8,
+        NUM_ROWS=num_rows,
+        PAIR=pair,
         num_warps=4,
     )
     return out

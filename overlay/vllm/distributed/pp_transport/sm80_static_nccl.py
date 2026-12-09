@@ -3,8 +3,8 @@
 
 The sender and receiver derive the same unpadded row count from SchedulerOutput.
 Only small batches use the fast path. No per-step CPU tensor dictionary metadata.
-The standard vLLM transport handles all other batches. This is not a
-CUDA-graph-captured distributed transport.
+The standard vLLM transport handles all other batches. Optional graph mode
+captures NCCL P2P and receive-side reconstruction on dedicated communicators.
 """
 from __future__ import annotations
 
@@ -77,6 +77,37 @@ def wire_view(t: torch.Tensor, slot: Slot, tp: int, tp_rank: int):
     return flat.view(torch.uint8)
 
 
+def pack_packet(tensors, packet, slots, size, tp, rank, fused):
+    sources = [wire_view(tensors[s.field.key], s, tp, rank) for s in slots]
+    if fused:
+        from vllm.distributed.pp_transport.sm80_pp_pack import pack
+
+        pack(sources, packet, slots, size)
+    else:
+        packet.zero_()
+        for slot, src in zip(slots, sources):
+            packet[slot.offset:slot.offset + slot.nbytes].copy_(src)
+    # Temporaries and copies run on the allocation stream.
+
+
+def unpack_packet(packet, gathered, out, slots, size, tp, fused):
+    if fused:
+        from vllm.distributed.pp_transport.sm80_pp_pack import unpack
+
+        dest = [out[s.field.key].view(-1).view(torch.uint8) for s in slots]
+        unpack(packet, gathered, dest, slots, size, tp)
+    else:
+        matrix = gathered.view(tp, size) if gathered is not None else None
+        for slot in slots:
+            lo, hi = slot.offset, slot.offset + slot.nbytes
+            dst = out[slot.field.key].view(-1).view(torch.uint8)
+            if slot.split:
+                assert matrix is not None
+                dst.view(tp, -1).copy_(matrix[:, lo:hi])
+            else:
+                dst.copy_(packet[lo:hi])
+
+
 class Edge:
     """Bounded, preallocated buffers for one PP edge."""
     def __init__(self, fields, max_rows, tp, device, mode, receiver):
@@ -89,7 +120,7 @@ class Edge:
         }
         if not fields:
             raise ValueError("missing PP receiver schema")
-        if mode == "packed":
+        if mode in ("packed", "graph"):
             capacity = max(size for _, size in self.plans.values())
             self.packet = torch.empty(capacity, dtype=torch.uint8, device=device)
             # Padding is deterministic; never send uninitialized padding bytes.
@@ -163,21 +194,26 @@ class StaticNcclPP:
     A mode/schema mismatch is an error, never a local runtime fallback after a
     peer posted its receive. All PP/TP ranks make the same dispatch decision.
     """
-    def __init__(self, worker, mode: str, max_rows: int, pack_sampled: bool):
+    def __init__(self, worker, mode: str, max_rows: int, pack_sampled: bool,
+                 fused_pack: bool = False):
         from vllm.distributed.pp_transport import NcclBroadcast
 
         self.pp = get_pp_group()
         self.tp = get_tp_group()
         self.max_rows = max_rows
         self.mode = mode
+        self.fused_pack = fused_pack
+        self.graph_transport = None
         runner = worker.model_runner
         config = worker.vllm_config
         persistent = runner.intermediate_tensors
         self.persistent = None if persistent is None else persistent.tensors
         handler = runner.pp_handler
         reasons = []
-        if mode not in ("direct", "packed") or not 1 <= max_rows <= 8:
+        if mode not in ("direct", "packed", "graph") or not 1 <= max_rows <= 8:
             reasons.append("invalid static PP mode or row limit")
+        if fused_pack and mode not in ("packed", "graph"):
+            reasons.append("fused pack needs packed or graph transport")
         if self.pp.world_size < 2 or self.tp.world_size not in (8, 16):
             reasons.append("requires PP>1 and TP8/16")
         if torch.cuda.get_device_capability() != (8, 0):
@@ -226,21 +262,21 @@ class StaticNcclPP:
         # replica. The PP transport cannot safely fall back rank by rank.
         world = get_world_group()
         local = (self.pp.rank_in_group, self.tp.rank_in_group, mode, max_rows,
-                 pack_sampled, fields, tuple(reasons))
+                 pack_sampled, fused_pack, fields, tuple(reasons))
         all_specs = [None] * world.world_size
         dist.all_gather_object(all_specs, local, group=world.cpu_group)
         expected = self.pp.world_size * self.tp.world_size
         if world.world_size != expected:
             raise RuntimeError("static PP requires exactly one TP x PP world")
-        if any(entry[6] for entry in all_specs):
+        if any(entry[7] for entry in all_specs):
             raise RuntimeError("static PP startup rejected: " + repr(
-                [(e[0], e[1], e[6]) for e in all_specs if e[6]]
+                [(e[0], e[1], e[7]) for e in all_specs if e[7]]
             ))
         if len({e[:2] for e in all_specs}) != expected or any(
-                e[2:5] != local[2:5] for e in all_specs):
+                e[2:6] != local[2:6] for e in all_specs):
             raise RuntimeError("inconsistent static PP rank/config")
         stage_fields = {}
-        for stage, tp_rank, _, _, _, spec, _ in all_specs:
+        for stage, tp_rank, _, _, _, _, spec, _ in all_specs:
             if stage in stage_fields and stage_fields[stage] != spec:
                 raise RuntimeError("TP replicas disagree on PP schema")
             stage_fields[stage] = spec
@@ -262,10 +298,14 @@ class StaticNcclPP:
             handler.broadcasts["sampled"] = PackedSampledBroadcast(
                 handler.broadcasts["sampled"], handler.max_sample_len, device
             )
+        if mode == "graph":
+            from vllm.distributed.pp_transport.sm80_pp_graph import GraphPP
+
+            self.graph_transport = GraphPP(self, device)
         self.logged_send = False
         self.logged_recv = False
-        logger.info("SM80 static PP enabled: mode=%s rows<=%d sampled=%s",
-                    mode, max_rows, pack_sampled)
+        logger.info("SM80 static PP enabled: mode=%s rows<=%d sampled=%s fused_pack=%s",
+                    mode, max_rows, pack_sampled, fused_pack)
 
     def eligible(self, scheduler_output):
         rows = scheduler_output.total_num_scheduled_tokens
@@ -287,16 +327,13 @@ class StaticNcclPP:
         tp, r = self.tp.world_size, self.tp.rank_in_group
         self.send_refs = []
         handles = []
-        if self.mode == "packed":
+        if self.mode in ("packed", "graph"):
             packet = edge.packet[:size]
-            # The same storage can have different layouts for different rows.
-            # Reset alignment holes to avoid leaking previous request values.
-            packet.zero_()
-            for slot in slots:
-                packet[slot.offset:slot.offset + slot.nbytes].copy_(
-                    wire_view(tensors[slot.field.key], slot, tp, r)
-                )
-            handles.append(dist.isend(packet, dst=dst, group=group))
+            pack_packet(tensors, packet, slots, size, tp, r, self.fused_pack)
+            if self.graph_transport is not None:
+                handles = self.graph_transport.send(rows)
+            else:
+                handles.append(dist.isend(packet, dst=dst, group=group))
             packet.record_stream(torch.cuda.current_stream(packet.device))
             self.send_refs.append(packet)
         else:
@@ -324,6 +361,11 @@ class StaticNcclPP:
         tp, tp_group = self.tp.world_size, self.tp.device_group
         out = {k: t[:rows] for k, t in self.persistent.items()}
         handles, postprocess = [], []
+        if self.graph_transport is not None:
+            if not self.logged_recv:
+                logger.info("SM80 static PP recv selected: graph rows=%d", rows)
+                self.logged_recv = True
+            return self.graph_transport.recv(rows)
         if self.mode == "packed":
             packet = edge.packet[:size]
             handles.append(dist.irecv(packet, src=src, group=group))
@@ -334,14 +376,8 @@ class StaticNcclPP:
                     assert edge.gathered is not None
                     gathered = edge.gathered[:tp * size]
                     dist.all_gather_into_tensor(gathered, packet, group=tp_group)
-                    gathered = gathered.view(tp, size)
-                for slot in slots:
-                    lo, hi = slot.offset, slot.offset + slot.nbytes
-                    dst = out[slot.field.key].view(-1).view(torch.uint8)
-                    if slot.split:
-                        dst.view(tp, -1).copy_(gathered[:, lo:hi])
-                    else:
-                        dst.copy_(packet[lo:hi])
+                unpack_packet(packet, gathered, out, slots, size, tp,
+                              self.fused_pack)
             postprocess.append(unpack)
         else:
             for slot in slots:
@@ -363,3 +399,9 @@ class StaticNcclPP:
         # compute stream before the model reads its persistent graph inputs.
         return AsyncIntermediateTensors(out, comm_handles=handles,
                                         comm_postprocess=postprocess)
+
+    def close(self):
+        if self.graph_transport is not None:
+            self.graph_transport.close()
+            self.graph_transport = None
+        self.send_refs.clear()

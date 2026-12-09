@@ -19,6 +19,10 @@ from vllm.v1.attention.ops.common import (
 )
 
 
+from vllm.model_executor.layers.quantization.utils.sm80_qdq import (
+    EPILOGUE_CONFIGS, epilogue_config, round_e4m3_to_f32,
+)
+
 logger = init_logger(__name__)
 
 
@@ -82,16 +86,20 @@ def _situ(g,u,BETA:tl.constexpr, LINEAR:tl.constexpr):
 
 
 @triton.jit
-def _qdq32(x, BN:tl.constexpr):
+def _qdq32(x, BN:tl.constexpr, DIRECT_ROUND:tl.constexpr=False):
     # Exactly the upstream MXFP8 per-32 scale rule, with the existing SM80
     # software E4M3 codec, avoiding an unsupported native FP8 cast.
     x=tl.reshape(x,(BN//32,32))
     a=tl.maximum(tl.max(tl.abs(x),1),1.1754943508222875e-38)
     sb=tl.minimum(tl.maximum(tl.ceil(tl.log2(a/448.))+127.,0.),254.)
-    q=f32_to_e4m3_uint8(x*tl.exp2(127.-sb[:,None]))
+    scaled=x*tl.exp2(127.-sb[:,None])
     b=sb.to(tl.int32)
     s=tl.where(b>0,b<<23,1<<22).to(tl.float32,bitcast=True)
-    return tl.reshape(e4m3_uint8_to_f32(q)*s[:,None],(BN,))
+    if DIRECT_ROUND:
+        q=round_e4m3_to_f32(scaled)
+    else:
+        q=e4m3_uint8_to_f32(f32_to_e4m3_uint8(scaled))
+    return tl.reshape(q*s[:,None],(BN,))
 
 
 @triton.jit
@@ -224,18 +232,19 @@ def try_fused_mxfp4(x,w1,w2,s1,s2,ids,router,expert_map,output,
 
 @triton.jit
 def _situ_qdq_epilogue(X,Y,ROWS:tl.constexpr,N:tl.constexpr,
-                       BETA:tl.constexpr,LINEAR:tl.constexpr,BN:tl.constexpr):
+                       BETA:tl.constexpr,LINEAR:tl.constexpr,BN:tl.constexpr,
+                       DIRECT_ROUND:tl.constexpr=False):
     # Preserve the already-rounded Marlin W13 BF16 output. Do not replace
     # either tensor-core GEMM. QDQ groups stay aligned at 32 channels.
     r=tl.program_id(0)
     n=tl.program_id(1)*BN+tl.arange(0,BN)
     g=tl.load(X+r*2*N+n,n<N,other=0.)
     u=tl.load(X+r*2*N+N+n,n<N,other=0.)
-    z=_qdq32(_situ(g,u,BETA,LINEAR),BN)
+    z=_qdq32(_situ(g,u,BETA,LINEAR),BN,DIRECT_ROUND)
     tl.store(Y+r*N+n,z,n<N)
 
 
-def try_marlin_situ_qdq(x,out,beta,linear_beta):
+def try_marlin_situ_qdq(x,out,beta,linear_beta,*,config=None):
     """Fuse stock SiTU and MXFP8 QDQ, leaving both Marlin GEMMs unchanged."""
     if not (x.is_cuda and current_platform.is_cuda() and current_platform.is_device_capability(80)):
         return False
@@ -246,6 +255,10 @@ def try_marlin_situ_qdq(x,out,beta,linear_beta):
             and out.shape[1]%32==0 and beta is not None and beta>0):
         return False
     rows,n=out.shape
-    _situ_qdq_epilogue[(rows,triton.cdiv(n,128))](
-        x,out,rows,n,float(beta),float(linear_beta or 0.),128,num_warps=4)
+    bn,warps,direct=epilogue_config() if config is None else config
+    if (bn,warps) not in EPILOGUE_CONFIGS or not isinstance(direct,bool):
+        raise ValueError("invalid SM80 epilogue QDQ config")
+    _situ_qdq_epilogue[(rows,triton.cdiv(n,bn))](
+        x,out,rows,n,float(beta),float(linear_beta or 0.),bn,
+        DIRECT_ROUND=direct,num_warps=warps)
     return True

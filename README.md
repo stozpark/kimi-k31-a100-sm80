@@ -1,5 +1,9 @@
 # Kimi K3.1 Pro / A100 SM80 / CUDA 13
 
+## Marlin-QDQ 50 tok/s campaign
+
+The user-reported 3-node control reached 33.41 tok/s (4K), 32.86 (32K). See [MARLIN_QDQ_50.md](docs/MARLIN_QDQ_50.md) for the opt-in low-M QDQ, direct E4M3 rounding, active-route alignment, Markov tuning, matched profiles and strict qualification. This branch has no new GPU measurements.
+
 ## Three-node C1 30 tok/s campaign
 
 See [C1_30.md](docs/C1_30.md) for the 24-GPU integrated candidate, local TP8 all-reduce tuning, paired DSA, vocab-local greedy drafting, draft W8A16, position-level metrics and matched qualification steps. All new speed paths are opt-in; no new GPU measurements are claimed.

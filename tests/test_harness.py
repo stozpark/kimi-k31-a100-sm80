@@ -91,6 +91,28 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             launch.command(self.args(extra=["--fused-moe","--moe","auto"]))
 
+    def test_mma_moe_profiles(self):
+        for layout in ("3n-tp8-pp3","4n-tp8-pp4","4n-tp16-pp2"):
+            for name, width in (("spec4-mma-moe",4),("spec7-mma-moe",7)):
+                with self.subTest(layout=layout,name=name):
+                    a=self.args(layout,["--draft","/draft","--text-only",
+                        "--pp-static","graph","--pp-fused-pack","--pp-pack-sampled",
+                        *target_profiles.profile_args(name,1)])
+                    self.assertTrue(a.moe_mma and a.fused_kda_verify)
+                    self.assertFalse(a.fused_moe)
+                    self.assertEqual(a.spec,width)
+                    self.assertIn("--speculative-config",launch.command(a))
+                    self.assertEqual((a.mma_n,a.mma_k,a.mma_split_w13,
+                                      a.mma_split_w2,a.mma_warps),(32,64,2,2,4))
+        for extra in (["--moe-mma","--fused-moe"],
+                      ["--moe-mma","--moe","auto"]):
+            with self.assertRaises(ValueError):
+                launch.command(self.args(extra=extra))
+        with self.assertRaises(ValueError):
+            launch.command(self.args("4n-tp32-pp1",[
+                "--experimental-tp","--moe-mma"]))
+        self.assertFalse(self.args().moe_mma)
+
     def test_fusion_selection_rejects_incomplete_or_regressed_cases(self):
         choose=select_dual_fusion.choose
         records=[{"case":1,"config":[32,64,2],"speedup":1.3},

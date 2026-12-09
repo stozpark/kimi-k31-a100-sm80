@@ -27,6 +27,10 @@ PROFILES={
     "spec4-fused": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov"],
     "graph-fused-moe": ["--graph","decode","--fused-moe"],
     "spec4-marlin-qdq": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov","--marlin-situ-qdq"],
+    "spec4-marlin-qdq-kda": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov","--marlin-situ-qdq","--fused-kda-verify"],
+    "spec4-marlin-qdq-lowm": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov","--marlin-situ-qdq","--qdq-input-config","1,128,1","--qdq-epilogue-config","128,1"],
+    "spec4-marlin-qdq-greedy": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--marlin-situ-qdq","--draft-mode","greedy-standard"],
+    "spec4-marlin-qdq-w8a16": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov","--marlin-situ-qdq","--draft-head","fp8"],
     "spec4-fused-moe": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov","--fused-moe"],
     "spec4-fused-kda": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov","--fused-kda-verify"],
     "spec4-dual-fusion": ["--graph","decode","--spec","4","--experimental-spec-pp","--pack-dsa","--fused-markov","--fused-moe","--fused-kda-verify"],
@@ -39,8 +43,14 @@ PROFILES={
     "spec4-ep": ["--graph","decode","--spec","4","--experimental-spec-pp","--ep"],
     "spec4-fused-ep": ["--graph","decode","--spec","4","--experimental-spec-pp","--ep","--pack-dsa","--fused-markov"],
 }
+# Same measured MoE path across the width sweep; no custom vector/MMA MoE.
+for width in (1,2,3,5,6,7):
+    PROFILES[f"spec{width}-marlin-qdq"] = [
+        *PROFILES["spec4-marlin-qdq"][:3], str(width),
+        *PROFILES["spec4-marlin-qdq"][4:],
+    ]
 # The profile is a hypothesis, never a synthetic acceptance or guaranteed winner.
-DEFAULT="spec4-fused"
+DEFAULT="spec4-marlin-qdq"
 
 def profile_args(name,seqs):
     args=PROFILES[name]

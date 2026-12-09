@@ -258,6 +258,8 @@ def try_marlin_situ_qdq(x,out,beta,linear_beta,*,config=None):
     bn,warps,direct=epilogue_config() if config is None else config
     if (bn,warps) not in EPILOGUE_CONFIGS or not isinstance(direct,bool):
         raise ValueError("invalid SM80 epilogue QDQ config")
+    if config is None and (bn,warps,direct)!=(128,4,False):
+        logger.info_once("SM80 Marlin SiTU-QDQ: tile=%d warps=%d direct_round=%s", bn,warps,direct)
     _situ_qdq_epilogue[(rows,triton.cdiv(n,bn))](
         x,out,rows,n,float(beta),float(linear_beta or 0.),bn,
         DIRECT_ROUND=direct,num_warps=warps)

@@ -8,6 +8,7 @@ import argparse
 import itertools
 import json
 import math
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -113,6 +114,9 @@ def case(k, n, m, r, e, qdq, mode, patterns, configs, cold_bytes, max_bank_bytes
     for pattern in patterns:
         ids_list = [make_ids(pattern,j) for j in range(max(1,math.ceil(e/r)))]
         ids = ids_list[0]
+        actual = ids if emap is None else emap[ids.long()]
+        valid_routes = actual[actual >= 0]
+        unique_active_experts = len(set(valid_routes.tolist()))
         local = set()
         for a in ids_list:
             vals = a if emap is None else emap[a.long()]
@@ -139,7 +143,7 @@ def case(k, n, m, r, e, qdq, mode, patterns, configs, cold_bytes, max_bank_bytes
         for cfg in configs:
             audit = {}
             out = mma(ids,cfg,audit=audit)
-            if not all("mma.sync" in audit.get(name,"") and "bf16" in audit[name]
+            if not all(re.search(r"mma\.sync[^;\n]*\.bf16\.bf16", audit.get(name,""))
                        for name in ("w13_ptx","w2_ptx")):
                 raise RuntimeError(f"missing BF16 mma.sync PTX: {cfg}")
             errors = [close_moe(out,base),close_moe(out,truth)]
@@ -173,6 +177,8 @@ def case(k, n, m, r, e, qdq, mode, patterns, configs, cold_bytes, max_bank_bytes
             mc = graph_us([lambda i=i,w=w: mma(i,cfg,w) for i,w in cold])
             records.append(dict(k=k,n=n,m=m,topk=r,experts=e,qdq=qdq,mode=mode,
                                 routing=pattern,config=cfg,mma_ptx=True,
+                                unique_active_experts=unique_active_experts,
+                                valid_routes=valid_routes.numel(),
                                 max_relative_error=max(errors),
                                 stock_hot_us=sh,vector_hot_us=vh,mma_hot_us=mh,
                                 stock_cold_us=sc,vector_cold_us=vc,mma_cold_us=mc,
@@ -222,7 +228,9 @@ def main():
         print(f"PASS {k}x{n} M={m} QDQ={qdq} {mode}",flush=True)
     result = dict(schema=1,status="mma_component_checks_passed",runtime=fingerprint(),
                   gpu=torch.cuda.get_device_name(),cuda=torch.version.cuda,
-                  torch=torch.__version__,results=records,
+                  torch=torch.__version__,coverage=dict(shapes=shapes, rows=a.rows,
+                      qdq=[False,True],modes=modes,routing=a.routing,configs=configs,
+                      experts=a.experts,topk=a.topk),results=records,
                   warning="Synthetic component timing, not full-model or production qualification.")
     a.out.parent.mkdir(parents=True,exist_ok=True)
     with a.out.open("x") as f:

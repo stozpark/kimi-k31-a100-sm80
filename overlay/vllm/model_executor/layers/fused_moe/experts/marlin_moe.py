@@ -619,6 +619,14 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
     def _maybe_emulate_act_quant(self, x: torch.Tensor) -> torch.Tensor:
         if not self.emulate_mxfp8_activations:
             return x
+        if (self.quant_config.use_mxfp4_w4a16
+                and (os.getenv("KIMI_SM80_QDQ_INPUT", "stock") != "stock"
+                     or os.getenv("KIMI_SM80_QDQ_ROUND", "stock") in ("input", "both"))):
+            from vllm.model_executor.layers.quantization.utils.sm80_qdq import input_config
+
+            config = input_config(x)
+            if config is not None:
+                return mxfp8_e4m3_quant_dequant(x, sm80_config=config)
         return mxfp8_e4m3_quant_dequant(x)
 
     def activation(

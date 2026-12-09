@@ -1,5 +1,9 @@
 # Kimi K3.1 Pro / A100 SM80 / CUDA 13
 
+## Three-node C1 30 tok/s campaign
+
+See [C1_30.md](docs/C1_30.md) for the 24-GPU integrated candidate, local TP8 all-reduce tuning, paired DSA, vocab-local greedy drafting, draft W8A16, position-level metrics and matched qualification steps. All new speed paths are opt-in; no new GPU measurements are claimed.
+
 ## Tensor Core MXFP4 MoE candidate
 
 See [MMA_MOE.md](docs/MMA_MOE.md) for grouped low-M BF16 MMA, split-K tuning, PTX/parity qualification, matched hot/cold timings and the remaining 50 tok/s work. This branch inherits the static PP experiment; both optimizations remain opt-in. No GPU speedup is claimed.

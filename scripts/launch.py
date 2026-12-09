@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 
 LAYOUTS = {"3n-tp8-pp3": (3, 8, 3), "4n-tp8-pp4": (4, 8, 4),
            "4n-tp16-pp2": (4, 16, 2), "3n-tp24-pp1": (3, 24, 1),
@@ -58,6 +59,10 @@ def command(a):
            "--additional-config", json.dumps({"decode_backend":"auto","kda_decode_backend":"native" if a.native_kda else "triton"}),
            "--tokenizer-mode", "kimi_k3", "--reasoning-parser", "kimi_k3", "--enable-auto-tool-choice", "--tool-call-parser", "kimi_k3",
            "--enable-prefix-caching" if a.prefix else "--no-enable-prefix-caching"]
+    if a.nsys_output:
+        if a.nsys_delay < 0 or a.nsys_steps < 1:
+            raise ValueError("invalid Nsight capture iteration bounds")
+        cmd += ["--profiler-config", json.dumps({"profiler":"cuda", "delay_iterations":a.nsys_delay, "max_iterations":a.nsys_steps})]
     if a.rank:
         cmd += ["--headless"]
     if a.text_only:
@@ -114,6 +119,9 @@ def parser():
                  "native-kda","fused-markov","pack-dsa","fused-moe","fused-kda-verify","marlin-situ-qdq"):
         p.add_argument("--"+flag, action="store_true")
     p.add_argument("--iface", help="verified private network interface")
+    p.add_argument("--nsys-output", help="opt-in Nsight Systems capture prefix; node rank appended")
+    p.add_argument("--nsys-delay", type=int, default=8, help="skip worker steps before capture")
+    p.add_argument("--nsys-steps", type=int, default=20, help="maximum captured worker steps")
     p.add_argument("--mqa-ctas-per-sm", type=int, choices=[2,4,6,8,12,16], default=8)
     p.add_argument("--fusion-plan",help="JSON plan from select_dual_fusion; same path on every rank")
     p.add_argument("--moe-tile-n",type=int,choices=[16,32,64],default=32)
@@ -168,6 +176,20 @@ def main():
         env['VLLM_PP_LAYER_PARTITION']=a.pp_layers
     else:
         env.pop('VLLM_PP_LAYER_PARTITION',None)
+    if a.nsys_output:
+        nsys=shutil.which('nsys')
+        if not nsys: p.error('nsys is not installed in the serving environment')
+        prefix=pathlib.Path(a.nsys_output).expanduser().resolve()
+        prefix=prefix.with_name(prefix.name+f'-node{a.rank}')
+        prefix.parent.mkdir(parents=True,exist_ok=True)
+        if any(prefix.parent.glob(prefix.name+'*')):
+            p.error('Nsight output prefix already exists; choose a fresh run label')
+        env['VLLM_WORKER_MULTIPROC_METHOD']='spawn'
+        cmd=[nsys,'profile','--trace=cuda,nvtx,osrt',
+             '--sample=none','--trace-fork-before-exec=true',
+             '--cuda-graph-trace=node','--capture-range=cudaProfilerApi',
+             '--capture-range-end=repeat','--output',str(prefix),*cmd]
+        print(shlex.join(cmd),flush=True)
     os.execvpe(cmd[0],cmd,env)
 
 if __name__=='__main__': main()

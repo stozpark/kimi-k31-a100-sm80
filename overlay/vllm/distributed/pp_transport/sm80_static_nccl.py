@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -187,8 +186,18 @@ class StaticNcclPP:
             reasons.append("C1 scheduler required")
         if runner.dp_size != 1 or runner.dcp_size != 1 or runner.pcp_manager is not None:
             reasons.append("DP/DCP/PCP unsupported")
-        if runner.adaptive_verification is not None:
+        # The effective adaptive manager is constructed only at KV init,
+        # after this transport. Check the config as well as the live object.
+        if (runner.adaptive_verification is not None or
+                getattr(config.speculative_config, "enable_adaptive_verification", False)):
             reasons.append("adaptive verification changes row count")
+        if runner.is_pooling_model or getattr(config.model_config, "enable_sleep_mode", False):
+            reasons.append("pooling and sleep mode unsupported")
+        if getattr(config.model_config, "enable_prompt_embeds", False):
+            reasons.append("prompt embedding mode unsupported")
+        if handler is not None and not self.pp.is_first_rank:
+            if not set(handler.upstream_aux_keys).issubset(self.persistent or {}):
+                reasons.append("missing upstream auxiliary state buffers")
         if handler is None or handler.sequence_sharded or handler.relay_positions:
             reasons.append("unsupported PP handler/sequence sharding/position relay")
         if runner.is_encoder_decoder:
@@ -262,8 +271,9 @@ class StaticNcclPP:
         rows = scheduler_output.total_num_scheduled_tokens
         # Adaptive verification, DP padding, PCP and sequence sharding are
         # excluded at startup, so these rows match the unpadded model output.
-        return 1 <= rows <= self.max_rows and len(
-            scheduler_output.num_scheduled_tokens) == 1
+        scheduled = scheduler_output.num_scheduled_tokens
+        return (1 <= rows <= self.max_rows and len(scheduled) == 1
+                and next(iter(scheduled.values())) == rows)
 
     def send(self, tensors, rows):
         edge = self.send_edge
@@ -287,6 +297,7 @@ class StaticNcclPP:
                     wire_view(tensors[slot.field.key], slot, tp, r)
                 )
             handles.append(dist.isend(packet, dst=dst, group=group))
+            packet.record_stream(torch.cuda.current_stream(packet.device))
             self.send_refs.append(packet)
         else:
             for slot in slots:
@@ -294,6 +305,7 @@ class StaticNcclPP:
                 if slot.split:
                     t = t.view(tp, -1)[r]
                 handles.append(dist.isend(t, dst=dst, group=group))
+                t.record_stream(torch.cuda.current_stream(t.device))
                 self.send_refs.append(t)
         # Worker waits these handles before another step can overwrite buffers.
         if not self.logged_send:

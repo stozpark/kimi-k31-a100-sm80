@@ -214,8 +214,10 @@ def fp8_mqa_logits_triton(
     return out
 
 
-@triton.jit
-def _paged_mqa_row(row, split,
+@triton.jit(
+    do_not_specialize=["max_model_len", "max_blocks", "num_blocks", "num_splits", "num_table_rows"]
+)
+def _fp8_paged_mqa_logits_kernel(
     q_ptr,  # [B * next_n, H, D] uint8 (EMULATE_FP8) or fp8
     kv_u8_ptr,  # uint8 view of [num_blocks, block_size, (1,) D + 4]
     weights_ptr,  # [B * next_n, H] fp32
@@ -249,6 +251,8 @@ def _paged_mqa_row(row, split,
     HAS_INDICES: tl.constexpr,
     EMULATE_FP8: tl.constexpr,
 ):
+    row = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1)
 
     b = row // NEXT_N
     n = row % NEXT_N
@@ -359,6 +363,149 @@ def _paged_mqa_row(row, split,
 
 
 @triton.jit
+def _paged_mqa_row(row, split,
+    q_ptr,  # [B * next_n, H, D] uint8 (EMULATE_FP8) or fp8
+    kv_u8_ptr,  # uint8 view of [num_blocks, block_size, (1,) D + 4]
+    weights_ptr,  # [B * next_n, H] fp32
+    ctx_lens_ptr,  # [B, next_n] or [B] int32
+    block_tables_ptr,  # [B_bt, max_blocks] int32
+    indices_ptr,  # optional [B * next_n] int32
+    out_ptr,  # [B * next_n, max_model_len] fp32
+    stride_qm: tl.int64,
+    stride_qh: tl.int64,
+    kv_block_stride_bytes: tl.int64,
+    stride_wm: tl.int64,
+    stride_wh: tl.int64,
+    stride_ctx_b: tl.int64,
+    stride_ctx_n: tl.int64,
+    stride_bt_b: tl.int64,
+    stride_bt_k: tl.int64,
+    stride_om: tl.int64,
+    max_model_len,
+    max_blocks,
+    num_blocks,
+    num_splits,
+    num_table_rows,
+    BLOCK_SIZE: tl.constexpr,
+    NEXT_N: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    CTX_2D: tl.constexpr,
+    HAS_INDICES: tl.constexpr,
+    EMULATE_FP8: tl.constexpr,
+):
+
+    b = row // NEXT_N
+    n = row % NEXT_N
+    if HAS_INDICES:
+        req_idx = tl.load(indices_ptr + row).to(tl.int64)
+    else:
+        req_idx = b
+
+    if CTX_2D:
+        seq_len = tl.load(ctx_lens_ptr + b * stride_ctx_b + n * stride_ctx_n)
+    else:
+        raw_len = tl.load(ctx_lens_ptr + b * stride_ctx_b)
+        seq_len = tl.maximum(raw_len - (NEXT_N - 1 - n.to(tl.int32)), 0)
+
+    seq_len = tl.minimum(tl.maximum(seq_len, 0), max_model_len)
+    row_tiles = tl.cdiv(seq_len, BLOCK_N)
+    if split < row_tiles:
+        # Invalid request rows are never dereferenced; define live scores for top-k.
+        if req_idx < 0 or req_idx >= num_table_rows:
+            offs_n = tl.arange(0, BLOCK_N)
+            for tile_id in range(split, row_tiles, num_splits):
+                pos = tile_id * BLOCK_N + offs_n
+                tl.store(out_ptr + row * stride_om + pos, float("-inf"),
+                         mask=pos < max_model_len)
+        else:
+
+            offs_h = tl.arange(0, BLOCK_H)
+            offs_d = tl.arange(0, BLOCK_D)
+            mask_h = offs_h < NUM_HEADS
+            mask_d = offs_d < HEAD_DIM
+
+            q_offs = (
+                row * stride_qm + offs_h[:, None].to(tl.int64) * stride_qh + offs_d[None, :]
+            )
+            if EMULATE_FP8:
+                q_raw = tl.load(q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0)
+                q_bf16 = e4m3_uint8_to_f32(q_raw).to(tl.bfloat16)
+            else:
+                q_raw = tl.load(
+                    q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0.0
+                )
+                q_bf16 = q_raw.to(tl.bfloat16)
+
+            w = tl.load(
+                weights_ptr + row * stride_wm + offs_h.to(tl.int64) * stride_wh,
+                mask=mask_h,
+                other=0.0,
+            ).to(tl.float32)
+
+            offs_n = tl.arange(0, BLOCK_N)
+            bt_row_ptr = block_tables_ptr + req_idx * stride_bt_b
+            scale_section_bytes: tl.constexpr = BLOCK_SIZE * HEAD_DIM
+
+            for tile_id in range(split, row_tiles, num_splits):
+                pos = tile_id * BLOCK_N + offs_n
+                valid_pos = pos < seq_len
+                logical_block = pos // BLOCK_SIZE
+                offset_in_block = pos % BLOCK_SIZE
+                valid_blk = valid_pos & (logical_block < max_blocks)
+
+                phys_block = tl.load(
+                    bt_row_ptr + logical_block.to(tl.int64) * stride_bt_k,
+                    mask=valid_blk,
+                    other=-1,
+                )
+                valid_k = valid_blk & (phys_block >= 0) & (phys_block < num_blocks)
+                block_base = phys_block.to(tl.int64) * kv_block_stride_bytes
+
+                # Indexer cache page layout:
+                #   [0, block_size * head_dim)           : FP8 E4M3 keys
+                #   [block_size * head_dim, +block_size*4): FP32 per-token scales
+                k_byte_offs = (
+                    block_base[:, None]
+                    + offset_in_block[:, None].to(tl.int64) * HEAD_DIM
+                    + offs_d[None, :]
+                )
+                if EMULATE_FP8:
+                    k_raw = tl.load(
+                        kv_u8_ptr + k_byte_offs,
+                        mask=valid_k[:, None] & mask_d[None, :],
+                        other=0,
+                    )
+                    k_bf16 = e4m3_uint8_to_f32(k_raw).to(tl.bfloat16)
+                else:
+                    k_fp8_ptr = kv_u8_ptr.to(tl.pointer_type(tl.float8e4nv))
+                    k_raw = tl.load(
+                        k_fp8_ptr + k_byte_offs,
+                        mask=valid_k[:, None] & mask_d[None, :],
+                        other=0.0,
+                    )
+                    k_bf16 = k_raw.to(tl.bfloat16)
+
+                scale_byte_offs = (
+                    block_base + scale_section_bytes + offset_in_block.to(tl.int64) * 4
+                )
+                scale_ptrs = (kv_u8_ptr + scale_byte_offs).to(tl.pointer_type(tl.float32))
+                k_scale = tl.load(scale_ptrs, mask=valid_k, other=0.0)
+
+                dot = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32)
+                weighted = tl.sum(tl.maximum(dot, 0.0) * w[:, None], axis=0)
+                scores = tl.where(valid_k, weighted * k_scale, float("-inf"))
+                tl.store(
+                    out_ptr + row * stride_om + pos,
+                    scores,
+                    mask=pos < max_model_len,
+                )
+
+
+@triton.jit
 def _paged_mqa_context(ctx_lens_ptr, row, stride_ctx_b, stride_ctx_n,
                        max_model_len, NEXT_N: tl.constexpr, CTX_2D: tl.constexpr):
     b, n = row // NEXT_N, row % NEXT_N
@@ -413,47 +560,46 @@ def _sm80_paged_mqa_pair(row, split, req_idx,
                              max_model_len, NEXT_N, CTX_2D)
     max_len = tl.maximum(len0, len1)
     row_tiles = tl.cdiv(max_len, BLOCK_N)
-    if split >= row_tiles:
-        return
-    pair_heads = tl.arange(0, 2*BLOCK_H)
-    h = pair_heads % BLOCK_H
-    q_row = row + pair_heads // BLOCK_H
-    d = tl.arange(0, BLOCK_D)
-    q_offs = q_row[:, None] * stride_qm + h[:, None].to(tl.int64)*stride_qh + d[None, :]
-    q_raw = tl.load(q_ptr+q_offs, (h[:, None]<NUM_HEADS)&(d[None,:]<HEAD_DIM), other=0)
-    q = e4m3_uint8_to_f32(q_raw).to(tl.bfloat16)
-    w = tl.load(weights_ptr+q_row*stride_wm+h.to(tl.int64)*stride_wh,
-                h<NUM_HEADS, other=0.).to(tl.float32)
-    offs_n = tl.arange(0, BLOCK_N)
-    for tile_id in range(split, row_tiles, num_splits):
-        pos = tile_id*BLOCK_N + offs_n
-        logical = pos // BLOCK_SIZE
-        offset = pos % BLOCK_SIZE
-        valid_blk = (pos < max_len) & (logical < max_blocks)
-        phys = tl.load(block_tables_ptr+req_idx*stride_bt_b+logical.to(tl.int64)*stride_bt_k,
-                       valid_blk, other=-1)
-        valid_k = valid_blk & (phys>=0)&(phys<num_blocks)
-        base = phys.to(tl.int64)*kv_block_stride_bytes
-        k_ptr = kv_u8_ptr + base[:,None] + offset[:,None].to(tl.int64)*HEAD_DIM + d[None,:]
-        k_raw = tl.load(k_ptr, valid_k[:,None]&(d[None,:]<HEAD_DIM), other=0)
-        k = e4m3_uint8_to_f32(k_raw).to(tl.bfloat16)
-        scale_ptr = (kv_u8_ptr+base+BLOCK_SIZE*HEAD_DIM+offset.to(tl.int64)*4).to(tl.pointer_type(tl.float32))
-        ks = tl.load(scale_ptr, valid_k, other=0.)
-        dot = tl.dot(q, tl.trans(k), out_dtype=tl.float32)
-        score = tl.sum(tl.reshape(tl.maximum(dot,0.)*w[:,None],
-                                  (2, BLOCK_H, BLOCK_N)), 1)
-        lane = tl.arange(0, 2)
-        lengths = tl.where(lane==0,len0,len1)
-        scores = tl.where(valid_k[None,:] & (pos[None,:]<lengths[:,None]),
-                          score*ks[None,:], float("-inf"))
-        tl.store(out_ptr+(row+lane[:,None])*stride_om+pos[None,:], scores,
-                 (pos[None,:]<max_model_len)&(tile_id<tl.cdiv(lengths[:,None],BLOCK_N)))
+    if split < row_tiles:
+        pair_heads = tl.arange(0, 2*BLOCK_H)
+        h = pair_heads % BLOCK_H
+        q_row = row + pair_heads // BLOCK_H
+        d = tl.arange(0, BLOCK_D)
+        q_offs = q_row[:, None] * stride_qm + h[:, None].to(tl.int64)*stride_qh + d[None, :]
+        q_raw = tl.load(q_ptr+q_offs, (h[:, None]<NUM_HEADS)&(d[None,:]<HEAD_DIM), other=0)
+        q = e4m3_uint8_to_f32(q_raw).to(tl.bfloat16)
+        w = tl.load(weights_ptr+q_row*stride_wm+h.to(tl.int64)*stride_wh,
+                    h<NUM_HEADS, other=0.).to(tl.float32)
+        offs_n = tl.arange(0, BLOCK_N)
+        for tile_id in range(split, row_tiles, num_splits):
+            pos = tile_id*BLOCK_N + offs_n
+            logical = pos // BLOCK_SIZE
+            offset = pos % BLOCK_SIZE
+            valid_blk = (pos < max_len) & (logical < max_blocks)
+            phys = tl.load(block_tables_ptr+req_idx*stride_bt_b+logical.to(tl.int64)*stride_bt_k,
+                           valid_blk, other=-1)
+            valid_k = valid_blk & (phys>=0)&(phys<num_blocks)
+            base = phys.to(tl.int64)*kv_block_stride_bytes
+            k_ptr = kv_u8_ptr + base[:,None] + offset[:,None].to(tl.int64)*HEAD_DIM + d[None,:]
+            k_raw = tl.load(k_ptr, valid_k[:,None]&(d[None,:]<HEAD_DIM), other=0)
+            k = e4m3_uint8_to_f32(k_raw).to(tl.bfloat16)
+            scale_ptr = (kv_u8_ptr+base+BLOCK_SIZE*HEAD_DIM+offset.to(tl.int64)*4).to(tl.pointer_type(tl.float32))
+            ks = tl.load(scale_ptr, valid_k, other=0.)
+            dot = tl.dot(q, tl.trans(k), out_dtype=tl.float32)
+            score = tl.sum(tl.reshape(tl.maximum(dot,0.)*w[:,None],
+                                      (2, BLOCK_H, BLOCK_N)), 1)
+            lane = tl.arange(0, 2)
+            lengths = tl.where(lane==0,len0,len1)
+            scores = tl.where(valid_k[None,:] & (pos[None,:]<lengths[:,None]),
+                              score*ks[None,:], float("-inf"))
+            tl.store(out_ptr+(row+lane[:,None])*stride_om+pos[None,:], scores,
+                     (pos[None,:]<max_model_len)&(tile_id<tl.cdiv(lengths[:,None],BLOCK_N)))
 
 
 @triton.jit(
     do_not_specialize=["max_model_len", "max_blocks", "num_blocks", "num_splits", "num_table_rows"]
 )
-def _fp8_paged_mqa_logits_kernel(
+def _sm80_paged_mqa_pair_kernel(
     q_ptr,  # [B * next_n, H, D] uint8 (EMULATE_FP8) or fp8
     kv_u8_ptr,  # uint8 view of [num_blocks, block_size, (1,) D + 4]
     weights_ptr,  # [B * next_n, H] fp32
@@ -616,7 +762,9 @@ def fp8_paged_mqa_logits_triton(
     num_tiles = triton.cdiv(max_model_len, block_n)
     num_splits = _compute_mqa_splits(num_groups, num_tiles, q.device.index)
 
-    _fp8_paged_mqa_logits_kernel[(num_groups, num_splits)](
+    kernel = _sm80_paged_mqa_pair_kernel if pair else _fp8_paged_mqa_logits_kernel
+    extra = dict(NUM_ROWS=num_rows, PAIR=True) if pair else {}
+    kernel[(num_groups, num_splits)](
         q_arg,
         kv_cache,
         weights,
@@ -649,8 +797,7 @@ def fp8_paged_mqa_logits_triton(
         CTX_2D=ctx_2d,
         HAS_INDICES=indices is not None,
         EMULATE_FP8=emulate_fp8,
-        NUM_ROWS=num_rows,
-        PAIR=pair,
         num_warps=4,
+        **extra,
     )
     return out

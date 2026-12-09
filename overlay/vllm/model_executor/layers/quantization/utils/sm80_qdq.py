@@ -8,7 +8,10 @@ import os
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
 
 INPUT_CONFIGS = ((4, 512, 2), (1, 64, 1), (1, 128, 1),
                  (1, 256, 1), (1, 512, 2), (2, 128, 1), (2, 256, 2))
@@ -57,6 +60,7 @@ def input_config(x):
     tile = INPUT_CONFIGS[0] if mode == "stock" else tuple(map(int, mode.split(",")))
     if tile not in INPUT_CONFIGS:
         raise ValueError("unsupported SM80 input QDQ geometry")
+    logger.info_once("SM80 Marlin low-M input QDQ: tile=%s direct_round=%s", tile, direct)
     return (*tile, direct)
 
 

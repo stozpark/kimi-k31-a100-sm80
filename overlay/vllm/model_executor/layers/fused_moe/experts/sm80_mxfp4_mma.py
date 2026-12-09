@@ -17,7 +17,7 @@ from vllm.v1.attention.ops.common import (
     e4m3_uint8_to_f32, f32_to_e4m3_uint8,
 )
 from vllm.model_executor.layers.fused_moe.experts.sm80_mxfp4_fused import (
-    _local_expert, _weight, _situ, _qdq32,
+    _local_expert, _weight_bf16, _situ, _qdq32,
 )
 
 logger = init_logger(__name__)
@@ -97,8 +97,8 @@ def _w13_mma(X, W, S, Ids, Map, Experts, Rows, Act, Partial,
                         (rr[:, None] >= 0) & (k[None, :] < K), other=0.).to(tl.bfloat16)
             # Dequantization uses the existing pinned Marlin inverse layout.
             # tl.dot receives actual BF16 tiles, not FP32 elementwise products.
-            wg = tl.trans(_weight(W, S, e, n, k, 2 * N, K, valid).to(tl.bfloat16))
-            wu = tl.trans(_weight(W, S, e, n + N, k, 2 * N, K, valid).to(tl.bfloat16))
+            wg = tl.trans(_weight_bf16(W, S, e, n, k, 2 * N, K, valid))
+            wu = tl.trans(_weight_bf16(W, S, e, n + N, k, 2 * N, K, valid))
             gate = tl.dot(x, wg, gate)
             up = tl.dot(x, wu, up)
         mask = (rr[:, None] >= 0) & (n[None, :] < N)
@@ -149,7 +149,7 @@ def _w2_mma(Act, W, S, Ids, Map, Experts, Rows, Partial,
             k = (split * tl.cdiv(N, BK * SK) + step) * BK + tl.arange(0, BK)
             a = tl.load(Act + safe[:, None] * N + k[None, :],
                         (rr[:, None] >= 0) & (k[None, :] < N), other=0.).to(tl.bfloat16)
-            w = tl.trans(_weight(W, S, e, n, k, K, N, valid).to(tl.bfloat16))
+            w = tl.trans(_weight_bf16(W, S, e, n, k, K, N, valid))
             acc = tl.dot(a, w, acc)
         tl.store(Partial + (split * M * R + safe[:, None]) * K + n[None, :],
                  acc, (rr[:, None] >= 0) & (n[None, :] < K))
@@ -258,5 +258,5 @@ def try_mma_mxfp4(x, w1, w2, s1, s2, ids, router, expert_map, output,
     if audit is not None:
         audit["w13_ptx"] = g1.asm.get("ptx", "")
         audit["w2_ptx"] = g2.asm.get("ptx", "")
-    logger.info_once("SM80 grouped MXFP4 BF16 Tensor Core MoE selected (experimental).")
+    logger.info_once("SM80 grouped MXFP4 BF16 Tensor Core MoE selected: M=%d K=%d N=%d E=%d R=%d QDQ=%s config=%s", m, k, n, e, r, qdq, (bn,bk,sk1,sk2,warps))
     return True

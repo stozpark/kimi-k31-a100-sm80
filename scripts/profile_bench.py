@@ -11,7 +11,7 @@ import subprocess
 import sys
 import urllib.request
 
-NAMES=("num_drafts","num_draft_tokens","num_accepted_tokens","num_verified_tokens")
+from c1_metrics import parse_metrics, position_profile
 def counters(url):
     headers={}
     key=os.environ.get("VLLM_API_KEY") or os.environ.get("OPENAI_API_KEY")
@@ -20,13 +20,7 @@ def counters(url):
     req=urllib.request.Request(url.rstrip("/")+"/metrics",headers=headers)
     with urllib.request.urlopen(req,timeout=20) as r:
         body=r.read().decode()
-    result={}
-    for name in NAMES:
-        pat=r"^vllm:spec_decode_"+name+r"_total(?:\{[^\n]*\})?\s+([^\s]+)"
-        vals=[float(x) for x in re.findall(pat,body,re.M)]
-        if vals:
-            result[name]=sum(vals)
-    return result
+    return parse_metrics(body)
 
 def difference(before,after):
     delta={k:after[k]-before[k] for k in before.keys()&after.keys()}
@@ -40,6 +34,7 @@ def difference(before,after):
     if not missing and (acc>draft or (not n and (draft or acc))):
         raise RuntimeError("inconsistent speculative counters")
     return {"counters":delta,"missing_spec_counters":missing,
+            "acceptance_by_position":position_profile(delta) if not missing else None,
             "acceptance_length":1+acc/n if not missing and n else None,
             "acceptance_rate":acc/draft if not missing and draft else None}
 
@@ -86,12 +81,14 @@ def main():
     acc=stats["acceptance_length"]
     if acc is not None:
         stats.update(cycle_proxy_ms=(1000/tps)*acc,
+                     target_30_cycle_ms_at_same_acceptance=(1000/30)*acc,
+                     target_30_required_cycle_reduction=max(0.,1-tps/30),
                      target_50_cycle_ms_at_same_acceptance=20*acc,
                      target_50_required_cycle_reduction=max(0.,1-tps/50),
                      cycle_warning="Median TPOT times pooled mean acceptance is a proxy, not measured NCCL or step latency.")
     row.update(stats,baseline_tpot_ms=109.36,
                relative_to_reported_baseline=tps*109.36/1000,
-               meets_50_tps=tps>=50,meets_100_tps=tps>=100,
+               meets_30_tps=tps>=30,meets_50_tps=tps>=50,meets_100_tps=tps>=100,
                input_tokens=a.context,output_tokens=a.output,
                warning="Dedicated C1 synthetic prompts only; not a quality certification or proof of speed on coding prompts.")
     target.write_text(json.dumps(row,indent=2))

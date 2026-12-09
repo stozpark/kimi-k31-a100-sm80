@@ -245,6 +245,11 @@
       "path": "vllm/distributed/pp_transport/sm80_pp_pack.py",
       "base_blob": null,
       "origin": "Local opt-in bitwise SM80 Triton packet pack/unpack with per-field CTA ranges"
+    },
+    {
+      "path": "vllm/distributed/pp_transport/sm80_pp_layout.py",
+      "base_blob": null,
+      "origin": "Local CPU-testable PP packet layout and reference bitwise pack/unpack"
     }
   ]
 }

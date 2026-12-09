@@ -1,0 +1,140 @@
+# SM80 static NCCL pipeline transport (experimental)
+
+## Contract and motivation
+
+Base: `optimization/sm80-fused-moe-kda` plus the opt-in Nsight launcher.
+User-reported 3-node TP8 PP3 C1 results: 12.48 tok/s at 4K and
+12.29 tok/s at 32K with spec4-dual-fusion. The approximately 113 ms median
+ITL is NOT a measured NCCL-only latency. Actual acceptance counters and
+distributed traces are required before attributing the bottleneck.
+
+The new transport is disabled by default. It removes per-step Gloo object
+metadata for bounded, one-request PP transfers by using the scheduler's
+actual unpadded row count. The receiver's tensor keys, dtypes and trailing
+shapes are exchanged once at model load. Stage-specific residual shapes and
+DSpark auxiliary hidden states are included. Unsupported configurations
+fail at startup; no unilateral fallback once a peer expects a fast transfer.
+
+- `--pp-static direct`: issue NCCL P2P for each field, with persistent receive
+  buffers and per-field TP all-gather directly into the model graph buffers.
+- `--pp-static packed`: one byte packet per PP edge per TP rank, one local TP
+  all-gather when required, then unpack into persistent buffers. Preserves
+  bit patterns, including mixed dtypes. Extra copy/zero kernels can lose to
+  direct, so measure both.
+- `--pp-pack-sampled`: optionally combine sampled tokens and counts into
+  one NCCL broadcast. Draft proposals remain a separate broadcast because
+  they are produced later. Receive packet ownership is per pending step.
+- Large prefill and other batches outside the row guard use stock NCCL
+  tensor-dictionary send/recv. Zero-token steps perform no fast transfer.
+
+C1, SM80, TP8/16, PP>1, DP/DCP/PCP=1, non-sequence-sharded PP, text-only.
+Adaptive verification, prompt embeddings, pooling and sleep/reload are not
+qualified. Launch every rank with the same flags and image. Do not change
+the process group protocol on a subset of ranks.
+
+The existing CUDA Graph model replay is retained. **NCCL P2P itself is not
+graph-captured** by this change. Distributed communication graph capture
+requires separately qualifying rank ordering, scheduler mode transitions and
+buffer lifetimes; it is not silently enabled.
+
+## Build a separate image
+
+```bash
+git fetch origin
+git switch optimization/static-pp-sm80
+git pull --ff-only
+python scripts/host_check.py
+bash scripts/prepare_upstream.sh ./vllm-static-pp
+bash scripts/build_sm80.sh ./vllm-static-pp kimi-k31-sm80:static-pp
+```
+
+Distribute the exact patched image to every node. Do not replace the working
+dual-fusion image. The overlay manifest pins the worker base blob and includes
+the new transport module. Check installed bytes and hardware on each node:
+
+```bash
+python scripts/verify_runtime.py --gpu
+```
+
+## Mandatory synthetic GPU parity test
+
+Inside the patched runtime, use a dedicated idle allocation and the same
+node rank, head and private network interface as serving. Example TP8 PP3:
+
+```bash
+export NCCL_SOCKET_IFNAME="$IFACE" GLOO_SOCKET_IFNAME="$IFACE"
+torchrun --nnodes 3 --nproc-per-node 8 --node-rank "$RANK" \
+  --master-addr "$HEAD" --master-port 29499 \
+  tests/gpu_sm80_static_pp.py --tp 8 --pp 3 --graph
+```
+
+Four nodes TP16 PP2: use `--nnodes 4 --tp 16 --pp 2`. Four nodes TP8 PP4:
+use `--nnodes 4 --tp 8 --pp 4`. Use a free rendezvous port and run once
+on every participating node with distinct node rank. Require
+`STATIC_PP_PARITY_PASS` (both modes), no timeout or rank failure.
+The test exercises varying rows, TP-split and non-split fields, mixed
+dtypes, non-contiguous sends, a stock prefill fallback, zero-token steps,
+packed sampled broadcast ownership and local graph replay into the
+persistent buffers. It does not certify full-model quality.
+
+## Serving ablations (same layout, image, model/draft, memory and graph)
+
+Keep the actual previous context, memory budget, batch tokens, PP partition
+and network configuration. Example 3-node C1 spec4 with row limit 5:
+
+```bash
+python scripts/target_profiles.py --profile spec4-dual-fusion -- \
+  --layout 3n-tp8-pp3 --rank "$RANK" --head "$HEAD" --iface "$IFACE" \
+  --model "$MODEL" --draft "$DRAFT" --context "$CONTEXT" \
+  --mem "$MEM" --batch-tokens "$BATCH_TOKENS" --text-only \
+  --pp-static direct --pp-static-rows 5 --run
+```
+
+Run these independently, on all ranks:
+1. `--pp-static off` (same-image dual-fusion control).
+2. `--pp-static direct --pp-static-rows 5`.
+3. `--pp-static packed --pp-static-rows 5`.
+4. Winning direct/packed mode plus `--pp-pack-sampled`.
+
+Each change requires a controlled restart. Inspect all participating workers'
+logs: `SM80 static PP enabled`, `SM80 static PP send selected` and
+`SM80 static PP recv selected` on the appropriate stages. Do not call a
+startup-only or fallback-only run a fast-path measurement.
+
+Run the existing benchmark against each ready, idle server, after warmup:
+
+```bash
+python scripts/profile_bench.py --model "$MODEL" \
+  --label pp-direct-4k --context 4096 --output 512 --spec
+python scripts/profile_bench.py --model "$MODEL" \
+  --label pp-direct-32k --context 32768 --output 512 --spec
+```
+
+Use a fresh label for every case. Confirm 3 complete repetitions, median
+and p95 TPOT, TTFT, real `num_drafts`, `num_draft_tokens`,
+`num_accepted_tokens` counter deltas and acceptance length, not the ratio of
+median ITL to median TPOT. A short prompt still needs output room in the
+server context limit. Compare real coding prompts separately; random prompts
+are not representative acceptance evidence.
+
+Before promotion, test eager/graph outputs against the same stock PP path,
+non-spec and spec4, changing rejection positions, repeated requests,
+cancellation/reuse, long context, tool calls and sampling quality. Keep all
+failures in the report. A successful synthetic transport test is not a
+substitute for full-model validation.
+
+## Profiling and limitations
+
+Use the inherited `--nsys-output` option only in a separate debug run.
+It wraps each node's process in Nsight Systems and enables the pinned
+CUDA profiler config. The server's /start_profile and /stop_profile
+endpoints are for dedicated local development only; use a bounded decode
+capture and inspect every node. Profile overhead changes wall-clock
+performance; benchmark with profiling disabled. Compare kernel timeline
+and CPU Gloo metadata calls; do not add durations across overlapping GPU
+streams/ranks to claim critical-path savings.
+
+No A100 or full model is available to the authoring environment; no CUDA
+build, distributed parity test, full-model run, or speedup has been measured.
+This is a source-integrated candidate, not a production-qualified release.
+Fallback to `--pp-static off` (and the known working image if needed).

@@ -708,6 +708,7 @@ class Worker(WorkerBase):
                 self, static_mode,
                 int(os.environ.get("KIMI_SM80_STATIC_PP_ROWS", "8")),
                 os.environ.get("KIMI_SM80_PP_PACK_SAMPLED", "0") == "1",
+                os.environ.get("KIMI_SM80_PP_FUSED_PACK", "0") == "1",
             )
 
         if has_ec_transfer():
@@ -1980,6 +1981,16 @@ class Worker(WorkerBase):
             weight_transfer_engine.shutdown()
 
         self.elastic_ep_executor.shutdown()
+
+        # Static PP graphs reference model-owned persistent receive buffers.
+        # Drain and destroy them before releasing the model runner.
+        if getattr(self, "_sm80_static_pp", None) is not None:
+            for handle in self._pp_send_work:
+                handle.wait()
+            self._pp_send_work = []
+            torch.cuda.synchronize(self.device)
+            self._sm80_static_pp.close()
+            self._sm80_static_pp = None
 
         # Release GPU resources held by the model runner so that memory
         # can be reclaimed when running in-process

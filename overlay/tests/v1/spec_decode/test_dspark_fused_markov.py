@@ -128,6 +128,7 @@ def test_maybe_create_returns_none_on_cpu_or_ineligible():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("rank", [64, 96])
+@pytest.mark.parametrize("block_size", [512, 1024, 2048, 4096])
 @pytest.mark.parametrize("use_confidence_head", [False, True])
 @pytest.mark.parametrize("recurrent", [False, True])
 @pytest.mark.parametrize("sharded", [False, True])
@@ -136,6 +137,7 @@ def test_fused_markov_greedy_and_cache_parity_cuda(
     use_confidence_head: bool,
     recurrent: bool,
     sharded: bool,
+    block_size: int,
 ):
     device = torch.device("cuda")
     vocab_size, num_steps, max_reqs, hidden_size = 5000, 4, 8, 64
@@ -171,6 +173,13 @@ def test_fused_markov_greedy_and_cache_parity_cuda(
     )
     sampler = FusedMarkovChainSampler.maybe_create(spec)
     assert sampler is not None
+    sampler = FusedMarkovChainSampler(
+        sampler.max_num_reqs, sampler.num_steps, sampler.vocab_size, device,
+        markov_rank=sampler.rank, embed_dtype=(
+            sampler.markov_embed.dtype if sampler.markov_embed is not None else
+            sampler.markov_embeds.dtype if sampler.markov_embeds is not None else None),
+        record_markov_embeds=sampler.record_markov_embeds, block_size=block_size,
+    )
 
     gen = torch.Generator(device=device).manual_seed(99)
     base_logits = torch.randn(
@@ -232,7 +241,8 @@ def test_fused_markov_greedy_and_cache_parity_cuda(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_fused_markov_probabilistic_distribution_and_cudagraph_cuda():
+@pytest.mark.parametrize("block_size", [512, 1024, 2048, 4096])
+def test_fused_markov_probabilistic_distribution_and_cudagraph_cuda(block_size):
     """Empirical draws at temperature > 0 match exact softmax(logits / temp)."""
     device = torch.device("cuda")
     vocab_size, num_steps, rank, hidden_size = 4500, 2, 64, 32
@@ -271,6 +281,13 @@ def test_fused_markov_probabilistic_distribution_and_cudagraph_cuda():
     )
     sampler = FusedMarkovChainSampler.maybe_create(spec)
     assert sampler is not None
+    sampler = FusedMarkovChainSampler(
+        sampler.max_num_reqs, sampler.num_steps, sampler.vocab_size, device,
+        markov_rank=sampler.rank, embed_dtype=(
+            sampler.markov_embed.dtype if sampler.markov_embed is not None else
+            sampler.markov_embeds.dtype if sampler.markov_embeds is not None else None),
+        record_markov_embeds=sampler.record_markov_embeds, block_size=block_size,
+    )
 
     base_logits = base_single.view(1, 1, vocab_size).expand(
         batch_size, num_steps, vocab_size

@@ -124,6 +124,9 @@ def _mxfp8_quant_triton_kernel():
     """
     from vllm.triton_utils import tl, triton
     from vllm.v1.attention.ops.common import e4m3_uint8_to_f32, f32_to_e4m3_uint8
+    from vllm.model_executor.layers.quantization.utils.sm80_qdq import (
+        round_e4m3_to_f32,
+    )
 
     # M only bounds the masks: specializing it (M % 16, M == 1) would
     # recompile on the first odd row count during inference.
@@ -146,6 +149,7 @@ def _mxfp8_quant_triton_kernel():
         TINY: tl.constexpr,
         DEQUANT: tl.constexpr,
         EMULATE_FP8: tl.constexpr,
+        DIRECT_ROUND: tl.constexpr = False,
     ):
         offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_k = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -177,7 +181,10 @@ def _mxfp8_quant_triton_kernel():
             sbi = sb.to(tl.int32)
             descale = tl.where(sbi > 0, sbi << 23, 1 << 22).to(tl.float32, bitcast=True)
             if EMULATE_FP8:
-                xq = e4m3_uint8_to_f32(f32_to_e4m3_uint8(xq)) * descale[:, :, None]
+                if DIRECT_ROUND:
+                    xq = round_e4m3_to_f32(xq) * descale[:, :, None]
+                else:
+                    xq = e4m3_uint8_to_f32(f32_to_e4m3_uint8(xq)) * descale[:, :, None]
             else:
                 xq = xq.to(tl.float8e4nv).to(tl.float32) * descale[:, :, None]
         xq = tl.reshape(xq, (BLOCK_M, BLOCK_K))
@@ -241,7 +248,8 @@ def _mxfp8_e4m3_quantize_triton(
 
 
 def mxfp8_e4m3_quant_dequant(
-    x: torch.Tensor, out: torch.Tensor | None = None
+    x: torch.Tensor, out: torch.Tensor | None = None, *,
+    sm80_config: tuple[int, int, int, bool] | None = None,
 ) -> torch.Tensor:
     """Round `x` to MXFP8 values in one pass, returned in `x.dtype`.
 
@@ -263,7 +271,18 @@ def mxfp8_e4m3_quant_dequant(
     M, K = rows.shape
     if M == 0:
         return out
-    BLOCK_M, BLOCK_K = 4, 512
+    BLOCK_M, BLOCK_K, warps, direct = 4, 512, 2, False
+    if sm80_config is not None:
+        from vllm.model_executor.layers.quantization.utils.sm80_qdq import INPUT_CONFIGS
+
+        bm, bk, nw, dr = sm80_config
+        if (bm, bk, nw) not in INPUT_CONFIGS or not isinstance(dr, bool):
+            raise ValueError("invalid SM80 QDQ config")
+        if not (current_platform.is_cuda() and current_platform.is_device_capability(80)
+                and rows.dtype == out_rows.dtype == torch.bfloat16
+                and rows.is_contiguous() and out_rows.is_contiguous() and 1 <= M <= 8):
+            raise ValueError("explicit SM80 input QDQ config requires contiguous BF16 M<=8")
+        BLOCK_M, BLOCK_K, warps, direct = bm, bk, nw, dr
     grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(K, BLOCK_K))
     _MXFP8_QUANT_KERNEL[grid](
         rows,
@@ -283,7 +302,8 @@ def mxfp8_e4m3_quant_dequant(
         TINY=float(torch.finfo(torch.float32).tiny),
         DEQUANT=True,
         EMULATE_FP8=(current_platform.is_cuda() and not current_platform.has_device_capability(89)),
-        num_warps=2,
+        DIRECT_ROUND=direct,
+        num_warps=warps,
     )
     return out
 

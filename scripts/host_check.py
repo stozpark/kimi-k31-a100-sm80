@@ -15,6 +15,7 @@ def main():
     for path in sorted((root/"scripts").glob("*.sh")):
         subprocess.run(["bash","-n",str(path)],check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_harness.py","-v"],cwd=root,check=True)
+    subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_pp_layout_cpu.py","-v"],cwd=root,check=True)
     print(f"Host checks passed ({count} Python files). CUDA build/runtime still unverified.")
 
 if __name__=="__main__":

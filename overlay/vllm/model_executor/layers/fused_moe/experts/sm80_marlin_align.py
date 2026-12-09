@@ -7,7 +7,10 @@ or second fill kernel. Retain stock alignment for larger batches and EP.
 """
 import torch
 
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -64,6 +67,7 @@ def try_align(topk_ids, block_size, num_experts, expert_map):
     from vllm import envs
     if envs.VLLM_BATCH_INVARIANT:
         return None
+    logger.info_once("SM80 active-route-only Marlin alignment selected")
     c = topk_ids.numel()
     r = triton.next_power_of_2(c)
     sorted_ids = torch.empty(c * block_size, dtype=torch.int32,

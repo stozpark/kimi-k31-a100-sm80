@@ -44,8 +44,10 @@ def main():
 
     init_distributed_environment(world_size=world, rank=rank, local_rank=local,
                                  backend="nccl", timeout=timedelta(minutes=5))
-    initialize_model_parallel(tensor_model_parallel_size=a.tp,
-                              pipeline_model_parallel_size=a.pp)
+    from vllm.config import VllmConfig, set_current_vllm_config
+    with set_current_vllm_config(VllmConfig()):
+        initialize_model_parallel(tensor_model_parallel_size=a.tp,
+                                  pipeline_model_parallel_size=a.pp)
     pp, tp = get_pp_group(), get_tp_group()
     stage = pp.rank_in_group
     cpu_group = get_world_group().cpu_group

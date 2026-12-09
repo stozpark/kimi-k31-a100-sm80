@@ -209,7 +209,7 @@
     {
       "path": "vllm/model_executor/layers/fused_moe/experts/marlin_moe.py",
       "base_blob": "cb5d8d29819137e4d1d21e8b31c3fef476b98c3c",
-      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs"
+      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs; opt-in grouped BF16 Tensor Core dispatch"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_kda_verify.py",
@@ -250,6 +250,11 @@
       "path": "vllm/distributed/pp_transport/sm80_pp_layout.py",
       "base_blob": null,
       "origin": "Local CPU-testable PP packet layout and reference bitwise pack/unpack"
+    },
+    {
+      "path": "vllm/model_executor/layers/fused_moe/experts/sm80_mxfp4_mma.py",
+      "base_blob": null,
+      "origin": "Local experimental low-M SM80 BF16 MMA on MXFP4 Marlin layout; grouped expert routes, split-K, SiTU/QDQ and BF16 weighted reduction; GPU validation required"
     }
   ]
 }

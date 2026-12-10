@@ -6,7 +6,9 @@ eager and graph replay. Strict ordered gate remains the default.
 --exact-set explicitly qualifies the component by bitwise scores, exact
 cutoff, selected set, graph replay and candidate TP-rank agreement. Stock
 order-only differences are reported, not failures under that policy.
---diagnose-order still always exits nonzero. Full-model quality is separate.
+--diagnose-order still always exits nonzero. Guarded mode additionally
+checks runtime fallback against an independent cutoff census; ambiguous
+rows must use stock. Full-model quality is separate.
 """
 import argparse
 import os
@@ -28,8 +30,9 @@ from vllm.v1.worker.workspace import init_workspace_manager
 
 
 def run(tp, length, rows, mode, layout, repeats, ties=False,
-        diagnose_order=False, exact_set=False, check_mla=False, mla_heads=16,
-        aa_repeats=2, context_cap=None, page_size=64, page_stride_extra=0):
+        diagnose_order=False, exact_set=False, check_mla=False, mla_heads=12,
+        aa_repeats=2, context_cap=None, page_size=64, page_stride_extra=0,
+        direct_bf16=False):
     device = torch.device("cuda", torch.cuda.current_device())
     page, dim, heads, k = page_size, 128, 32, 2048
     cap = context_cap if context_cap is not None else length
@@ -40,7 +43,9 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
     b, n = (1, rows) if layout != "flat" else (rows, 1)
     q = torch.randn(b, n, heads, dim, device=device).to(torch.float8_e4m3fn)
     keys = torch.randn(pages, page, dim, device=device).to(torch.float8_e4m3fn)
-    scales = torch.rand(pages, page, device=device, dtype=torch.float32) + .1
+    # Actual Kimi indexer key scales are powers of two (UE8M0).
+    scales = torch.exp2(torch.randint(-4, 1, (pages, page),
+                                     device=device).float())
     payload = page * (dim + 4)
     raw = torch.empty((pages, payload + page_stride_extra),
                       device=device, dtype=torch.uint8)
@@ -82,8 +87,34 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
     def candidate():
         result = torch.full((rows, k), -1, device=device, dtype=torch.int32)
         assert sharded_topk(mode, q, cache, weights, lens, table, cap,
-                            indices, result, "auto", cap, tp)
+                            indices, result, "auto", cap, tp,
+                            guard_status=guard_status if mode == "rows-guarded" else None)
         return result
+
+    guard_status = torch.zeros((), device=device, dtype=torch.bool)
+    ambiguous = None
+
+    def census():
+        # Independent FP32 threshold and ambiguity, not the production guard.
+        logits = score(q, cache, weights, lens, table, cap, indices)
+        ends = row_ends(lens,b,n).clamp(max=cap)
+        live = torch.arange(cap, device=device)[None,:] < ends[:,None]
+        masked = logits.masked_fill(~live, float("-inf"))
+        pivot = masked.topk(k, dim=-1, sorted=False).values.amin(dim=-1)
+        result = (ends > k) & ((live & (logits >= pivot[:,None])).sum(dim=-1) > k)
+        return result
+
+    def check_guard(label):
+        if mode != "rows-guarded":
+            return
+        expected = ambiguous.any()
+        ok = torch.tensor(int(torch.equal(guard_status, expected)), device=device)
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+        if tp.rank_in_group == 0:
+            print(dict(check=label, guarded_fallback=bool(guard_status),
+                       cutoff_ambiguous=ambiguous.tolist(), ok=bool(ok)), flush=True)
+        if not bool(ok):
+            raise AssertionError(f"{label}: fallback certificate mismatch; DO NOT DEPLOY")
 
     def check_scores(label):
         ref = score(q, cache, weights, lens, table, cap, indices)
@@ -102,7 +133,8 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
                 actual = score_row(q, cache, weights, lens, table, cap,
                                    indices, row, out=full[row:row+1])
             else:
-                actual = score_row(q, cache, weights, lens, table, cap, indices, row)
+                actual = score_row(q, cache, weights, lens, table, cap, indices, row,
+                                   direct_bf16=direct_bf16)
             lhs, rhs = ref[row,live[row]], actual[0,live[row]]
         # Bitwise, not just rtol=atol=0 (distinguishes signed zero).
         equal = True
@@ -121,16 +153,25 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
             raise AssertionError(f"{label}: score mismatch; DO NOT DEPLOY")
 
     def check_ids(expected, actual, label, require_order=False):
-        equal_set = torch.equal(expected.sort(dim=-1).values, actual.sort(dim=-1).values)
-        equal_order = torch.equal(expected, actual)
-        status = torch.tensor([int(equal_set), int(equal_order)], device=device)
+        a_sorted = expected.sort(dim=-1).values
+        b_sorted = actual.sort(dim=-1).values
+        eq_rows = (a_sorted == b_sorted).all(dim=-1)
+        order_rows = (expected == actual).all(dim=-1)
+        equal_set = bool(eq_rows.all())
+        equal_order = bool(order_rows.all())
+        # Guarded stock fallback must preserve every unique-boundary set.
+        # Different tied IDs are legitimate ONLY for an ambiguous stock row.
+        allowed_set = equal_set or (mode == "rows-guarded" and ambiguous is not None
+                                    and bool((eq_rows | ambiguous).all()))
+        status = torch.tensor([int(equal_set), int(equal_order), int(allowed_set)], device=device)
         dist.all_reduce(status, op=dist.ReduceOp.MIN)
         if tp.rank_in_group == 0:
             print(dict(check=label, mode=mode, length=length, context_cap=cap,
                        rows=rows, layout=layout, ties=ties,
                        set_equal=bool(status[0]), ordered_equal=bool(status[1]),
+                       exact_unique_sets=bool(status[2]),
                        diagnostic_only=diagnose_order), flush=True)
-        if not bool(status[0]):
+        if not bool(status[2]):
             raise AssertionError(f"{label}: top-k set differs; DO NOT DEPLOY")
         if not bool(status[1]):
             order_failures.append(label)
@@ -139,6 +180,10 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
 
     def check_rank_ids(ids, label, require_order=False):
         gathered = tp.all_gather(ids.contiguous(), dim=0).reshape(tp.world_size, rows, k)
+        # When the guard takes the original local stock path, independent
+        # ranks need not return identical ordering or tied sets.
+        require_order = require_order and not (
+            mode == "rows-guarded" and bool(guard_status))
         check_ids(gathered[0], ids, label, require_order=require_order)
 
     def check_exact_cutoff(ids, label):
@@ -187,9 +232,13 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
         def attention(ids):
             compact = torch.searchsorted(union, ids.contiguous()).to(torch.int32)
             compact.masked_fill_(ids < 0, -1)
-            return triton_mla_sparse_fwd(query, kv, compact, 576**-0.5,
+            return triton_mla_sparse_fwd(query, kv, compact, 192**-0.5,
                                          kv_lora_rank=512, return_lse=True)
 
+        # Do not pretend different tied sets are numerically equivalent.
+        # The guarded path is qualified by the stock-fallback certificate.
+        if mode == "rows-guarded" and bool(ambiguous.any()):
+            return
         ref, lse = attention(a)
         rerun, lse_aa = attention(aa)
         actual, lse_ab = attention(candidate_ids)
@@ -221,6 +270,8 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
 
     qualify_set = diagnose_order or exact_set
     check_scores("fp32_scores")
+    if mode == "rows-guarded":
+        ambiguous = census()
     a = stock()
     if qualify_set:
         check_exact_cutoff(a, "stock_exact_cutoff")
@@ -230,6 +281,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
         aa = stock()
         check_ids(a, aa, "stock_AA")
     c = candidate()
+    check_guard("guard_eager")
     if qualify_set:
         check_exact_cutoff(c, "candidate_exact_cutoff")
         check_rank_ids(c, "candidate_rank_agreement", require_order=(mode != "context"))
@@ -242,6 +294,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
         with torch.cuda.graph(graph, stream=ctx.stream):
             captured = candidate()
     graph.replay()
+    check_guard("guard_graph")
     if qualify_set:
         check_exact_cutoff(captured, "candidate_graph_exact_cutoff")
         check_rank_ids(captured, "candidate_graph_rank_agreement", require_order=(mode != "context"))
@@ -253,6 +306,9 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
     if pages > 2:
         table[0, 1] = -1
     graph.replay()
+    if mode == "rows-guarded":
+        ambiguous = census()
+    check_guard("guard_changed_pages")
     check_scores("fp32_changed_pages")
     if qualify_set:
         check_exact_cutoff(captured, "candidate_changed_pages_exact_cutoff")
@@ -262,6 +318,8 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
     # Restore original metadata before performance measurement.
     lens.copy_(saved_lens)
     table.copy_(saved_table)
+    if mode == "rows-guarded":
+        ambiguous = census()
     if cap == length and length > 32768:
         # Capture on a short live context using the real configured cap,
         # then replay against the long context. This catches frozen length
@@ -275,11 +333,28 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
                 grown = candidate()
         lens.copy_(saved_lens)
         growth_graph.replay()
+        check_guard("guard_growth")
         check_ids(stock(), grown, "candidate_short_capture_long_replay")
         if qualify_set:
             check_exact_cutoff(grown, "candidate_growth_exact_cutoff")
             check_rank_ids(grown, "candidate_growth_rank_agreement",
                            require_order=(mode != "context"))
+    if mode == "rows-guarded":
+        # Replay the SAME graph with a guaranteed partial cutoff tie and
+        # restore original data. This checks the fallback is a device decision,
+        # not a host branch frozen at graph capture.
+        saved_weights = weights.clone()
+        weights.zero_()
+        ambiguous = census()
+        graph.replay()
+        check_guard("guard_forced_ties_replay")
+        check_exact_cutoff(captured, "forced_ties_exact_cutoff")
+        check_ids(stock(), captured, "forced_ties_stock_fallback")
+        weights.copy_(saved_weights)
+        ambiguous = census()
+        graph.replay()
+        check_guard("guard_restore_replay")
+        check_ids(stock(), captured, "guard_restored_set")
     if ties:
         return order_failures
 
@@ -316,7 +391,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--mode", choices=["rows","rows-compact","context"], required=True)
+    p.add_argument("--mode", choices=["rows","rows-compact","rows-guarded","context"], required=True)
     p.add_argument("--lengths", type=int, nargs="+", default=[32768, 262144, 1048576])
     p.add_argument("--rows", type=int, nargs="+", default=[5])
     p.add_argument("--layouts", nargs="+", choices=["native1d","native2d","flat"],
@@ -328,7 +403,9 @@ def main():
     p.add_argument("--exact-set", action="store_true",
                    help="explicit exact-set component policy; never final deployment approval")
     p.add_argument("--check-mla", action="store_true", help="synthetic downstream sparse MLA check")
-    p.add_argument("--mla-heads", type=int, default=16)
+    p.add_argument("--mla-heads", type=int, default=12)
+    p.add_argument("--direct-bf16", action="store_true",
+                   help="test the exact direct codec against the original stock scorer")
     p.add_argument("--page-stride-extra", type=int, default=0,
                    help="extra bytes between physical indexer pages, for packed cache testing")
     p.add_argument("--aa-repeats", type=int, default=2)
@@ -341,9 +418,12 @@ def main():
             or a.mla_heads < 1 or a.page_stride_extra < 0 or a.page_stride_extra % 4
             or (a.context_cap is not None and a.context_cap < max(a.lengths))
             or (a.exact_set and a.diagnose_order)
-            or (a.mode in ("rows","rows-compact") and min(a.rows) < 2)):
+            or (a.mode in ("rows","rows-compact","rows-guarded") and min(a.rows) < 2)
+            or (a.direct_bf16 and a.mode != "rows-guarded")
+            or (a.mode == "rows-guarded" and not (a.exact_set or a.diagnose_order))):
         p.error("invalid lengths/rows/repeats/page-size/context-cap")
     os.environ["KIMI_SM80_MQA_PAIR"] = "0"
+    os.environ["KIMI_SM80_MQA_DIRECT_BF16"] = "1" if a.direct_bf16 else "0"
     rank = int(os.environ["LOCAL_RANK"])
     assert int(os.environ["WORLD_SIZE"]) == 8
     torch.cuda.set_device(rank)
@@ -364,7 +444,8 @@ def main():
                         kwargs = dict(diagnose_order=a.diagnose_order, exact_set=a.exact_set,
                                       check_mla=a.check_mla, mla_heads=a.mla_heads,
                                       aa_repeats=a.aa_repeats, context_cap=a.context_cap,
-                                      page_size=a.page_size, page_stride_extra=a.page_stride_extra)
+                                      page_size=a.page_size, page_stride_extra=a.page_stride_extra,
+                                      direct_bf16=a.direct_bf16)
                         failures.extend(run(tp,length,rows,a.mode,layout,a.repeats,**kwargs))
                         if a.ties:
                             failures.extend(run(tp,length,rows,a.mode,layout,a.repeats,
@@ -374,7 +455,9 @@ def main():
                     print(dict(deployment_gate="BLOCKED_DIAGNOSTIC_ONLY",
                                order_failures=failures), flush=True)
                 else:
-                    print(dict(component_gate="PASS_EXACT_SET" if a.exact_set else "PASS_ORDERED",
+                    print(dict(component_gate=("PASS_GUARDED_EXACT_SET"
+                                               if a.mode == "rows-guarded" else
+                                               "PASS_EXACT_SET" if a.exact_set else "PASS_ORDERED"),
                                deployment_gate="PENDING_FULL_MODEL_QUALITY",
                                order_failures=failures), flush=True)
     finally:

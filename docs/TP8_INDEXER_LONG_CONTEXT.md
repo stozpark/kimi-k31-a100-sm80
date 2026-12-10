@@ -206,3 +206,67 @@ Component success explicitly reports PENDING_FULL_MODEL_QUALITY.
 To qualify production, compare matched real prompts/actual lengths,
 target logits, greedy output and DSpark acceptance against stock A/A
 variability and confirm throughput after communication. Keep default off.
+
+## Strict mathematical-equivalence audit (2026-12-10)
+
+User requirement: preserve the mathematical operator and all original precision
+boundaries. The existing rows/rows-compact modes are **diagnostic only** until
+rank replication and tie handling are qualified. The new `rows-guarded` mode
+addresses a gap: a top-k score tie is not merely a rounding/order difference
+if the corresponding V vectors differ. Rank-local stock can choose a different
+valid tied set, so broadcasting one owner's arbitrary tied set is not safe.
+
+### Guarded rows
+
+Each owner obtains a complete FP32 score row and stock top-k. Check distinct,
+in-range IDs, correct count, no NaN, and exactly K live scores >= the smallest
+selected score. For lengths <= K, all live IDs must be present. The condition
+proves the selected set is uniquely exact. Append one fallback bit plus three
+padding words to the existing collective payload (8192 -> 8208 bytes/rank).
+If any row lacks the certificate, every rank runs the original full-shape
+stock scorer/selector with the original lengths. Otherwise the fallback runs
+with zero device lengths (no KV scan), and the gathered unique IDs are used.
+The decision is a device scalar, not a Python branch or captured host length.
+The additional kernels and allocations cost time; no speed claim before GPU
+measurement. Same-set order may still change floating-point reduction. Stock
+itself has no unique tie outcome: fallback preserves its selection operator,
+not bitwise equality to some previous random execution. Replicated cache/query
+and score equivalence must still be tested with real model tensors.
+
+Optional `--mqa-direct-bf16` constructs BF16 bits directly from the original
+E4M3FN bytes on the owner's unpaired MQA scan. Every finite value, subnormal
+and signed zero is exactly representable; NaNs remain NaNs. The original
+FP32 score dot/activation/weight/scale arithmetic and BF16 Tensor Core
+operands are unchanged. The fallback retains the original FP8 decoder.
+This is not a new quantizer or a lower-precision computation.
+
+### Upstream cross-check
+
+- [#70416](https://github.com/vllm-project/vllm/issues/70416) tracks DSA exactness and long-context optimization.
+- [#55122](https://github.com/vllm-project/vllm/pull/55122) and [#67044](https://github.com/vllm-project/vllm/pull/67044) confirm atomic emission/tie nondeterminism. Canonicalizing ties would change the legacy choice on some inputs; do not silently enable it.
+- [#51782](https://github.com/vllm-project/vllm/issues/51782) reported actual candidate overflow. Pinned persistent_topk.cuh already invokes exact_topk_rescan_cold and recover_medium, and includes overflow recovery; verify against the independent oracle, not assumed fixed for all shapes.
+- [#65737](https://github.com/vllm-project/vllm/pull/65737): 32-bit row offsets; 5 x 1M = 5,242,880 elements, safely below the overflow bound in our C1 configuration.
+- [#67621](https://github.com/vllm-project/vllm/pull/67621): per_row padded radix IDs. Restrict sharding to auto/persistent; per_row retains unmodified stock dispatch.
+- [#69694](https://github.com/vllm-project/vllm/pull/69694) and [#69717](https://github.com/vllm-project/vllm/pull/69717): same-layer overlap and local top-k/global merge. The latter reports gains on VR200; do not transfer its performance to A100. Cluster/TMA kernels are not SM80 kernels. Overlapping a spin-wait persistent_topk with other work may violate residency assumptions; do not add unqualified stream concurrency.
+- [#66040](https://github.com/vllm-project/vllm/pull/66040): FP32-state KDA verify fusion on SM10x; not directly portable. No TF32 truncation or FP32 state downcast added here.
+- [#52532](https://github.com/vllm-project/vllm/pull/52532): Marlin expert grouping order affects reduction tree; our optional small-route align uses unique (expert, route) integer keys, so canonical within each expert. Existing default Marlin GEMM and QDQ unchanged.
+- [#72512](https://github.com/vllm-project/vllm/pull/72512) masks only live candidate ranges; our K3.1 DSA uses no candidate_blocks, so that patch is not a direct decode improvement.
+
+Public K3.1-Pro config lists 24 DSA layers (4,8,...,92,93), 96 heads, 32 indexer heads, 128 head dim, K=2048. With TP8 the main MLA test should use 12 heads and qk scale based on 128+64, not latent 576. Confirm local config. User's actual 31.4–31.8 tok/s and acceptance counters remain the basis for any estimate; no measured 1M-context speedup claimed.
+
+### Qualification
+
+```bash
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_tp_indexer.py \\
+  --mode rows-guarded --lengths 32768 1048576 --context-cap 1048576 \\
+  --rows 5 --layouts native2d --exact-set --check-mla
+```
+
+Compare with the same command plus `--direct-bf16`. Guarded tests use power-of-two
+key scales, actual TP8 MLA heads, independent exact score/cutoff checks,
+forced ties in the same captured graph, restored input replay and length growth.
+With ambiguous rows a different tied set is permitted only under the original
+stock fallback. Verify unique rows still match. The test records fallback state
+and never declares deployment approval. Keep PP4/TP8, 24,23,23,23, util=.96,
+Spec4, original weight/KV/state formats. Default off. CPU tests check certificate
+logic and all 256 codec byte patterns; physical GPU compile/benchmark required.

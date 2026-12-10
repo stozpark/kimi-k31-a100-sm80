@@ -40,17 +40,18 @@ def validate_startup(config) -> None:
 
     mode = os.environ.get("KIMI_SM80_TP_INDEXER_SHARD", "off")
     pair = os.environ.get("KIMI_SM80_MQA_PAIR", "0")
+    direct = os.environ.get("KIMI_SM80_MQA_DIRECT_BF16", "0")
     tp = get_tp_group()
     if tp.world_size > 1:
         flags = [None] * tp.world_size
-        dist.all_gather_object(flags, (mode, pair), group=tp.cpu_group)
+        dist.all_gather_object(flags, (mode, pair, direct), group=tp.cpu_group)
         if any(x[0] != "off" for x in flags):
             if any(x != flags[0] for x in flags):
-                raise RuntimeError("TP indexer mode/pair differs across TP ranks")
+                raise RuntimeError("TP indexer mode/pair/codec differs across TP ranks")
     if mode == "off":
         return
     pc = config.parallel_config
-    if (mode not in ("rows", "rows-compact", "context") or pair != "0"
+    if (mode not in ("rows", "rows-compact", "rows-guarded", "context") or pair != "0"
             or not current_platform.is_cuda()
             or not current_platform.is_device_capability(80)
             or tp.world_size != 8
@@ -112,7 +113,7 @@ def owned_row_end(lens, batch: int, next_n: int, row: int):
 
 
 def score_row(q, cache, weights, lens, table, max_len, indices, row: int,
-              *, out=None, end=None):
+              *, out=None, end=None, direct_bf16=False):
     """Score a whole row with stock tile arithmetic, optionally in place."""
     from vllm.v1.attention.ops.mqa_logits_triton import fp8_paged_mqa_logits_triton
 
@@ -130,11 +131,11 @@ def score_row(q, cache, weights, lens, table, max_len, indices, row: int,
         one_index = indices.reshape(-1)[row:row+1].contiguous()
     return fp8_paged_mqa_logits_triton(
         one_q, cache, weights[row:row+1], one_lens.contiguous(),
-        one_table, max_len, one_index, out=out)
+        one_table, max_len, one_index, out=out, direct_bf16=direct_bf16)
 
 
 def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
-                 out, topk_backend, max_seq_len, tp):
+                 out, topk_backend, max_seq_len, tp, *, guard_status=None):
     """Write the exact full-row stock top-k result into the existing buffer.
 
     Returns False for shapes outside the explicitly supported contract.
@@ -150,22 +151,60 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
     batch, next_n = q.shape[:2]
     rows = batch * next_n
     k = out.shape[1]
-    if (mode not in ("rows", "rows-compact", "context")
+    if (mode not in ("rows", "rows-compact", "rows-guarded", "context")
             or tp.world_size != 8 or not 1 <= rows <= 8
             or k != 2048 or out.shape[0] != rows
             or q.dtype != torch.float8_e4m3fn
             or weights.shape != (rows, 32)
             or lens.numel() not in (batch, rows)
             or lens.dtype != torch.int32
+            or not ((lens.ndim == 1 and lens.shape == (batch,))
+                    or (lens.ndim == 2 and lens.shape == (batch, next_n)))
             or (indices is not None and indices.numel() != rows)
-            or topk_backend not in ("auto", "persistent", "per_row")
+            # Avoid the separate per-row radix padding contract until verified.
+            or topk_backend not in ("auto", "persistent")
+            or not out.is_contiguous() or out.dtype != torch.int32
             or os.environ.get("KIMI_SM80_MQA_PAIR", "0") != "0"):
         return False
-    if mode in ("rows", "rows-compact") and rows == 1:
+    if mode in ("rows", "rows-compact", "rows-guarded") and rows == 1:
         return False
     rank = tp.rank_in_group
     topk = get_indexer_topk(topk_backend)
-    if mode == "context":
+    if mode == "rows-guarded":
+        # A unique-boundary certificate is required to replace independent
+        # rank-local stock selections. Ambiguous ties or malformed IDs trigger
+        # the original scorer + selector on every TP rank for the whole call.
+        # In the common case the fallback receives zero device lengths; its
+        # launches are still captured but it does not scan any keys.
+        from vllm.v1.attention.ops.sm80_indexer_guard import certify_and_pack
+        from vllm.v1.attention.ops.mqa_logits_triton import fp8_paged_mqa_logits_triton
+
+        matrix = torch.empty((rows, max_len), dtype=torch.float32, device=q.device)
+        if rank < rows:
+            end = owned_row_end(lens, batch, next_n, rank)
+            scores = score_row(q, cache, weights, lens, table, max_len, indices,
+                               rank, out=matrix[rank:rank+1], end=end,
+                               direct_bf16=os.environ.get(
+                                   "KIMI_SM80_MQA_DIRECT_BF16", "0") == "1")
+            ids = torch.empty((1, k), dtype=torch.int32, device=q.device)
+            topk(scores, end, 1, ids, k, max_seq_len)
+            packet = certify_and_pack(scores, ids, end, max_seq_len)
+        else:
+            packet = torch.full((1, k+4), -1, dtype=torch.int32, device=q.device)
+        gathered = tp.all_gather(packet, dim=0)[:rows]
+        use_stock = (gathered[:, k] != 0).any()
+        if guard_status is not None:
+            guard_status.copy_(use_stock)
+        # Keep exactly the original lens layout and selector geometry when
+        # falling back. For a 1D all-zero length vector the causal subtraction
+        # in both stock kernels clamps every row to zero.
+        fallback_lens = torch.where(use_stock, lens, 0)
+        fp8_paged_mqa_logits_triton(q, cache, weights, fallback_lens, table,
+                                   max_len, indices, out=matrix)
+        fallback = torch.empty((rows, k), dtype=torch.int32, device=q.device)
+        topk(matrix, fallback_lens, next_n, fallback, k, max_seq_len)
+        out.copy_(torch.where(use_stock, fallback, gathered[:, :k]))
+    elif mode == "context":
         local = context_score(q, cache, weights, lens, table, max_len,
                               indices, rank, tp.world_size)
         full = join_context_scores(tp.all_gather(local, dim=0),

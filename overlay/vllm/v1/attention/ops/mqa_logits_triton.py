@@ -21,6 +21,24 @@ from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.ops.common import e4m3_uint8_to_f32
 
 
+@triton.jit
+def _e4m3_to_bf16_exact(code):
+    """E4M3FN -> BF16 using exact exponent/significand bit construction.
+
+    All finite E4M3FN values (including the seven subnormals) are exactly
+    representable in BF16. Preserve signed zero; NaNs remain NaNs.
+    """
+    c = code.to(tl.uint32)
+    mag = c & 127
+    normal = (mag << 4) + 0x3C00
+    sub = tl.where(mag >= 4, 0x3B80 + (mag << 5),
+                   tl.where(mag >= 2, 0x3B00 + (mag << 6),
+                            tl.where(mag == 1, 0x3B00, 0)))
+    bits = tl.where(mag < 8, sub, normal)
+    bits = tl.where(mag == 127, 0x7FC0, bits) | ((c & 128) << 8)
+    return bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+
 def _should_emulate_fp8() -> bool:
     return current_platform.is_cuda() and not current_platform.has_device_capability(89)
 
@@ -250,6 +268,7 @@ def _fp8_paged_mqa_logits_kernel(
     CTX_2D: tl.constexpr,
     HAS_INDICES: tl.constexpr,
     EMULATE_FP8: tl.constexpr,
+    DIRECT_BF16: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
@@ -290,7 +309,10 @@ def _fp8_paged_mqa_logits_kernel(
     )
     if EMULATE_FP8:
         q_raw = tl.load(q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0)
-        q_bf16 = e4m3_uint8_to_f32(q_raw).to(tl.bfloat16)
+        if DIRECT_BF16:
+            q_bf16 = _e4m3_to_bf16_exact(q_raw)
+        else:
+            q_bf16 = e4m3_uint8_to_f32(q_raw).to(tl.bfloat16)
     else:
         q_raw = tl.load(
             q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0.0
@@ -336,7 +358,10 @@ def _fp8_paged_mqa_logits_kernel(
                 mask=valid_k[:, None] & mask_d[None, :],
                 other=0,
             )
-            k_bf16 = e4m3_uint8_to_f32(k_raw).to(tl.bfloat16)
+            if DIRECT_BF16:
+                k_bf16 = _e4m3_to_bf16_exact(k_raw)
+            else:
+                k_bf16 = e4m3_uint8_to_f32(k_raw).to(tl.bfloat16)
         else:
             k_fp8_ptr = kv_u8_ptr.to(tl.pointer_type(tl.float8e4nv))
             k_raw = tl.load(
@@ -669,6 +694,7 @@ def fp8_paged_mqa_logits_triton(
     indices: torch.Tensor | None = None,
     *,
     out: torch.Tensor | None = None,
+    direct_bf16: bool = False,
 ) -> torch.Tensor:
     """Compute paged decode FP8 MQA logits `[B * next_n, max_model_len]` in FP32.
 
@@ -772,7 +798,10 @@ def fp8_paged_mqa_logits_triton(
     num_splits = _compute_mqa_splits(num_groups, num_tiles, q.device.index)
 
     kernel = _sm80_paged_mqa_pair_kernel if pair else _fp8_paged_mqa_logits_kernel
-    extra = dict(NUM_ROWS=num_rows, PAIR=True) if pair else {}
+    if direct_bf16 and (pair or not emulate_fp8):
+        raise ValueError("direct BF16 codec requires the unpaired software FP8 path")
+    extra = (dict(NUM_ROWS=num_rows, PAIR=True) if pair else
+             dict(DIRECT_BF16=direct_bf16))
     kernel[(num_groups, num_splits)](
         q_arg,
         kv_cache,

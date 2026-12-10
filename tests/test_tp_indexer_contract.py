@@ -52,6 +52,36 @@ class Contract(unittest.TestCase):
                 self.assertTrue(out.is_contiguous())
                 self.assertTrue(torch.equal(out, full[:, :n]))
 
+    def test_unique_cutoff_certificate(self):
+        # Validate the mathematical certificate independently of CUDA.
+        import itertools
+        for scores in ([4., 3., 2., 1.], [4., 3., 3., 1.],
+                       [4., 4., 3., 1.], [-0., 0., -1., -2.]):
+            for k in range(1, len(scores)):
+                target = sorted(scores, reverse=True)[:k]
+                sets = [ids for ids in itertools.combinations(range(len(scores)), k)
+                        if sorted((scores[i] for i in ids), reverse=True) == target]
+                for ids in itertools.combinations(range(len(scores)), k):
+                    pivot = min(scores[i] for i in ids)
+                    certified = sum(s >= pivot for s in scores) == k
+                    self.assertEqual(certified, len(sets) == 1 and ids == sets[0])
+
+    def test_e4m3_direct_bf16_all_codes(self):
+        # Integer formula mirrored from Triton; compare finite BF16 bits
+        # and signed zero to the independent torch FP8 decoder.
+        raw = torch.arange(256, dtype=torch.int32)
+        mag = raw & 127
+        normal = (mag << 4) + 0x3C00
+        sub = torch.where(mag >= 4, 0x3B80 + (mag << 5),
+                          torch.where(mag >= 2, 0x3B00 + (mag << 6),
+                                      torch.where(mag == 1, 0x3B00, 0)))
+        bits = (torch.where(mag == 127, 0x7FC0, torch.where(mag < 8, sub, normal))
+                | ((raw & 128) << 8)).to(torch.int16)
+        ref = raw.to(torch.uint8).view(torch.float8_e4m3fn).float().to(torch.bfloat16)
+        finite = mag != 127
+        self.assertTrue(torch.equal(bits[finite], ref.view(torch.int16)[finite]))
+        self.assertTrue(torch.isnan(bits.view(torch.bfloat16)[~finite]).all())
+
     def test_context_partition_causal_clipping(self):
         for n in (32771, 1048576):
             w = m.shard_width(n, 64, 8)

@@ -772,7 +772,8 @@ def sparse_attn_indexer(
                 extra_bound = 4 * max_decode_tokens * (3 * padded_width + padded_width // 8)
             else:
                 owned_rows = 1 if shard_mode == "rows-compact" else max_decode_tokens
-                extra_bound = 4 * owned_rows * max_model_len + 128 * 1024
+                extra_bound = 4 * owned_rows * max_model_len + (
+                    256 * 1024 if shard_mode == "rows-guarded" else 128 * 1024)
             max_logits_bytes = max(max_logits_bytes, extra_bound)
         _ = torch.empty(
             max_logits_bytes, dtype=torch.uint8, device=hidden_states.device

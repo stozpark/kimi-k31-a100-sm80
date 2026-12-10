@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """CPU-only syntax, manifest and harness check. Does not compile CUDA/Triton."""
+import argparse
 import ast
+import importlib.util
 from pathlib import Path
 import subprocess
 import sys
 
 def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--torch-contracts",action="store_true",
+                        help="require the PyTorch-dependent exact indexer contract tests")
+    args=parser.parse_args()
     root=Path(__file__).resolve().parents[1]
     count=0
     for name in ("scripts","tests","overlay"):
@@ -20,8 +26,11 @@ def main():
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_c1_metrics.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_marlin_qdq_contract.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_exact_decode_policy.py","-v"],cwd=root,check=True)
-    subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_tp_indexer_contract.py","-v"],cwd=root,check=True)
-    subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_context_merge*.py","-v"],cwd=root,check=True)
+    if importlib.util.find_spec("torch") is not None or args.torch_contracts:
+        subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_tp_indexer_contract.py","-v"],cwd=root,check=True)
+        subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_context_merge*.py","-v"],cwd=root,check=True)
+    else:
+        print("SKIPPED PyTorch exact indexer contracts (torch not installed); run --torch-contracts in the runtime.")
     print(f"Host checks passed ({count} Python files). CUDA build/runtime still unverified.")
 
 if __name__=="__main__":

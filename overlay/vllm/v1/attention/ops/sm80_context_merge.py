@@ -42,7 +42,11 @@ def merge_packets(gathered, ends, world, k):
     vals = pairs[..., 1].contiguous().view(torch.float32)
     valid = (ids >= 0) & (ids < ends[:, None])
     vals = vals.masked_fill(~valid, float('-inf'))
-    idx = vals.topk(k, dim=1, sorted=False).indices
+    # Identical gathered packets + identical row lengths must give every TP
+    # rank exactly the same candidates, even when the tentative cutoff ties.
+    # A stable sort over fixed rank-major slots is deterministic; the global
+    # certificate below never accepts an ambiguous real cutoff.
+    idx = torch.argsort(vals, dim=1, descending=True, stable=True)[:, :k]
     selected = ids.gather(1, idx)
     pivot = vals.gather(1, idx).amin(dim=1)
     ordered = selected.sort(dim=1).values

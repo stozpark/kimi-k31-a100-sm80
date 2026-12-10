@@ -123,6 +123,8 @@ void all_reduce_rmsnorm_sm80(fptr_t _fa, torch::stable::Tensor& inp,
     torch::stable::Tensor& out, const torch::stable::Tensor& weight,
     double eps, fptr_t _reg_buffer, int64_t reg_buffer_sz_bytes) {
 #ifndef USE_ROCM
+  STD_TORCH_CHECK(_fa != 0 && inp.device().is_cuda() && out.device().is_cuda() &&
+                  weight.device().is_cuda(), "SM80 latent AR norm requires CUDA tensors");
   auto fa=reinterpret_cast<vllm::CustomAllreduce*>(_fa);
   const torch::stable::accelerator::DeviceGuard guard(inp.get_device_index());
   const auto stream=get_current_cuda_stream(inp.get_device_index());
@@ -132,8 +134,8 @@ void all_reduce_rmsnorm_sm80(fptr_t _fa, torch::stable::Tensor& inp,
   STD_TORCH_CHECK(major==8 && minor==0 && inp.dim()==2 && out.dim()==2 &&
       weight.dim()==1 && inp.size(0)==out.size(0) && inp.size(1)==out.size(1) &&
       weight.numel()==inp.size(1) && inp.is_contiguous() && out.is_contiguous() &&
-      weight.is_contiguous() && inp.get_device()==out.get_device() &&
-      inp.get_device()==weight.get_device() &&
+      weight.is_contiguous() && inp.get_device_index()==out.get_device_index() &&
+      inp.get_device_index()==weight.get_device_index() &&
       inp.scalar_type()==torch::headeronly::ScalarType::BFloat16 &&
       out.scalar_type()==inp.scalar_type() && weight.scalar_type()==inp.scalar_type() &&
       inp.const_data_ptr()!=out.const_data_ptr() && std::isfinite(eps) && eps>0., "invalid fused latent AR norm");

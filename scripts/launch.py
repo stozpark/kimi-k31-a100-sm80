@@ -178,8 +178,8 @@ def parser():
     p.add_argument("--nsys-delay", type=int, default=8, help="skip worker steps before capture")
     p.add_argument("--nsys-steps", type=int, default=20, help="maximum captured worker steps")
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
-    p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context"], default="off",
-                   help="experimental DSA decode: guarded rows preserve stock on ambiguous boundaries")
+    p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context","context-merge"], default="off",
+                   help="experimental DSA decode: guarded rows/context-merge preserve stock on ambiguous boundaries")
     p.add_argument("--mqa-direct-bf16", action="store_true",
                    help="opt-in exact FP8 byte to BF16 decode, rank-local or guarded rows")
     p.add_argument("--tp-ar",choices=["auto","custom","nccl"],default="auto")

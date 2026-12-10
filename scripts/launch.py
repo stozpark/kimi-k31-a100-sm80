@@ -6,6 +6,7 @@ import os
 import pathlib
 import shlex
 import shutil
+import exact_decode_policy
 
 LAYOUTS = {"3n-tp8-pp3": (3, 8, 3), "4n-tp8-pp4": (4, 8, 4),
            "4n-tp16-pp2": (4, 16, 2), "3n-tp24-pp1": (3, 24, 1),
@@ -13,6 +14,7 @@ LAYOUTS = {"3n-tp8-pp3": (3, 8, 3), "4n-tp8-pp4": (4, 8, 4),
 
 def command(a):
     nodes, tp, pp = LAYOUTS[a.layout]
+    exact_decode_policy.validate(a, tp, pp)
     if not 0 <= a.rank < nodes:
         raise ValueError("rank must be in [0, nodes)")
     if a.spec and tp not in (8, 16):
@@ -208,6 +210,10 @@ def parser():
     p.add_argument("--moe-tile-n",type=int,choices=[16,32,64],default=32)
     p.add_argument("--moe-tile-k",type=int,choices=[32,64,128],default=64)
     p.add_argument("--moe-route-group",type=int,choices=[1,2,4,8,16,32],default=2)
+    p.add_argument("--kda-state-cache", choices=["stock","stream-store","stream-rw"], default="stock",
+                   help="opt-in FP32 state cache hints; independent A/B only")
+    p.add_argument("--dsa-prep-overlap", action="store_true",
+                   help="opt-in fork/join before stock DSA top-k")
     p.add_argument("--kda-prep",choices=["vector","serial"],default="vector")
     p.add_argument("--kda-v-tile",type=int,choices=[4,8,16,32],default=8)
     p.add_argument("--mla-vector-reduce",action="store_true",help="opt-in vectorized split merge after parity")
@@ -273,6 +279,7 @@ def main():
     env['KIMI_SM80_MOE_ROUTE_GROUP']=str(a.moe_route_group)
     env['KIMI_SM80_KDA_V_TILE']=str(a.kda_v_tile)
     env['KIMI_SM80_KDA_PREP']=a.kda_prep
+    exact_decode_policy.apply_env(a, env)
     env.pop('KIMI_SM80_FUSION_PLAN',None)
     if a.fusion_plan:
         plan=pathlib.Path(a.fusion_plan).resolve()

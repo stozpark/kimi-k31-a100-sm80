@@ -209,7 +209,7 @@
     {
       "path": "vllm/model_executor/layers/fused_moe/experts/marlin_moe.py",
       "base_blob": "cb5d8d29819137e4d1d21e8b31c3fef476b98c3c",
-      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs; opt-in grouped BF16 Tensor Core dispatch; guarded input QDQ geometry and active-route alignment"
+      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs; opt-in grouped BF16 Tensor Core dispatch; guarded input QDQ geometry and active-route alignment; optional combined input QDQ/alignment with existing GEMMs and reduction unchanged"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_kda_verify.py",
@@ -310,6 +310,11 @@
       "path": "vllm/v1/attention/ops/sm80_context_merge_fused.py",
       "base_blob": null,
       "origin": "Local experimental SM80 exact score-bit keys and fused pack/certificate; CUDA compilation and latency pending"
+    },
+    {
+      "path": "vllm/model_executor/layers/fused_moe/experts/sm80_marlin_prep.py",
+      "base_blob": null,
+      "origin": "Experimental SM80 disjoint-CTA fusion of unchanged input MXFP8 QDQ and stable active-route alignment; GPU compilation/parity pending"
     }
   ]
 }

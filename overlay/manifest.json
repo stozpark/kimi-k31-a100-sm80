@@ -9,7 +9,7 @@
     {
       "path": "vllm/model_executor/layers/sparse_attn_indexer.py",
       "base_blob": "1fb164691e9c9f0e7f185c0566ac9884d77a7b34",
-      "origin": "PR #68633 exact hunks rebased onto pinned main; decode_width and CUDA/DCP guards; opt-in pure decode TP8 exact workload partition and profiling"
+      "origin": "PR #68633 exact hunks rebased onto pinned main; decode_width and CUDA/DCP guards; opt-in pure decode TP8 exact workload partition and profiling; direct-write/compact memory bounds"
     },
     {
       "path": "vllm/platforms/cuda.py",
@@ -39,7 +39,7 @@
     {
       "path": "vllm/v1/attention/ops/mqa_logits_triton.py",
       "base_blob": null,
-      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob 689286442def9356ed15037a3872eb8f77de10ff; local bounded SM80 launch tuning; invalid physical pages masked to -inf; bounds-check logical request index and mask invalid rows; opt-in same-request paired query tile reuse, stock kernel preserved"
+      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob 689286442def9356ed15037a3872eb8f77de10ff; local bounded SM80 launch tuning; invalid physical pages masked to -inf; bounds-check logical request index and mask invalid rows; opt-in same-request paired query tile reuse, stock kernel preserved; optional caller-owned contiguous FP32 decode output, unchanged kernel"
     },
     {
       "path": "vllm/v1/attention/ops/triton_mla_sparse.py",
@@ -294,7 +294,7 @@
     {
       "path": "vllm/v1/attention/ops/sm80_tp_indexer.py",
       "base_blob": null,
-      "origin": "Local opt-in SM80 TP8 DSA workload partition; unchanged FP8 scoring and stock top-k; unvalidated GPU candidate"
+      "origin": "Local opt-in SM80 TP8 DSA workload partition; unchanged FP8 scoring and stock top-k; unvalidated GPU candidate; direct-write rows and separately guarded compact one-row selector"
     }
   ]
 }

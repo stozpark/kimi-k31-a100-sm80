@@ -176,8 +176,8 @@ def parser():
     p.add_argument("--nsys-delay", type=int, default=8, help="skip worker steps before capture")
     p.add_argument("--nsys-steps", type=int, default=20, help="maximum captured worker steps")
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
-    p.add_argument("--tp-indexer-shard", choices=["off","rows","context"], default="off",
-                   help="experimental exact DSA decode: query-row ownership or full FP32 context score gather")
+    p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","context"], default="off",
+                   help="experimental exact DSA decode: full/compact query-row ownership or FP32 context score gather")
     p.add_argument("--tp-ar",choices=["auto","custom","nccl"],default="auto")
     p.add_argument("--ar-threads",type=int,choices=[128,256,512])
     p.add_argument("--ar-blocks",type=int,choices=[8,16,24,36])

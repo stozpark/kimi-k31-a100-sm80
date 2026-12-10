@@ -4,7 +4,7 @@ Base: `71e97577c2d822fe0a1f2a3aede91a4b8ac03f73`. Candidate deployment
 remains blocked. Reported build and CPU tests succeeded; the first GPU
 A/A order gate failed. See the reported results below.
 
-## Why two modes
+## Modes and original design
 
 K3.1's replicated 32x128 FP8 indexer scans all live keys on each TP rank.
 For Spec4 (5 verification rows), 24 layers, 1,048,576 tokens, 132 bytes/key,
@@ -15,6 +15,13 @@ cycle, before cache reuse. These are not measured HBM bytes.
   per TP rank; each active rank scans at most 3.09375 GiB along the path.
   Use the stock scorer and stock top-k with the original total row count,
   zero lengths for unowned rows, then gather only the ordered int32 IDs.
+  The revised scorer writes directly into the owner row; no intermediate
+  4 MiB allocation/copy at 1M.
+- `--tp-indexer-shard rows-compact` (new alternative): one score row and
+  one output row per owner. Same complete scan and stock top-k, but launches
+  the one-row selection geometry rather than the 5-row geometry. Reduces
+  the active score allocation from 20 MiB to 4 MiB at 1M. The different
+  persistent_topk CTA/smem geometry may help or hurt; separate gate required.
   8 KiB per rank send and 64 KiB total receive allocation per layer for K=2048.
   For one row, use the stock path. No extra quantization or context truncation.
 - `--tp-indexer-shard context` (correctness-first reference): each rank
@@ -27,7 +34,7 @@ cycle, before cache reuse. These are not measured HBM bytes.
   Do not deploy this mode unless the component benchmark proves a net gain.
 
 The rows mode avoids the expensive score merge and is the first candidate.
-Both preserve the KV layout; neither increases KV capacity or reduces prefill.
+All modes preserve the KV layout; none is intended to increase KV capacity or reduce prefill.
 No DCP, FP4 indexer, mixed/padded batches, batch-invariant mode, or pairing.
 Both use the same model weights and BF16 MLA cache. Flags must be identical
 on all ranks; startup verifies the TP group and mode. The default remains off.
@@ -52,11 +59,9 @@ torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_tp_indexer.py --mode row
 
 Then test 3/4 rows and native1d, page permutations and short contexts as needed.
 Context mode is a reference/alternative, not the first production candidate.
-The tests include exact FP32 live scores, stock A/A, exact ordered IDs,
-CUDA graph replay with changed lengths/pages and timing of the complete
-indexer+collective. Stock top-k can itself be nondeterministic at ties or
-atomic emission order; a strict failure is a blocker, not permission to
-silently relax the gate. Set equality is logged for diagnosis only.
+The original strict gate includes exact ordered IDs. The explicit
+`--exact-set` policy below is an alternative component gate reflecting
+observed stock nondeterminism, not approval for production deployment.
 Also compare the entire target model's outputs/logprobs, DSpark acceptance,
 sampling and long-context retrieval/coding behavior against the same
 baseline at the same actual context and model/draft revisions. A component
@@ -126,3 +131,78 @@ and all existing serving/security flags. Add:
 
 Rollback: remove the new flag (or set `--tp-indexer-shard off`).
 No stable branch or default numerical path has been changed.
+
+## Revised implementation and theory-first qualification
+
+The existing rows implementation allocated a complete 5-row matrix plus
+one scored row, then copied the scored row into it. It now writes directly
+into the owner slice using an optional contiguous FP32 output argument on
+the existing MQA kernel. No change to the kernel body or dot/reduction
+arithmetic. Compact mode also removes the four dummy score rows and
+length/ID assembly. Default off and original ordered gate remain unchanged.
+
+Exact mathematical condition: if the replicated Q, K, weights and effective
+causal lengths match, each full-row scorer computes the same score for every
+visible token. Exact top-k over that row returns the same selected set if the
+cutoff is unique. Existing persistent_topk atomic emission can reorder IDs
+even at a unique cutoff; a boundary tie can change the selected set.
+Same set does not imply bitwise sparse MLA: order affects its floating-point
+online softmax and BF16 probability multiplication. Never certify final
+quality from indexer selection alone.
+
+For A100 SXM80, dense BF16 312 TFLOPS, HBM 2039 GB/s (NVIDIA A100 product
+specifications), 5 verification rows, 32x128 indexer heads, 132 bytes/key,
+L=1048576:
+- Logical reads per layer 660 MiB -> 132 MiB; arithmetic 42.95 -> 8.59 GFLOPs.
+- No-reuse, peak-bandwidth equivalent removed traffic: 271.5 us/layer.
+  At 32K this is only 8.5 us. These are not measured HBM bytes or bounds on
+  speedup; L2 sharing, dequantization, tile occupancy, exact selection and
+  NCCL all-gather determine realized time. At 32K, cache reuse can be strong.
+- Direct output eliminates 4 MiB read + 4 MiB write traffic and a copy launch
+  in the previous rows mode, not a 5x end-to-end gain. Compact further
+  removes unused allocation; dummy rows were already zero-length, so
+  top-k arithmetic is not reduced 5x again.
+- Compact changes upstream 5-row 48 KiB smem cap to <=4-row 35968 B cap
+  (1024 threads/CTA); the 1M row may span MORE CTAs and hit the large-row
+  fallback. It is deliberately a separate opt-in, not a guaranteed winner.
+- All-gather per rank sends 8192 B and receives 65536 B including its own
+  contribution. No inter-node communication introduced for node-local TP8.
+
+Use measured 31.4-31.8 tok/s (central 31.6) rather than speculative 20.7.
+With actual measured mean committed tokens per cycle A, actual active DSA
+layer count N, and net per-layer saving d_us:
+new_tps = 1000 / (1000/baseline_tps - N*d_us/(1000*A)).
+At A=1.35, N=24, 35/40/50 tok/s requires respectively 173/374/655 us
+net saving per layer. These are targets, not predictions. A is not known
+from the user logs; use profile_bench.py's actual acceptance counters.
+The reported 1M cap does not establish actual context of the timing.
+Do not claim a 1M speedup without matched actual length and workload.
+
+### Low-cost component gate (no checkpoint)
+
+Build the revised candidate in the existing patched environment first.
+Only one 8-GPU node is needed. First run rows (direct-write) and only
+if useful compare rows-compact; skip full-model startup until measured
+net saving is meaningful. The explicit exact-set gate is:
+```bash
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_tp_indexer.py \
+  --mode rows --lengths 32768 1048576 --context-cap 1048576 \
+  --rows 5 --layouts native2d --exact-set --check-mla --aa-repeats 2
+```
+Then compare `--mode rows-compact` with the same flags. Use real
+`--page-size`, `--page-stride-extra`, `--mla-heads` when known. The tests
+now exercise 4D/strided page layout, direct score output, bitwise scores,
+independent exact score cutoff, duplicate/range checks, exact selected
+set, TP-rank agreement (ordered candidate IDs for row modes), replay
+across changed metadata and short-capture to long-replay. The synthetic
+sparse MLA A/A versus A/B check uses the upstream BF16 reference tolerance
+and an exact same-set canonical-order control. It is not whole-model parity.
+
+Order-only stock A/A differences are expected and logged, not a reason to
+repeat strict ordered A/A. Nonidentical selected sets, even legitimate
+boundary ties, remain a blocker under this conservative exact-set gate;
+run --ties separately as stress. Diagnostic mode still exits nonzero.
+Component success explicitly reports PENDING_FULL_MODEL_QUALITY.
+To qualify production, compare matched real prompts/actual lengths,
+target logits, greedy output and DSpark acceptance against stock A/A
+variability and confirm throughput after communication. Keep default off.

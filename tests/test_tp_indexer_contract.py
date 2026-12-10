@@ -29,6 +29,19 @@ class Contract(unittest.TestCase):
         self.assertEqual(m.row_ends(torch.tensor([[3, 9, 12]], dtype=torch.int32), 1, 3).tolist(),
                          [3, 9, 12])
 
+    def test_owned_row_matches_original_causal_lengths(self):
+        for batch, width in ((1, 1), (1, 5), (2, 3), (5, 1)):
+            native = torch.arange(batch, dtype=torch.int32) * 7 + 2
+            per_row = (native[:, None] -
+                       torch.arange(width - 1, -1, -1, dtype=torch.int32))
+            for lens in (native, per_row):
+                full = m.row_ends(lens, batch, width)
+                for row in range(batch * width):
+                    self.assertTrue(torch.equal(
+                        m.owned_row_end(lens, batch, width, row), full[row:row+1]))
+        with self.assertRaises(ValueError):
+            m.owned_row_end(torch.tensor([7], dtype=torch.int32), 1, 5, 5)
+
     def test_gather_preserves_global_columns_and_rows(self):
         for rows in (1, 3, 5, 8):
             for n in (123, 512, 1025):

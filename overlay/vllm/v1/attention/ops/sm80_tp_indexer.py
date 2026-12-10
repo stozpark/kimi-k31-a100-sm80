@@ -50,7 +50,7 @@ def validate_startup(config) -> None:
     if mode == "off":
         return
     pc = config.parallel_config
-    if (mode not in ("rows", "context") or pair != "0"
+    if (mode not in ("rows", "rows-compact", "context") or pair != "0"
             or not current_platform.is_cuda()
             or not current_platform.is_device_capability(80)
             or tp.world_size != 8
@@ -99,13 +99,28 @@ def join_context_scores(gathered: torch.Tensor, rows: int,
             .reshape(rows, world_size * width)[:, :max_len].contiguous())
 
 
-def score_row(q, cache, weights, lens, table, max_len, indices, row: int):
-    """Score one complete original row with identical stock tile arithmetic."""
+def owned_row_end(lens, batch: int, next_n: int, row: int):
+    """Extract just one effective causal length without allocating all rows."""
+    if not 0 <= row < batch * next_n:
+        raise ValueError("invalid verification row")
+    if lens.numel() == batch * next_n:
+        return lens.reshape(-1)[row:row+1].clamp_min(0)
+    if lens.numel() != batch:
+        raise ValueError("unsupported decode length layout")
+    req, token = divmod(row, next_n)
+    return (lens.reshape(-1)[req:req+1] - (next_n - 1 - token)).clamp_min(0)
+
+
+def score_row(q, cache, weights, lens, table, max_len, indices, row: int,
+              *, out=None, end=None):
+    """Score a whole row with stock tile arithmetic, optionally in place."""
     from vllm.v1.attention.ops.mqa_logits_triton import fp8_paged_mqa_logits_triton
 
     batch, next_n, heads, dim = q.shape
     one_q = q.reshape(batch * next_n, heads, dim)[row:row+1].unsqueeze(0)
-    one_lens = row_ends(lens, batch, next_n)[row:row+1].reshape(1, 1)
+    if end is None:
+        end = owned_row_end(lens, batch, next_n, row)
+    one_lens = end.reshape(1, 1)
     if indices is None:
         req = row // next_n
         one_table = table[req:req+1]
@@ -115,7 +130,7 @@ def score_row(q, cache, weights, lens, table, max_len, indices, row: int):
         one_index = indices.reshape(-1)[row:row+1].contiguous()
     return fp8_paged_mqa_logits_triton(
         one_q, cache, weights[row:row+1], one_lens.contiguous(),
-        one_table, max_len, one_index)
+        one_table, max_len, one_index, out=out)
 
 
 def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
@@ -135,7 +150,7 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
     batch, next_n = q.shape[:2]
     rows = batch * next_n
     k = out.shape[1]
-    if (mode not in ("rows", "context")
+    if (mode not in ("rows", "rows-compact", "context")
             or tp.world_size != 8 or not 1 <= rows <= 8
             or k != 2048 or out.shape[0] != rows
             or q.dtype != torch.float8_e4m3fn
@@ -146,7 +161,7 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
             or topk_backend not in ("auto", "persistent", "per_row")
             or os.environ.get("KIMI_SM80_MQA_PAIR", "0") != "0"):
         return False
-    if mode == "rows" and rows == 1:
+    if mode in ("rows", "rows-compact") and rows == 1:
         return False
     rank = tp.rank_in_group
     topk = get_indexer_topk(topk_backend)
@@ -159,21 +174,34 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
         # causal metadata, global token IDs, and original tie implementation.
         topk(full, lens, next_n, out, k, max_seq_len)
     else:
-        # Each active rank owns a complete query row. No local-candidate merge.
-        # Preserve stock top-k's *full row count*, as persistent_topk changes
-        # CTA grouping at 4/8 rows. Set unowned lengths to zero; no score read
-        # is permitted for these rows. Gather only the owner's original IDs.
-        owned = torch.full((1, k), -1, dtype=torch.int32, device=q.device)
-        if rank < rows:
-            scores = torch.empty((rows, max_len), dtype=torch.float32,
-                                 device=q.device)
-            scores[rank:rank+1].copy_(score_row(
-                q, cache, weights, lens, table, max_len, indices, rank))
-            lengths = torch.zeros(rows, dtype=torch.int32, device=q.device)
-            lengths[rank:rank+1].copy_(row_ends(lens, batch, next_n)[rank:rank+1])
-            ids = torch.full((rows, k), -1, dtype=torch.int32, device=q.device)
-            topk(scores, lengths, 1, ids, k, max_seq_len)
-            owned.copy_(ids[rank:rank+1])
+        # Each owner evaluates a complete query. There is no local-candidate
+        # truncation or merge. Non-owners participate only in the all-gather.
+        if rank >= rows:
+            owned = torch.full((1, k), -1, dtype=torch.int32, device=q.device)
+        else:
+            end = owned_row_end(lens, batch, next_n, rank)
+            if mode == "rows-compact":
+                # One real row, no dummy rows or copy. The upstream persistent
+                # top-k launcher chooses a different CTA/smem geometry for 1
+                # row than for 5 rows. This is exact selection, but separate
+                # parity/latency qualification is required.
+                scores = score_row(q, cache, weights, lens, table, max_len,
+                                   indices, rank, end=end)
+                owned = torch.empty((1, k), dtype=torch.int32, device=q.device)
+                topk(scores, end, 1, owned, k, max_seq_len)
+            else:
+                # Preserve the previous full-row top-k launch geometry, but
+                # write the stock MQA result directly into the owned row.
+                # Zero lengths make all unowned, uninitialized score rows safe.
+                scores = torch.empty((rows, max_len), dtype=torch.float32,
+                                     device=q.device)
+                score_row(q, cache, weights, lens, table, max_len, indices,
+                          rank, out=scores[rank:rank+1], end=end)
+                lengths = torch.zeros(rows, dtype=torch.int32, device=q.device)
+                lengths[rank:rank+1].copy_(end)
+                ids = torch.empty((rows, k), dtype=torch.int32, device=q.device)
+                topk(scores, lengths, 1, ids, k, max_seq_len)
+                owned = ids[rank:rank+1]
         out.copy_(tp.all_gather(owned, dim=0)[:rows])
     init_logger(__name__).info_once(
         "SM80 TP8 sharded DSA decode active: mode=%s, rows=%d, context_cap=%d",

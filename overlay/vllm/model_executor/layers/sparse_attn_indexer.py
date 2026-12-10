@@ -764,12 +764,15 @@ def sparse_attn_indexer(
             page_size = kv_cache.shape[1] if kv_cache.ndim >= 2 else 64
             alignment = math.lcm(max(1, page_size), 64)
             padded_width = round_up(max_model_len, 8 * alignment)
-            # Context mode: local scores, rank-major gather, transposed scores,
-            # and possible final contiguous slice. Rows mode: stock matrix
-            # plus a single scored row and compact gather. Conservative bound.
-            extra_bound = (4 * max_decode_tokens * (3 * padded_width + padded_width // 8)
-                           if shard_mode == "context" else
-                           4 * (max_decode_tokens + 1) * max_model_len + 128 * 1024)
+            # Context mode retains score reassembly buffers. Rows writes
+            # directly into the stock-shaped matrix; compact owns only 1 row.
+            # Keep the normal profiling bound too, since unsupported shapes
+            # still use the stock scorer.
+            if shard_mode == "context":
+                extra_bound = 4 * max_decode_tokens * (3 * padded_width + padded_width // 8)
+            else:
+                owned_rows = 1 if shard_mode == "rows-compact" else max_decode_tokens
+                extra_bound = 4 * owned_rows * max_model_len + 128 * 1024
             max_logits_bytes = max(max_logits_bytes, extra_bound)
         _ = torch.empty(
             max_logits_bytes, dtype=torch.uint8, device=hidden_states.device

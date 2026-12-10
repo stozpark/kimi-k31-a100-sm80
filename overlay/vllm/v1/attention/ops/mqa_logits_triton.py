@@ -667,6 +667,8 @@ def fp8_paged_mqa_logits_triton(
     block_tables: torch.Tensor,
     max_model_len: int,
     indices: torch.Tensor | None = None,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute paged decode FP8 MQA logits `[B * next_n, max_model_len]` in FP32.
 
@@ -685,6 +687,8 @@ def fp8_paged_mqa_logits_triton(
         block_tables: `[B, max_blocks]` int32 page table.
         max_model_len: Configured max model length used to size output columns.
         indices: Optional `[B * next_n]` int32 request index per row.
+        out: Optional caller-owned contiguous FP32 output. Only live scores
+            are defined, exactly as in the allocating path.
 
     """
     assert q.ndim == 4, f"Expected 4D q [B, next_n, H, D], got {q.shape}"
@@ -738,7 +742,12 @@ def fp8_paged_mqa_logits_triton(
     else:
         raise ValueError(f"Expected 1D or 2D context_lens, got {context_lens.ndim}D")
 
-    out = torch.empty((num_rows, max_model_len), dtype=torch.float32, device=q.device)
+    if out is None:
+        out = torch.empty((num_rows, max_model_len), dtype=torch.float32, device=q.device)
+    elif (out.shape != (num_rows, max_model_len)
+          or out.dtype != torch.float32 or out.device != q.device
+          or not out.is_contiguous()):
+        raise ValueError("MQA output must be contiguous FP32 [rows, max_model_len] on q.device")
     if num_rows == 0 or max_model_len == 0:
         return out
 

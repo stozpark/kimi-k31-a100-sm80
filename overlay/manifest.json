@@ -305,6 +305,11 @@
       "path": "vllm/v1/attention/ops/sm80_context_merge.py",
       "base_blob": null,
       "origin": "Local exact FP32 candidate exchange and stable merge; all-live cutoff and selected-ID certificate; GPU qualification pending"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_context_merge_fused.py",
+      "base_blob": null,
+      "origin": "Local experimental SM80 exact score-bit keys and fused pack/certificate; CUDA compilation and latency pending"
     }
   ]
 }

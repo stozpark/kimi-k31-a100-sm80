@@ -3,6 +3,7 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
+import os
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -757,6 +758,19 @@ def sparse_attn_indexer(
             * round_up(decode_width, row_align)
             * (logits_dtype.itemsize + decode_copy_bytes),
         )
+        # Account for the optional extra sharded-score/reassembly buffers.
+        shard_mode = os.environ.get("KIMI_SM80_TP_INDEXER_SHARD", "off")
+        if shard_mode != "off" and max_decode_tokens:
+            page_size = kv_cache.shape[1] if kv_cache.ndim >= 2 else 64
+            alignment = math.lcm(max(1, page_size), 64)
+            padded_width = round_up(max_model_len, 8 * alignment)
+            # Context mode: local scores, rank-major gather, transposed scores,
+            # and possible final contiguous slice. Rows mode: stock matrix
+            # plus a single scored row and compact gather. Conservative bound.
+            extra_bound = (4 * max_decode_tokens * (3 * padded_width + padded_width // 8)
+                           if shard_mode == "context" else
+                           4 * (max_decode_tokens + 1) * max_model_len + 128 * 1024)
+            max_logits_bytes = max(max_logits_bytes, extra_bound)
         _ = torch.empty(
             max_logits_bytes, dtype=torch.uint8, device=hidden_states.device
         )
@@ -1248,6 +1262,29 @@ def sparse_attn_indexer(
             decode_width = dcp_decode_logits_width(
                 max_model_len, dcp_world_size, cp_kv_cache_interleave_size
             )
+        shard_mode = os.environ.get("KIMI_SM80_TP_INDEXER_SHARD", "off")
+        if (shard_mode != "off" and not has_prefill and not needs_padded_path
+                and num_decode_tokens == num_padded_tokens
+                and num_decode_tokens > 0 and not use_pcp
+                and not pcp_shard_decode_requests and dcp_world_size == 1
+                and decode_metadata.global_seq_lens is None
+                and candidate_blocks is None and not use_fp4_cache
+                and padded_q_scale is None and not envs.VLLM_BATCH_INVARIANT
+                and current_platform.is_cuda()
+                and current_platform.is_device_capability(80)
+                and not is_deep_gemm_supported()):
+            from vllm.distributed import get_tp_group
+            from vllm.v1.attention.ops.sm80_tp_indexer import sharded_topk
+
+            if sharded_topk(
+                shard_mode, padded_q_quant_cast, kv_cache,
+                weights[:num_padded_tokens], seq_lens,
+                decode_metadata.block_table, decode_width,
+                decode_metadata.indices,
+                topk_indices_buffer[:num_padded_tokens, :topk_tokens],
+                topk_backend, attn_metadata_narrowed.max_seq_len, get_tp_group(),
+            ):
+                return topk_indices_buffer
         if current_platform.is_xpu():
             if padded_q_scale is not None:
                 raise RuntimeError("XPU fp8_paged_mqa_logits does not support FP4 Q")

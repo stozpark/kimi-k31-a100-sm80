@@ -576,6 +576,11 @@ class Worker(WorkerBase):
                 current_platform.dist_backend,
             )
 
+            if current_platform.is_cuda() and (current_platform.is_device_capability(80)
+                    or os.environ.get("KIMI_SM80_TP_INDEXER_SHARD", "off") != "off"):
+                from vllm.v1.attention.ops.sm80_tp_indexer import validate_startup
+                validate_startup(self.vllm_config)
+
             warn_if_flashinfer_kernels_missing()
 
             # Set random seed.

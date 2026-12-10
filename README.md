@@ -115,3 +115,5 @@ python -m compileall -q scripts tests overlay
 for f in scripts/*.sh; do bash -n "$f"; done
 ~~~
 No physical A100 or target checkpoint is accessible to the authoring environment. The experimental kernel overlay and build/test scripts exist; CUDA kernel compilation, complete checkpoint loading, full-model parity and measured throughput remain unverified.
+
+Experimental exact TP8 indexer workload partition for 1M C1 decode: [TP8_INDEXER_LONG_CONTEXT.md](docs/TP8_INDEXER_LONG_CONTEXT.md). Off by default; component and full-model parity required.

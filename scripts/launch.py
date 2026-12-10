@@ -80,7 +80,11 @@ def command(a):
         raise ValueError("local pinned draft path required")
     if a.spec and pp > 1 and not a.experimental_spec_pp:
         raise ValueError("DSpark+PP is unverified on SM80: require --experimental-spec-pp")
-    if not 0.75 <= a.mem <= 0.96 or a.context < 1024 or a.seqs < 1 or a.batch_tokens<1:
+    if a.tp_indexer_shard != "off" and (tp != 8 or pp not in (3,4)
+            or a.seqs != 1 or not a.spec or not a.text_only or a.ep
+            or a.mqa_pair or a.pp_static != "off"):
+        raise ValueError("TP indexer sharding requires C1 TP8 PP3/4 text DSpark, no EP/pair/static PP")
+    if not 0.75 <= a.mem <= 0.97 or a.context < 1024 or a.seqs < 1 or a.batch_tokens<1:
         raise ValueError("invalid memory/context/seqs")
     cmd = ["vllm", "serve", a.model, "--served-model-name", "kimi-k31",
            "--host", a.bind, "--port", str(a.port), "--trust-remote-code",
@@ -172,6 +176,8 @@ def parser():
     p.add_argument("--nsys-delay", type=int, default=8, help="skip worker steps before capture")
     p.add_argument("--nsys-steps", type=int, default=20, help="maximum captured worker steps")
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
+    p.add_argument("--tp-indexer-shard", choices=["off","rows","context"], default="off",
+                   help="experimental exact DSA decode: query-row ownership or full FP32 context score gather")
     p.add_argument("--tp-ar",choices=["auto","custom","nccl"],default="auto")
     p.add_argument("--ar-threads",type=int,choices=[128,256,512])
     p.add_argument("--ar-blocks",type=int,choices=[8,16,24,36])
@@ -223,6 +229,10 @@ def main():
     env.setdefault('VLLM_ENGINE_READY_TIMEOUT_S','3600')
     env.setdefault('NCCL_DEBUG','WARN')
     env['KIMI_SM80_MQA_PAIR']='1' if a.mqa_pair else '0'
+    env['KIMI_SM80_TP_INDEXER_SHARD']=a.tp_indexer_shard
+    if a.tp_indexer_shard != 'off':
+        env['VLLM_ENABLE_STARTUP_PLAN']='0'
+        env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
     env['KIMI_SM80_DRAFT_LOCAL_GREEDY']='1' if a.draft_local_greedy else '0'
     for key,value in [('KIMI_SM80_AR_THREADS',a.ar_threads),('KIMI_SM80_AR_BLOCKS',a.ar_blocks),('VLLM_CUSTOM_ALLREDUCE_ALGO',None if a.ar_algo=='auto' else a.ar_algo)]:
         if value is None: env.pop(key,None)

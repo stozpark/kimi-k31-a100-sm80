@@ -9,7 +9,7 @@
     {
       "path": "vllm/model_executor/layers/sparse_attn_indexer.py",
       "base_blob": "1fb164691e9c9f0e7f185c0566ac9884d77a7b34",
-      "origin": "PR #68633 exact hunks rebased onto pinned main; decode_width and CUDA/DCP guards"
+      "origin": "PR #68633 exact hunks rebased onto pinned main; decode_width and CUDA/DCP guards; opt-in pure decode TP8 exact workload partition and profiling"
     },
     {
       "path": "vllm/platforms/cuda.py",
@@ -234,7 +234,7 @@
     {
       "path": "vllm/v1/worker/gpu_worker.py",
       "base_blob": "8056ada9723fcd641178e0b65c0ea8573dddb7b5",
-      "origin": "Pinned worker with guarded static PP initialization and scheduler-driven direct/packed transport; default NCCL unchanged"
+      "origin": "Pinned worker with guarded static PP initialization and scheduler-driven direct/packed transport; default NCCL unchanged; TP indexer startup agreement"
     },
     {
       "path": "vllm/distributed/pp_transport/sm80_pp_graph.py",
@@ -290,6 +290,11 @@
       "path": "vllm/model_executor/layers/fused_moe/experts/sm80_marlin_align.py",
       "base_blob": null,
       "origin": "Local opt-in TP small-route stable align and disjoint pad fill"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_tp_indexer.py",
+      "base_blob": null,
+      "origin": "Local opt-in SM80 TP8 DSA workload partition; unchanged FP8 scoring and stock top-k; unvalidated GPU candidate"
     }
   ]
 }

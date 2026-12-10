@@ -225,8 +225,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # Match the control's actual rank accumulation and CUDA RMSNorm.
             # Reject incompatible startup configuration collectively rather
             # than allowing ranks to diverge into different collectives.
-            cfg = get_current_vllm_config_or_none()
-            norm_priority = tuple(cfg.kernel_config.ir_op_priority.rms_norm) if cfg else ()
+            cfg = get_current_vllm_config_or_none() if fused_norm else None
+            norm_priority = tuple(cfg.kernel_config.ir_op_priority.rms_norm or ()) if cfg else ()
             if fused_norm:
                 supported = (supported and mode == "custom"
                              and os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO") == "1stage"

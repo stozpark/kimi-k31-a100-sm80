@@ -45,7 +45,7 @@ def validate_startup(config) -> None:
     if tp.world_size > 1:
         flags = [None] * tp.world_size
         dist.all_gather_object(flags, (mode, pair, direct), group=tp.cpu_group)
-        if any(x[0] != "off" for x in flags):
+        if any(x[0] != "off" or x[2] == "1" for x in flags):
             if any(x != flags[0] for x in flags):
                 raise RuntimeError("TP indexer mode/pair/codec differs across TP ranks")
     if mode == "off":

@@ -268,7 +268,7 @@ def _fp8_paged_mqa_logits_kernel(
     CTX_2D: tl.constexpr,
     HAS_INDICES: tl.constexpr,
     EMULATE_FP8: tl.constexpr,
-    DIRECT_BF16: tl.constexpr,
+    DIRECT_BF16: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)

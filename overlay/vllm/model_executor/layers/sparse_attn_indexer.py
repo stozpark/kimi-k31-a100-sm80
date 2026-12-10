@@ -1320,6 +1320,13 @@ def sparse_attn_indexer(
                 decode_metadata.block_table,
                 max_model_len=decode_width,
                 indices=decode_metadata.indices,
+                # Rank-local exact codec; no new collective or selection policy.
+                direct_bf16=(
+                    shard_mode == "off"
+                    and current_platform.is_device_capability(80)
+                    and os.environ.get("KIMI_SM80_MQA_DIRECT_BF16", "0") == "1"
+                    and os.environ.get("KIMI_SM80_MQA_PAIR", "0") == "0"
+                ),
             )
         else:
             padded_q_scale, decode_weights = mqa_logits_mx_inputs(

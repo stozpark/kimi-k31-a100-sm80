@@ -84,8 +84,8 @@ def command(a):
             or a.seqs != 1 or not a.spec or not a.text_only or a.ep
             or a.mqa_pair or a.pp_static != "off"):
         raise ValueError("TP indexer sharding requires C1 TP8 PP3/4 text DSpark, no EP/pair/static PP")
-    if a.mqa_direct_bf16 and a.tp_indexer_shard != "rows-guarded":
-        raise ValueError("direct BF16 codec requires --tp-indexer-shard rows-guarded")
+    if a.mqa_direct_bf16 and (a.mqa_pair or a.tp_indexer_shard not in ("off", "rows-guarded")):
+        raise ValueError("direct BF16 codec requires unpaired stock or guarded rows")
     if not 0.75 <= a.mem <= 0.97 or a.context < 1024 or a.seqs < 1 or a.batch_tokens<1:
         raise ValueError("invalid memory/context/seqs")
     cmd = ["vllm", "serve", a.model, "--served-model-name", "kimi-k31",
@@ -181,7 +181,7 @@ def parser():
     p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context"], default="off",
                    help="experimental DSA decode: guarded rows preserve stock on ambiguous boundaries")
     p.add_argument("--mqa-direct-bf16", action="store_true",
-                   help="opt-in exact FP8 byte to BF16 decode for guarded rows")
+                   help="opt-in exact FP8 byte to BF16 decode, rank-local or guarded rows")
     p.add_argument("--tp-ar",choices=["auto","custom","nccl"],default="auto")
     p.add_argument("--ar-threads",type=int,choices=[128,256,512])
     p.add_argument("--ar-blocks",type=int,choices=[8,16,24,36])
@@ -235,7 +235,7 @@ def main():
     env['KIMI_SM80_MQA_PAIR']='1' if a.mqa_pair else '0'
     env['KIMI_SM80_TP_INDEXER_SHARD']=a.tp_indexer_shard
     env['KIMI_SM80_MQA_DIRECT_BF16']='1' if a.mqa_direct_bf16 else '0'
-    if a.tp_indexer_shard != 'off':
+    if a.tp_indexer_shard != 'off' or a.mqa_direct_bf16:
         env['VLLM_ENABLE_STARTUP_PLAN']='0'
         env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
     env['KIMI_SM80_DRAFT_LOCAL_GREEDY']='1' if a.draft_local_greedy else '0'

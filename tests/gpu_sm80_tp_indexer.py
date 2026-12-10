@@ -86,6 +86,11 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
 
     def candidate():
         result = torch.full((rows, k), -1, device=device, dtype=torch.int32)
+        if mode == "codec":
+            logits = score(q, cache, weights, lens, table, cap, indices,
+                           direct_bf16=True)
+            topk(logits, lens, n, result, k, cap)
+            return result
         assert sharded_topk(mode, q, cache, weights, lens, table, cap,
                             indices, result, "auto", cap, tp,
                             guard_status=guard_status if mode == "rows-guarded" else None)
@@ -120,7 +125,11 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
         ref = score(q, cache, weights, lens, table, cap, indices)
         live = torch.arange(cap, device=device)[None,:] < row_ends(lens,b,n)[:,None]
         lhs = rhs = None
-        if mode == "context":
+        if mode == "codec":
+            actual = score(q, cache, weights, lens, table, cap, indices,
+                           direct_bf16=True)
+            lhs, rhs = ref[live], actual[live]
+        elif mode == "context":
             local = context_score(q, cache, weights, lens, table, cap,
                                   indices, tp.rank_in_group, tp.world_size)
             actual = join_context_scores(tp.all_gather(local, dim=0),
@@ -128,10 +137,11 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
             lhs, rhs = ref[live], actual[live]
         elif tp.rank_in_group < rows:
             row = tp.rank_in_group
-            if mode == "rows":
+            if mode in ("rows", "rows-guarded"):
                 full = torch.empty_like(ref)
                 actual = score_row(q, cache, weights, lens, table, cap,
-                                   indices, row, out=full[row:row+1])
+                                   indices, row, out=full[row:row+1],
+                                   direct_bf16=direct_bf16)
             else:
                 actual = score_row(q, cache, weights, lens, table, cap, indices, row,
                                    direct_bf16=direct_bf16)
@@ -161,7 +171,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
         equal_order = bool(order_rows.all())
         # Guarded stock fallback must preserve every unique-boundary set.
         # Different tied IDs are legitimate ONLY for an ambiguous stock row.
-        allowed_set = equal_set or (mode == "rows-guarded" and ambiguous is not None
+        allowed_set = equal_set or (mode in ("rows-guarded", "codec") and ambiguous is not None
                                     and bool((eq_rows | ambiguous).all()))
         status = torch.tensor([int(equal_set), int(equal_order), int(allowed_set)], device=device)
         dist.all_reduce(status, op=dist.ReduceOp.MIN)
@@ -237,8 +247,11 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
 
         # Do not pretend different tied sets are numerically equivalent.
         # The guarded path is qualified by the stock-fallback certificate.
-        if mode == "rows-guarded" and bool(ambiguous.any()):
-            return
+        if mode in ("rows-guarded", "codec"):
+            has_tie = ambiguous.any().to(torch.int32)
+            dist.all_reduce(has_tie, op=dist.ReduceOp.MAX)
+            if bool(has_tie):
+                return
         ref, lse = attention(a)
         rerun, lse_aa = attention(aa)
         actual, lse_ab = attention(candidate_ids)
@@ -270,7 +283,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
 
     qualify_set = diagnose_order or exact_set
     check_scores("fp32_scores")
-    if mode == "rows-guarded":
+    if mode in ("rows-guarded", "codec"):
         ambiguous = census()
     a = stock()
     if qualify_set:
@@ -279,12 +292,14 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
     aa = a
     for _ in range(aa_repeats - 1):
         aa = stock()
+        if qualify_set:
+            check_exact_cutoff(aa, "stock_AA_exact_cutoff")
         check_ids(a, aa, "stock_AA")
     c = candidate()
     check_guard("guard_eager")
     if qualify_set:
         check_exact_cutoff(c, "candidate_exact_cutoff")
-        check_rank_ids(c, "candidate_rank_agreement", require_order=(mode != "context"))
+        check_rank_ids(c, "candidate_rank_agreement", require_order=(mode in ("rows", "rows-compact", "rows-guarded")))
     check_ids(a, c, "candidate_eager")
     if check_mla:
         compare_mla(a, aa, c)
@@ -297,7 +312,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
     check_guard("guard_graph")
     if qualify_set:
         check_exact_cutoff(captured, "candidate_graph_exact_cutoff")
-        check_rank_ids(captured, "candidate_graph_rank_agreement", require_order=(mode != "context"))
+        check_rank_ids(captured, "candidate_graph_rank_agreement", require_order=(mode in ("rows", "rows-compact", "rows-guarded")))
     check_ids(stock(), captured, "candidate_graph")
     # Replays must use new context/page metadata without rebuilding graphs.
     saved_lens, saved_table = lens.clone(), table.clone()
@@ -306,19 +321,19 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
     if pages > 2:
         table[0, 1] = -1
     graph.replay()
-    if mode == "rows-guarded":
+    if mode in ("rows-guarded", "codec"):
         ambiguous = census()
     check_guard("guard_changed_pages")
     check_scores("fp32_changed_pages")
     if qualify_set:
         check_exact_cutoff(captured, "candidate_changed_pages_exact_cutoff")
         check_rank_ids(captured, "candidate_changed_pages_rank_agreement",
-                       require_order=(mode != "context"))
+                       require_order=(mode in ("rows", "rows-compact", "rows-guarded")))
     check_ids(stock(), captured, "candidate_changed_pages_graph")
     # Restore original metadata before performance measurement.
     lens.copy_(saved_lens)
     table.copy_(saved_table)
-    if mode == "rows-guarded":
+    if mode in ("rows-guarded", "codec"):
         ambiguous = census()
     if cap == length and length > 32768:
         # Capture on a short live context using the real configured cap,
@@ -338,7 +353,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
         if qualify_set:
             check_exact_cutoff(grown, "candidate_growth_exact_cutoff")
             check_rank_ids(grown, "candidate_growth_rank_agreement",
-                           require_order=(mode != "context"))
+                           require_order=(mode in ("rows", "rows-compact", "rows-guarded")))
     if mode == "rows-guarded":
         # Replay the SAME graph with a guaranteed partial cutoff tie and
         # restore original data. This checks the fallback is a device decision,
@@ -391,7 +406,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--mode", choices=["rows","rows-compact","rows-guarded","context"], required=True)
+    p.add_argument("--mode", choices=["rows","rows-compact","rows-guarded","context","codec"], required=True)
     p.add_argument("--lengths", type=int, nargs="+", default=[32768, 262144, 1048576])
     p.add_argument("--rows", type=int, nargs="+", default=[5])
     p.add_argument("--layouts", nargs="+", choices=["native1d","native2d","flat"],
@@ -420,7 +435,7 @@ def main():
             or (a.exact_set and a.diagnose_order)
             or (a.mode in ("rows","rows-compact","rows-guarded") and min(a.rows) < 2)
             or (a.direct_bf16 and a.mode != "rows-guarded")
-            or (a.mode == "rows-guarded" and not (a.exact_set or a.diagnose_order))):
+            or (a.mode in ("rows-guarded","codec") and not (a.exact_set or a.diagnose_order))):
         p.error("invalid lengths/rows/repeats/page-size/context-cap")
     os.environ["KIMI_SM80_MQA_PAIR"] = "0"
     os.environ["KIMI_SM80_MQA_DIRECT_BF16"] = "1" if a.direct_bf16 else "0"

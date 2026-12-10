@@ -270,3 +270,27 @@ stock fallback. Verify unique rows still match. The test records fallback state
 and never declares deployment approval. Keep PP4/TP8, 24,23,23,23, util=.96,
 Spec4, original weight/KV/state formats. Default off. CPU tests check certificate
 logic and all 256 codec byte patterns; physical GPU compile/benchmark required.
+
+### Independent exact-codec candidate (2026-12-10)
+
+Prefer qualifying the rank-local codec first. It requires neither identical
+replicas across ranks nor an additional collective. With the original launch
+configuration use `--tp-indexer-shard off --mqa-direct-bf16`. The software
+FP8-to-BF16 decode changes only; original rank-local stock Top-k, weights,
+scales, and FP32 dot/reduction stay in place. Unpaired SM80 only. The startup
+plan is invalidated and graph memory re-profiled. GPU exact-score qualification:
+
+```sh
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_tp_indexer.py \
+  --mode codec --lengths 32768 1048576 --context-cap 1048576 \
+  --rows 5 --layouts native2d --exact-set --check-mla
+```
+
+Compare to guarded rows using the command above, then optionally use
+`--direct-bf16` with guarded rows. Do not infer gain from algebraic exactness.
+The CPU codebook check covers 254 finite byte encodings bit-for-bit and both
+NaN encodings by classification. CUDA compilation and measured gain still
+require the target machine. Rank-local codec retains stock boundary-tie
+semantics; the component oracle verifies exact values even when stock chooses
+different tied IDs. Guarded rows are conditional on actual replicated Q/K
+and score equivalence, not established by synthetic inputs alone.

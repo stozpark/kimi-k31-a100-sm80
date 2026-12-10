@@ -294,3 +294,66 @@ require the target machine. Rank-local codec retains stock boundary-tie
 semantics; the component oracle verifies exact values even when stock chooses
 different tied IDs. Guarded rows are conditional on actual replicated Q/K
 and score equivalence, not established by synthetic inputs alone.
+
+
+### 2026-12-11: certified context merge and experimental fused implementation
+
+On `optimization/exact-context-merge-sm80`, `--tp-indexer-shard context-merge`
+exchanges only local FP32 scores and global IDs, instead of the full score
+matrix. A second small collective proves the unique global cutoff:
+exactly K live scores >= pivot, no live NaN, K distinct in-range selected
+IDs with actual scores >= pivot, and rank-consistent lengths/cutoff.
+Any rejection reuses original rank-local stock score and Top-k. This proof
+requires identical replicated indexer inputs/score semantics across ranks;
+synthetic tests do not establish this assumption for the real checkpoint.
+
+`--tp-indexer-shard context-merge-fused` is an independent, default-off
+candidate, with the same scorer, native local selector and stock fallback.
+It replaces PyTorch candidate packing, full candidate argsort, live-mask
+certificate and consensus with SM80 Triton kernels and native int64 topk.
+IEEE FP32 bit ordering is reversible for all non-NaN encodings except
+signed zeros, which are numerically equal and canonicalized in comparison
+keys only. Original score bits remain unchanged in the exchange. Valid
+score order occupies the high 32 bits and unique candidate-slot precedence
+the low 14 bits for TP8/K2048; no score quantization or approximate search.
+The tentative tie order cannot authorize an ambiguous real cutoff.
+The tiled scan independently checks actual selected scores, using integer
+IEEE comparison to cover signed zeros, subnormals and infinities exactly.
+NaN forces fallback. Stock paths and KDA/MoE/KV precision are unchanged.
+
+At 1,048,576 context, TP8, five verification rows, K=2048:
+- full-score gather receive buffer: 20 MiB; candidate packet receive buffer:
+  640 KiB; certificate receive buffer: 1,280 bytes.
+- local score matrix: 2.5 MiB per rank; full fallback matrix is still
+  provisioned. No guaranteed KV-capacity gain.
+- scan scratch: 5 x 32 x 3 int32 = 1,920 bytes, without a full-width
+  materialized live mask; integer merge keys: 640 KiB. These are individual
+  buffer sizes, not measured peak allocation or latency.
+- native int64 topk and Triton ID sort can cost more than the reference
+  for some shapes. The graph-safe stock fallback still launches on the
+  fast path with zero live lengths. Two collective calls remain.
+
+CPU tests (run on the local reference copies, verified against GitHub
+blob SHAs): 15/15 pass including 100,000 random FP32 bit patterns, signed
+zero/subnormal/Inf/NaN, ties, corrupted candidates and 1M score shapes.
+This does NOT establish Triton compilation or GPU equivalence. Run in
+the installed patched runtime:
+
+```sh
+python -m unittest discover -s tests -p 'test_sm80_context_merge*.py' -v
+python tests/gpu_sm80_context_merge_fused.py
+for mode in context-merge context-merge-fused; do
+  torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_tp_indexer.py \
+    --mode "$mode" --lengths 32768 262144 1048576 --context-cap 1048576 \
+    --rows 5 --layouts native2d --exact-set --check-mla --require-fast-path
+done
+```
+
+First require single-SM80 primitive/IEEE and same-graph replay success;
+then TP8 score bitwise equality, exact selection, stock fallback on true
+ties and timing at matched live lengths. `--require-fast-path` rejects
+conservative fallback on unique synthetic rows; timing reports
+`timed_stock_fallback`. If any gate fails, do not deploy. Test rows 1/3/4/5,
+native1d/native2d/flat, changed pages and real-model replicated inputs
+before full-model A/B. Keep the reported PP4/TP8 stable configuration and
+original precision; only enable the new flag after gates and net gain.

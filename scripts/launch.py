@@ -36,6 +36,15 @@ def command(a):
         raise ValueError("QDQ/align tuning requires C1 Marlin SiTU-QDQ, no custom MoE")
     if a.marlin_route_align and (a.ep or tp != 8):
         raise ValueError("active-route alignment is qualified for testing on TP8 without EP only")
+    if a.marlin_fused_prep and not (
+            a.marlin_route_align and a.qdq_input_config == "stock"
+            and a.qdq_round == "stock" and a.spec and a.text_only
+            and a.graph == "decode" and tp == 8 and pp in (3, 4)
+            and not a.dsa_prep_overlap and a.kda_state_cache == "stock"
+            and a.tp_indexer_shard == "off" and a.fusion_plan is None):
+        raise ValueError("fused Marlin prep requires C1 TP8 PP3/4 packed Marlin-QDQ "
+                         "decode with active route align, stock input QDQ/rounding, "
+                         "and no other scheduling experiment or fusion plan")
     if a.markov_block != 2048 and not (a.spec and a.fused_markov and a.seqs == 1):
         raise ValueError("Markov tile tuning needs C1 fused Markov speculation")
     if a.moe_mma and tp not in (8,16):
@@ -206,6 +215,8 @@ def parser():
                    help="experimental directly rounded E4M3 decode; bitwise parity required")
     p.add_argument("--marlin-route-align", action="store_true",
                    help="experimental active-route-only TP8 alignment")
+    p.add_argument("--marlin-fused-prep", action="store_true",
+                   help="experimental single-launch input QDQ and active-route alignment")
     p.add_argument("--markov-block", type=int, choices=[512,1024,2048,4096], default=2048)
     p.add_argument("--moe-tile-n",type=int,choices=[16,32,64],default=32)
     p.add_argument("--moe-tile-k",type=int,choices=[32,64,128],default=64)
@@ -269,6 +280,9 @@ def main():
     env['KIMI_SM80_QDQ_EPILOGUE']=a.qdq_epilogue_config
     env['KIMI_SM80_QDQ_ROUND']=a.qdq_round
     env['KIMI_SM80_MARLIN_ALIGN']='1' if a.marlin_route_align else '0'
+    env['KIMI_SM80_MARLIN_FUSED_PREP']='1' if a.marlin_fused_prep else '0'
+    if a.marlin_fused_prep:
+        env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
     env['KIMI_SM80_MARKOV_BLOCK']=str(a.markov_block)
     if (a.qdq_input_config != 'stock' or a.qdq_epilogue_config != 'stock'
             or a.qdq_round != 'stock' or a.marlin_route_align or a.markov_block != 2048):

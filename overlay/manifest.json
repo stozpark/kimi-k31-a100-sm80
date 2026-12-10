@@ -259,17 +259,17 @@
     {
       "path": "csrc/custom_all_reduce.cuh",
       "base_blob": "1a4d12ec3269f8b169aea13372f613217253de8c",
-      "origin": "SM80 TP8 custom IPC small-message geometry tuning, unchanged synchronization and math"
+      "origin": "SM80 TP8 custom IPC small-message geometry tuning, unchanged synchronization and math; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
     },
     {
       "path": "vllm/distributed/device_communicators/custom_all_reduce.py",
       "base_blob": "3c6609b4f5ac7068e62c7e84e33c5e029b48ffc4",
-      "origin": "Collective agreement for custom AR launch geometry"
+      "origin": "Collective agreement for custom AR launch geometry; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
     },
     {
       "path": "vllm/distributed/device_communicators/cuda_communicator.py",
       "base_blob": "1d938970b2a87ea47a1eaa89aea71a2cb429219b",
-      "origin": "Opt-in TP8 custom-vs-NCCL dispatch, collective startup validation"
+      "origin": "Opt-in TP8 custom-vs-NCCL dispatch, collective startup validation; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/dspark_mla.py",
@@ -315,6 +315,26 @@
       "path": "vllm/model_executor/layers/fused_moe/experts/sm80_marlin_prep.py",
       "base_blob": null,
       "origin": "Experimental SM80 disjoint-CTA fusion of unchanged input MXFP8 QDQ and stable active-route alignment; GPU compilation/parity pending"
+    },
+    {
+      "path": "csrc/custom_all_reduce.cu",
+      "base_blob": "07fca99ddd9e58874c5b26164579686dd6fbd37a",
+      "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
+    },
+    {
+      "path": "csrc/ops.h",
+      "base_blob": "912967422e623615d237f01cfcd784015705bd56",
+      "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
+    },
+    {
+      "path": "csrc/torch_bindings.cpp",
+      "base_blob": "a4e96a2b2ab5c4b468ce5b60b7827d7d6669fbfa",
+      "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/latent_moe_runner.py",
+      "base_blob": "724bfcbf44107204f4deb6c4b399506b9b31a5db",
+      "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
     }
   ]
 }

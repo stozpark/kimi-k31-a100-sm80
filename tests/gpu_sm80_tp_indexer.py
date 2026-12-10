@@ -32,7 +32,7 @@ from vllm.v1.worker.workspace import init_workspace_manager
 def run(tp, length, rows, mode, layout, repeats, ties=False,
         diagnose_order=False, exact_set=False, check_mla=False, mla_heads=12,
         aa_repeats=2, context_cap=None, page_size=64, page_stride_extra=0,
-        direct_bf16=False):
+        direct_bf16=False, require_fast_path=False):
     device = torch.device("cuda", torch.cuda.current_device())
     page, dim, heads, k = page_size, 128, 32, 2048
     cap = context_cap if context_cap is not None else length
@@ -113,15 +113,21 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
         if mode not in ("rows-guarded", "context-merge", "context-merge-fused"):
             return
         expected = ambiguous.any()
-        if mode in ("context-merge", "context-merge-fused"):
-            # A conservative certificate can also reject malformed candidates.
-            # It must never accept an ambiguous cutoff.
-            expected = expected | guard_status
-        ok = torch.tensor(int(torch.equal(guard_status, expected)), device=device)
+        # Rejecting an otherwise unique cutoff is safe, but it must not
+        # silently qualify the optimization as fast. Report separately and
+        # optionally fail the component qualification on any such event.
+        conservative = guard_status & ~expected
+        permit_conservative = (mode in ("context-merge", "context-merge-fused")
+                               and not require_fast_path)
+        match = (guard_status == expected) | (conservative & permit_conservative)
+        ok = match.to(torch.int32)
         dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+        unexpected = conservative.to(torch.int32)
+        dist.all_reduce(unexpected, op=dist.ReduceOp.MAX)
         if tp.rank_in_group == 0:
             print(dict(check=label, guarded_fallback=bool(guard_status),
-                       cutoff_ambiguous=ambiguous.tolist(), ok=bool(ok)), flush=True)
+                       cutoff_ambiguous=ambiguous.tolist(),
+                       unexpected_fallback=bool(unexpected), ok=bool(ok)), flush=True)
         if not bool(ok):
             raise AssertionError(f"{label}: fallback certificate mismatch; DO NOT DEPLOY")
 
@@ -402,9 +408,12 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
         return worst.item()
 
     t0, t1 = timed(stock), timed(candidate)
+    guarded = mode in ("rows-guarded", "context-merge", "context-merge-fused")
+    timed_fallback = bool(guard_status) if guarded else None
     if tp.rank_in_group == 0:
         print(dict(mode=mode, length=length, context_cap=cap, rows=rows, layout=layout,
                    diagnostic_only=diagnose_order, order_failures=order_failures,
+                   timed_stock_fallback=timed_fallback,
                    stock_us=t0, candidate_us=t1, speedup=t0/t1,
                    projected_cycle_delta_ms=24*(t0-t1)/1000), flush=True)
     return order_failures
@@ -423,6 +432,8 @@ def main():
                    help="measure order-only failures; always exit nonzero, never qualify")
     p.add_argument("--exact-set", action="store_true",
                    help="explicit exact-set component policy; never final deployment approval")
+    p.add_argument("--require-fast-path", action="store_true",
+                   help="reject unexpected stock fallback on uniquely ranked synthetic inputs")
     p.add_argument("--check-mla", action="store_true", help="synthetic downstream sparse MLA check")
     p.add_argument("--mla-heads", type=int, default=12)
     p.add_argument("--direct-bf16", action="store_true",
@@ -466,7 +477,7 @@ def main():
                                       check_mla=a.check_mla, mla_heads=a.mla_heads,
                                       aa_repeats=a.aa_repeats, context_cap=a.context_cap,
                                       page_size=a.page_size, page_stride_extra=a.page_stride_extra,
-                                      direct_bf16=a.direct_bf16)
+                                      direct_bf16=a.direct_bf16, require_fast_path=a.require_fast_path)
                         failures.extend(run(tp,length,rows,a.mode,layout,a.repeats,**kwargs))
                         if a.ties:
                             failures.extend(run(tp,length,rows,a.mode,layout,a.repeats,

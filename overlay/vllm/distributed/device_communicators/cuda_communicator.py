@@ -209,6 +209,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
 
         self._sm80_tp_ar = "auto"
+        self._sm80_latent_ar_norm = False
         if unique_name.split(":")[0] == "tp" and self.world_size > 1:
             mode = os.environ.get("KIMI_SM80_TP_AR", "auto")
             # Compare policies across ranks even when one rank uses auto.
@@ -220,12 +221,25 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 supported = (supported and self.ca_comm is not None
                              and not self.ca_comm.disabled
                              and self.ca_comm.fully_connected)
+            fused_norm = os.environ.get("KIMI_SM80_LATENT_AR_NORM","0") == "1"
+            # Match the control's actual rank accumulation and CUDA RMSNorm.
+            # Reject incompatible startup configuration collectively rather
+            # than allowing ranks to diverge into different collectives.
+            cfg = get_current_vllm_config_or_none()
+            norm_priority = tuple(cfg.kernel_config.ir_op_priority.rms_norm) if cfg else ()
+            if fused_norm:
+                supported = (supported and mode == "custom"
+                             and os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO") == "1stage"
+                             and bool(norm_priority) and norm_priority[0] == "vllm_c"
+                             and hasattr(torch.ops._C_custom_ar, "all_reduce_rmsnorm_sm80"))
+            norm_contract = norm_priority if fused_norm else ()
             choices = [None] * self.world_size
             torch.distributed.all_gather_object(
-                choices, (mode, supported), group=self.cpu_group)
-            if any(choice != (mode, True) for choice in choices):
+                choices, (mode, fused_norm, norm_contract, supported), group=self.cpu_group)
+            if any(choice != (mode, fused_norm, norm_contract, True) for choice in choices):
                 raise RuntimeError("SM80 TP AR policy/topology inconsistent or unsupported")
             self._sm80_tp_ar = mode
+            self._sm80_latent_ar_norm = fused_norm
             if mode != "auto":
                 logger.info("SM80 TP all-reduce policy: %s", mode)
         if self.world_size > 1:

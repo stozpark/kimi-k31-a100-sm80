@@ -7,6 +7,7 @@ import pathlib
 import shlex
 import shutil
 import exact_decode_policy
+import latent_ar_policy
 
 LAYOUTS = {"3n-tp8-pp3": (3, 8, 3), "4n-tp8-pp4": (4, 8, 4),
            "4n-tp16-pp2": (4, 16, 2), "3n-tp24-pp1": (3, 24, 1),
@@ -15,6 +16,7 @@ LAYOUTS = {"3n-tp8-pp3": (3, 8, 3), "4n-tp8-pp4": (4, 8, 4),
 def command(a):
     nodes, tp, pp = LAYOUTS[a.layout]
     exact_decode_policy.validate(a, tp, pp)
+    latent_ar_policy.validate(a, tp, pp)
     if not 0 <= a.rank < nodes:
         raise ValueError("rank must be in [0, nodes)")
     if a.spec and tp not in (8, 16):
@@ -197,6 +199,8 @@ def parser():
     p.add_argument("--ar-threads",type=int,choices=[128,256,512])
     p.add_argument("--ar-blocks",type=int,choices=[8,16,24,36])
     p.add_argument("--ar-algo",choices=["auto","1stage","2stage"],default="auto")
+    p.add_argument("--latent-ar-norm", action="store_true",
+                   help="experimental one-stage TP8 AR + vllm_c latent RMSNorm")
     p.add_argument("--mqa-ctas-per-sm", type=int, choices=[2,4,6,8,12,16], default=8)
     p.add_argument("--fusion-plan",help="JSON plan from select_dual_fusion; same path on every rank")
     p.add_argument("--moe-mma", action="store_true", help="experimental grouped BF16 Tensor Core MXFP4 MoE")
@@ -294,6 +298,7 @@ def main():
     env['KIMI_SM80_KDA_V_TILE']=str(a.kda_v_tile)
     env['KIMI_SM80_KDA_PREP']=a.kda_prep
     exact_decode_policy.apply_env(a, env)
+    latent_ar_policy.apply_env(a, env)
     env.pop('KIMI_SM80_FUSION_PLAN',None)
     if a.fusion_plan:
         plan=pathlib.Path(a.fusion_plan).resolve()

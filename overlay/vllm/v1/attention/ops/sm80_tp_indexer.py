@@ -51,7 +51,7 @@ def validate_startup(config) -> None:
     if mode == "off":
         return
     pc = config.parallel_config
-    if (mode not in ("rows", "rows-compact", "rows-guarded", "context", "context-merge") or pair != "0"
+    if (mode not in ("rows", "rows-compact", "rows-guarded", "context", "context-merge", "context-merge-fused") or pair != "0"
             or not current_platform.is_cuda()
             or not current_platform.is_device_capability(80)
             or tp.world_size != 8
@@ -151,7 +151,7 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
     batch, next_n = q.shape[:2]
     rows = batch * next_n
     k = out.shape[1]
-    if (mode not in ("rows", "rows-compact", "rows-guarded", "context", "context-merge")
+    if (mode not in ("rows", "rows-compact", "rows-guarded", "context", "context-merge", "context-merge-fused")
             or tp.world_size != 8 or not 1 <= rows <= 8
             or k != 2048 or out.shape[0] != rows
             or q.dtype != torch.float8_e4m3fn
@@ -204,14 +204,15 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
         fallback = torch.empty((rows, k), dtype=torch.int32, device=q.device)
         topk(matrix, fallback_lens, next_n, fallback, k, max_seq_len)
         out.copy_(torch.where(use_stock, fallback, gathered[:, :k]))
-    elif mode == "context-merge":
+    elif mode in ("context-merge", "context-merge-fused"):
         # Correctness-first prototype. Never change the model's FP32 scores
         # or the stock selection operator when the true cutoff is ambiguous.
         # All TP ranks must hold replicated indexer Q/K/weights/metadata;
         # this cannot be established by a synthetic component test alone.
-        from vllm.v1.attention.ops.sm80_context_merge import (
-            pack_indices, merge_packets, local_certificate, needs_stock,
-        )
+        if mode == "context-merge-fused":
+            from vllm.v1.attention.ops import sm80_context_merge_fused as merge
+        else:
+            from vllm.v1.attention.ops import sm80_context_merge as merge
         from vllm.v1.attention.ops.mqa_logits_triton import fp8_paged_mqa_logits_triton
 
         width = shard_width(max_len, cache.shape[1], tp.world_size)
@@ -226,12 +227,12 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
         # Native persistent selector with a per-row effective local length.
         # Never read unwritten padded score columns as live candidates.
         topk(local, local_ends, 1, local_ids, k, width)
-        packet = pack_indices(local, ends, start, local_ids)
+        packet = merge.pack_indices(local, ends, start, local_ids)
         packets = tp.all_gather(packet, dim=0)
-        selected, pivot, bad = merge_packets(packets, ends, tp.world_size, k)
-        counts = local_certificate(local, ends, start, pivot, selected, bad)
+        selected, pivot, bad = merge.merge_packets(packets, ends, tp.world_size, k)
+        counts = merge.local_certificate(local, ends, start, pivot, selected, bad)
         counts = tp.all_gather(counts, dim=0)
-        use_stock = needs_stock(counts, ends, tp.world_size, k, bad)
+        use_stock = merge.needs_stock(counts, ends, tp.world_size, k, bad)
         if guard_status is not None:
             guard_status.copy_(use_stock)
 

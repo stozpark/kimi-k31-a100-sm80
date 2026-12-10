@@ -190,6 +190,25 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             launch.command(self.args("4n-tp16-pp2",["--tp-ar","custom"]))
 
+    def test_marlin_fused_prep_guard(self):
+        self.assertFalse(self.args().marlin_fused_prep)
+        flags = ["--text-only", "--marlin-route-align", "--marlin-fused-prep",
+                 "--draft", "/draft",
+                 *target_profiles.profile_args("spec4-marlin-qdq", 1)]
+        for layout in ("3n-tp8-pp3", "4n-tp8-pp4"):
+            launch.command(self.args(layout, flags))
+        for incompatible in (
+            ["--ep"], ["--qdq-input-config", "1,128,1"],
+            ["--qdq-round", "input"], ["--tp-indexer-shard", "context-merge-fused"],
+            ["--fusion-plan", "old.json"], ["--seqs", "2"], ["--graph", "eager"],
+        ):
+            with self.subTest(incompatible=incompatible), self.assertRaises(ValueError):
+                launch.command(self.args(extra=[*flags, *incompatible]))
+        with self.assertRaises(ValueError):
+            launch.command(self.args("4n-tp16-pp2", flags))
+        with self.assertRaises(ValueError):
+            launch.command(self.args(extra=["--marlin-fused-prep"]))
+
     def test_marlin_qdq_matched_profiles(self):
         self.assertEqual(target_profiles.DEFAULT, "spec4-marlin-qdq")
         for width in range(1,8):

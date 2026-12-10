@@ -294,12 +294,17 @@
     {
       "path": "vllm/v1/attention/ops/sm80_tp_indexer.py",
       "base_blob": null,
-      "origin": "Local opt-in SM80 TP8 DSA workload partition; unchanged FP8 scoring and stock top-k; unvalidated GPU candidate; direct-write rows and separately guarded compact one-row selector; guarded rows require unique cutoff or original stock fallback"
+      "origin": "Local opt-in SM80 TP8 DSA workload partition; unchanged FP8 scoring and stock top-k; unvalidated GPU candidate; direct-write rows and separately guarded compact one-row selector; guarded rows require unique cutoff or original stock fallback; opt-in certified context candidate merge with rank-local stock fallback"
     },
     {
       "path": "vllm/v1/attention/ops/sm80_indexer_guard.py",
       "base_blob": null,
       "origin": "Local opt-in graph-safe unique exact top-k certificate and fallback; no change to stock tie semantics"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_context_merge.py",
+      "base_blob": null,
+      "origin": "Local exact FP32 candidate exchange and stable merge; all-live cutoff and selected-ID certificate; GPU qualification pending"
     }
   ]
 }

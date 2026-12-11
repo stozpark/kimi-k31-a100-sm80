@@ -476,3 +476,64 @@ absence of failures without coverage is not qualification. Audit timings
 are not production timings. Do not deploy without passing both synthetic
 GPU gates and real-model audit followed by full-model end-to-end A/B
 quality and performance tests.
+
+### Prefill query-row sharding (2026-12-11)
+
+Independent, default-off options: `--prefill-shard shadow` (requires
+`--graph eager`) and `--prefill-shard guarded`. This is NOT a change to
+decode sharding. The new path runs only in the existing SM80 FP32
+Triton scorer branch, for pure eager prefill, replicated FP8 keys,
+C1 TP8 PP3/4, PCP=DCP=1, no EP or candidate filtering, supported
+query/output shapes and prefill selector. Unsupported windows remain
+on the original path.
+
+For each eligible dense-logits window, partition complete query rows
+among the eight node-local TP ranks. Each owner evaluates the full
+original causal key range, with the existing FP8/BF16/FP32 scorer and
+native prefill Top-2048 selector. Gather only int32 IDs and one guard
+flag per row (plus three padding words). No new quantization or
+candidate pruning. Partitioning changes launch geometry, not the
+per-tile score expression.
+
+The batched certificate checks the selected IDs, original FP32 cutoff,
+all live scores, NaNs and exact boundary uniqueness using IEEE bit
+ordering. Any rejected row forces rank-local stock recomputation of
+the entire original window on all ranks. This deliberately conservative
+fallback can erase speed gains if ties are frequent. The eager guard
+uses a host synchronization per window. Existing causal metadata and
+replicated Q/K/weights/score semantics are necessary assumptions.
+
+Shadow computes actual owner and full rank-local stock scores, compares
+all live score bytes across ranks and owner versus stock, independently
+checks selected sets and tie protection, and returns ONLY the original
+stock indices on success. An audit mismatch raises rather than silently
+accepting candidate output. Only observed eligible windows are audited;
+absence of an audit failure without coverage is not qualification.
+
+CPU control-flow tests ran 8/8 on PyTorch 2.10.0+cpu. Source and test
+Git blobs match the executed copies:
+3b3d777e0d3939cc19a849a2aa4defb6ea426fe9 and
+c8e5de88d98df29c5cad51543b324d44a5daa7bb.
+Scorer, Triton certificate and collectives were mocked; no GPU
+execution, model parity or actual speedup is claimed.
+
+Qualification on one TP8 A100 node in the patched runtime:
+
+```sh
+python -m unittest discover -s tests -p test_sm80_prefill_shard.py -v
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_prefill_shard.py \
+  --rows 32 33 128 --widths 32768 262144 --shadow --ties
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_prefill_shard.py \
+  --rows 32 128 --widths 1048576 --shadow --ties
+```
+
+Then run real-model long-prompt shadow qualification on the same
+checkpoint and serving parameters, with `--prefill-shard shadow
+--graph eager`, before considering guarded mode. Compare baseline and
+guarded with identical prompts, full model logits, sparse-MLA outputs,
+greedy tokens and KDA/cache state, followed by end-to-end TTFT and
+prefill throughput. Record window coverage and fallback rate; short
+or mixed windows may intentionally bypass the path. Numerical
+roundoff/order policy must be set before examining results. The
+profiling reserve is conservative and may reduce available KV capacity;
+recheck 1M startup and memory budgets. Keep stable launch unchanged.

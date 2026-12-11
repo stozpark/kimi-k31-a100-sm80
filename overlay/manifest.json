@@ -325,6 +325,16 @@
       "path": "vllm/v1/attention/ops/sm80_context_plan.py",
       "base_blob": null,
       "origin": "Local SM80 dynamic length plan with original page-table offset, fixed graph shapes; GPU qualification pending"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_prefill_shard.py",
+      "base_blob": null,
+      "origin": "Local opt-in replicated-key prefill row sharding and batched exact cutoff guard; GPU qualification pending"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_prefill_shard_kernels.py",
+      "base_blob": null,
+      "origin": "Local opt-in replicated-key prefill row sharding and batched exact cutoff guard; GPU qualification pending"
     }
   ]
 }

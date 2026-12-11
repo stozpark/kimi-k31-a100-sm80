@@ -64,10 +64,11 @@ def validate_startup(config) -> None:
             ("KIMI_SM80_PP_PACK_SAMPLED","0"), ("KIMI_SM80_PP_FUSED_PACK","0"),
             ("KIMI_SM80_PP_LAYER_PROFILE","off"),
             ("KIMI_SM80_C1_INDEXER_WORKSPACE","0"), ("KIMI_SM80_MEMORY_REPORT","0"),
+            ("KIMI_SM80_KDA_PREFILL_PLAN","off"),
         ))
         specs = [None]*world.world_size
         dist.all_gather_object(specs, pp_flags, group=world.cpu_group)
-        if any(x[0] != "off" or x[4] != "off" or x[5] != "0" or x[6] != "0" for x in specs) and any(x != specs[0] for x in specs):
+        if any(x[0] != "off" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "off" for x in specs) and any(x != specs[0] for x in specs):
             raise RuntimeError("static PP, layer profile or memory configuration differs across world ranks")
     if tp.world_size > 1:
         flags = [None] * tp.world_size
@@ -108,6 +109,21 @@ def validate_startup(config) -> None:
     if prefill not in ("off", "shadow", "guarded", "shadow-rows", "guarded-rows"):
         raise RuntimeError("invalid KIMI_SM80_PREFILL_SHARD")
     pc = config.parallel_config
+    kda_plan = os.environ.get("KIMI_SM80_KDA_PREFILL_PLAN","off")
+    if kda_plan not in ("off","metadata","metadata-store"):
+        raise RuntimeError("invalid KDA prefill plan mode")
+    if kda_plan != "off":
+        from vllm.v1.worker.sm80_memory import c1_config
+        if (not current_platform.is_cuda() or not current_platform.is_device_capability(80)
+                or not c1_config(config) or not config.model_config.enforce_eager
+                or getattr(config.model_config.hf_config,"model_type",None) != "kimi_k3"
+                or config.model_config.hf_text_config.num_hidden_layers != 93
+                or prefill != "off" or local_pair != "off" or paged_prefill != "off"
+                or os.environ.get("KIMI_SM80_STATIC_PP","off") != "off"
+                or os.environ.get("VLLM_ENABLE_STARTUP_PLAN","0") != "0"):
+            raise RuntimeError("KDA prefill plan requires isolated eager Kimi C1 TP8 PP3/4")
+        if not all(in_the_same_node_as(tp.cpu_group,source_rank=0)):
+            raise RuntimeError("KDA prefill plan requires node-local TP8")
     tight = os.environ.get("KIMI_SM80_C1_INDEXER_WORKSPACE", "0")
     memory_report = os.environ.get("KIMI_SM80_MEMORY_REPORT", "0")
     if tight not in ("0","1") or memory_report not in ("0","1"):

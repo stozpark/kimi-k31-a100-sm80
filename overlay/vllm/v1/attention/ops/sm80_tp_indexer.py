@@ -60,11 +60,12 @@ def validate_startup(config) -> None:
             ("KIMI_SM80_STATIC_PP","off"), ("KIMI_SM80_STATIC_PP_ROWS","8"),
             ("KIMI_SM80_PP_PACK_SAMPLED","0"), ("KIMI_SM80_PP_FUSED_PACK","0"),
             ("KIMI_SM80_PP_LAYER_PROFILE","off"),
+            ("KIMI_SM80_C1_INDEXER_WORKSPACE","0"), ("KIMI_SM80_MEMORY_REPORT","0"),
         ))
         specs = [None]*world.world_size
         dist.all_gather_object(specs, pp_flags, group=world.cpu_group)
-        if any(x[0] != "off" or x[4] != "off" for x in specs) and any(x != specs[0] for x in specs):
-            raise RuntimeError("static PP or layer profile configuration differs across world ranks")
+        if any(x[0] != "off" or x[4] != "off" or x[5] != "0" or x[6] != "0" for x in specs) and any(x != specs[0] for x in specs):
+            raise RuntimeError("static PP, layer profile or memory configuration differs across world ranks")
     if tp.world_size > 1:
         flags = [None] * tp.world_size
         dist.all_gather_object(flags, (mode, pair, direct, audit, prefill, prefill_codec, prefill_reuse, score_block, fused_score, paged_prefill, long_context_only, audit_scope, profile_mode), group=tp.cpu_group)
@@ -99,6 +100,20 @@ def validate_startup(config) -> None:
     if prefill not in ("off", "shadow", "guarded", "shadow-rows", "guarded-rows"):
         raise RuntimeError("invalid KIMI_SM80_PREFILL_SHARD")
     pc = config.parallel_config
+    tight = os.environ.get("KIMI_SM80_C1_INDEXER_WORKSPACE", "0")
+    memory_report = os.environ.get("KIMI_SM80_MEMORY_REPORT", "0")
+    if tight not in ("0","1") or memory_report not in ("0","1"):
+        raise RuntimeError("invalid SM80 memory flags")
+    if tight == "1" or memory_report == "1":
+        from vllm.v1.worker.sm80_memory import c1_config
+        if (not current_platform.is_cuda() or not current_platform.is_device_capability(80)
+                or not c1_config(config)
+                or getattr(config.model_config.hf_config, "model_type", None) != "kimi_k3"
+                or config.model_config.hf_text_config.num_hidden_layers != 93
+                or os.environ.get("VLLM_ENABLE_STARTUP_PLAN", "0") != "0"):
+            raise RuntimeError("SM80 memory experiment requires Kimi K3 C1 TP8 PP3/4 and fresh profiling")
+        if not all(in_the_same_node_as(tp.cpu_group, source_rank=0)):
+            raise RuntimeError("SM80 memory experiment requires node-local TP8")
     if profile_mode != "off":
         if (not current_platform.is_cuda() or not current_platform.is_device_capability(80)
                 or not config.model_config.enforce_eager or tp.world_size != 8

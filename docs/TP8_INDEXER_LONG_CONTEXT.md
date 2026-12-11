@@ -357,3 +357,64 @@ conservative fallback on unique synthetic rows; timing reports
 native1d/native2d/flat, changed pages and real-model replicated inputs
 before full-model A/B. Keep the reported PP4/TP8 stable configuration and
 original precision; only enable the new flag after gates and net gain.
+
+### Live-length balanced context merge (2026-12-11)
+
+New opt-in mode: `--tp-indexer-shard context-merge-balanced`. The prior
+fixed partition uses the configured context cap, not the live length. With
+a 1M cap and 32K live context, only the first rank scores live keys.
+The balanced mode computes the maximum effective causal length on-device,
+then rounds ceil(length / TP) up to lcm(page_size, 64). Every rank receives
+a contiguous, non-overlapping page/tile-aligned interval. Causal lengths
+are clipped independently per verification row. Local page IDs come from
+the original logical table, including invalid and permuted entries.
+The existing FP32 scorer operates on the local table and 2D effective
+lengths; the existing fused merge receives global token IDs and original
+score bits. The independent certificate translates selected IDs back to
+local coordinates and restores global row lengths before consensus.
+Any rejected certificate uses the original rank-local stock path.
+
+Buffer sizes remain fixed at configured capacity. No host length reads,
+new quantization, score-formula change, candidate-budget change, or KV
+cache partition is introduced. This does not reduce the provisioned KV
+or scratch capacity, and it adds page-table gather/ID translation kernels.
+No actual speedup or GPU compilation is claimed. Rank-identical Q/K,
+weights and logical metadata/score semantics remain necessary.
+
+For page size 64, TP8, 1M cap, maximum live row:
+| Live context | Fixed largest shard | Balanced largest shard |
+|---|---:|---:|
+| 32,768 | 32,768 | 4,096 |
+| 262,144 | 131,072 | 32,768 |
+| 1,048,576 | 131,072 | 131,072 |
+
+These are token counts, not measured latency. On a 1M cap, candidate
+exchange and fallback launch geometry remain the same as fused mode.
+
+CPU partition helper and six contract tests were executed with
+PyTorch 2.10.0+cpu, all six passed. GitHub source/test blobs match the
+executed copies (044cf36ed265cd906577ebd2513503bbcb8f4e23 and
+43bc126830ecbc222c5d428d4eacd897c54ef8fb respectively).
+Tests cover multiple page sizes, permuted/strided page tables,
+zero lengths, padding, ID/score-bit preservation, and 32K-to-1M growth.
+This is not a GPU or full-model test.
+
+Run in the patched runtime on one 8x A100 node:
+
+```sh
+python -m unittest discover -s tests -p 'test_sm80_context_balance.py' -v
+python tests/gpu_sm80_context_merge_fused.py
+for mode in context-merge-fused context-merge-balanced; do
+  torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_tp_indexer.py \
+    --mode "$mode" --lengths 32768 262144 1048576 --context-cap 1048576 \
+    --rows 5 --layouts native1d native2d flat \
+    --exact-set --check-mla --require-fast-path
+done
+```
+
+The balanced GPU score oracle independently checks full live coverage and
+every gathered local score against each rank's own full stock scorer,
+including changed metadata and growth. Run rows 1/3/4 separately as well.
+Synthetic TP8 success does not establish checkpoint-level equivalence.
+Do not enable on production unless GPU gates, real-model equivalence,
+and end-to-end net throughput gains pass. Keep stable launch unchanged.

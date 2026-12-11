@@ -45,11 +45,12 @@ def validate_startup(config) -> None:
     prefill = os.environ.get("KIMI_SM80_PREFILL_SHARD", "off")
     prefill_codec = os.environ.get("KIMI_SM80_PREFILL_DIRECT_BF16", "0")
     prefill_reuse = os.environ.get("KIMI_SM80_PREFILL_KEY_REUSE", "0")
+    score_block = os.environ.get("KIMI_SM80_PREFILL_SCORE_BLOCK", "0")
     tp = get_tp_group()
     if tp.world_size > 1:
         flags = [None] * tp.world_size
-        dist.all_gather_object(flags, (mode, pair, direct, audit, prefill, prefill_codec, prefill_reuse), group=tp.cpu_group)
-        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" or x[4] != "off" or x[5] != "0" or x[6] != "0" for x in flags):
+        dist.all_gather_object(flags, (mode, pair, direct, audit, prefill, prefill_codec, prefill_reuse, score_block), group=tp.cpu_group)
+        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "0" for x in flags):
             if any(x != flags[0] for x in flags):
                 raise RuntimeError("TP indexer mode/pair/codec/audit/prefill differs across TP ranks")
     if audit not in ("0", "1"):
@@ -62,6 +63,9 @@ def validate_startup(config) -> None:
         raise RuntimeError("invalid prefill direct BF16 configuration")
     if prefill_reuse not in ("0", "1") or (prefill_reuse == "1" and prefill == "off"):
         raise RuntimeError("invalid prefill key reuse configuration")
+    if (score_block not in ("0", "8192", "16384", "32768", "65536", "131072")
+            or (score_block != "0" and prefill not in ("shadow-rows", "guarded-rows"))):
+        raise RuntimeError("invalid streaming prefill block configuration")
     if prefill not in ("off", "shadow", "guarded", "shadow-rows", "guarded-rows"):
         raise RuntimeError("invalid KIMI_SM80_PREFILL_SHARD")
     pc = config.parallel_config

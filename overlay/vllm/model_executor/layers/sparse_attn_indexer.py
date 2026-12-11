@@ -4,6 +4,7 @@
 
 import math
 import os
+from contextlib import nullcontext
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -1167,6 +1168,8 @@ def sparse_attn_indexer(
                                 long_context_only=os.environ.get("KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY", "0") == "1",
                                 audit_scope=parse_scope(os.environ.get("KIMI_SM80_PREFILL_AUDIT_SCOPE", "off")),
                                 window_stats=outcome,
+                                dynamic_certificate=os.environ.get("KIMI_SM80_PREFILL_DYNAMIC_CERTIFICATE", "0") == "1",
+                                trace=os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0") == "1",
                             ):
                                 if profile_active:
                                     record_window(k_cache_prefix, rows.stop-rows.start, chunk.max_seqlen_k,
@@ -1177,14 +1180,19 @@ def sparse_attn_indexer(
                         if profile_active:
                             record_window(k_cache_prefix, rows.stop-rows.start, chunk.max_seqlen_k,
                                           cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
-                        logits = fp8_mqa_logits_triton(
-                            q_slice_cast[rows],
-                            (k_quant_cast, k_scale_cast),
-                            prefill_weights[tokens],
-                            cu_seqlen_ks[rows],
-                            cu_seqlen_ke[rows],
-                            chunk.max_seqlen_k,
-                        )
+                        trace_prefill = (os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0") == "1"
+                                         and not has_decode
+                                         and forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE)
+                        with (torch.cuda.nvtx.range("SM80_PREFILL/stock_score")
+                              if trace_prefill else nullcontext()):
+                            logits = fp8_mqa_logits_triton(
+                                q_slice_cast[rows],
+                                (k_quant_cast, k_scale_cast),
+                                prefill_weights[tokens],
+                                cu_seqlen_ks[rows],
+                                cu_seqlen_ke[rows],
+                                chunk.max_seqlen_k,
+                            )
                     else:
                         q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
                             q_slice_cast[rows],

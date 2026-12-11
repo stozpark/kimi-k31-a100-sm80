@@ -418,3 +418,61 @@ including changed metadata and growth. Run rows 1/3/4 separately as well.
 Synthetic TP8 success does not establish checkpoint-level equivalence.
 Do not enable on production unless GPU gates, real-model equivalence,
 and end-to-end net throughput gains pass. Keep stable launch unchanged.
+
+### Offset-based balanced context merge (2026-12-11)
+
+New experimental, default-off mode:
+`--tp-indexer-shard context-merge-balanced-offset`.
+
+The previous balanced path materializes a sliced page table and translates
+candidate IDs with separate PyTorch operations. The offset path replaces
+these with one Triton planning launch and direct logical addressing.
+It computes global causal lengths, rank start and local effective lengths
+on-device. The scorer reads the original block table at
+`logical_page = start // page_size + local_position // page_size`;
+the intra-page offset is unchanged since start is page-aligned.
+FP8 decode, BF16 dot inputs, FP32 dot/reduction/scale arithmetic, invalid
+physical page masking and output precision are unchanged. Existing
+unpaired scorer calls without an offset retain the static specialization.
+
+Candidate pack and certificate scan read the device offset and effective
+local lengths directly. Their payload contains the same global token IDs
+and original FP32 bits; the certificate retains global lengths.
+The same exact cutoff, selected-ID validation and rank-local stock fallback
+are used. No new quantization or candidate pruning is introduced.
+The static score width and full fallback allocation remain; no KV capacity
+or end-to-end throughput gain is claimed.
+
+The CPU arithmetic contract ran 5/5 tests successfully. The executed
+test file has Git blob SHA fa9ebb130ac032a93c7984e7e7c7515bc1e39e16,
+identical to the committed file. These are reference-arithmetic tests,
+not execution of the new Triton code. There is no CUDA/Triton execution
+environment in this development session.
+
+Qualification, in the patched SM80 runtime:
+
+```sh
+python -m unittest discover -s tests -p 'test_sm80_context_offset_contract.py' -v
+python tests/gpu_sm80_context_offset.py
+for mode in context-merge-balanced context-merge-balanced-offset; do
+  torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_tp_indexer.py \
+    --mode "$mode" --lengths 32768 262144 1048576 --context-cap 1048576 \
+    --rows 5 --layouts native1d native2d flat \
+    --exact-set --check-mla --require-fast-path
+done
+```
+
+The single-GPU test compares the actual old and new score/pack/certificate
+kernels, including strided page tables, packed page stride, invalid request
+indices and graph replays across changing lengths and page IDs. These GPU
+tests are implemented but have not run here.
+
+Use the same checkpoint and stable serving parameters for the real-model
+shadow run, adding `--tp-indexer-shard context-merge-balanced-offset
+--tp-indexer-audit --graph eager`. Audit returns stock indices on successful
+observations. Only supported decode calls reach this audit, so inspect
+coverage of actual layers, row counts, context lengths and tie cases;
+absence of failures without coverage is not qualification. Audit timings
+are not production timings. Do not deploy without passing both synthetic
+GPU gates and real-model audit followed by full-model end-to-end A/B
+quality and performance tests.

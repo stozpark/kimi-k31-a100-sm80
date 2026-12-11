@@ -84,7 +84,7 @@ def command(a):
             or a.seqs != 1 or not a.spec or not a.text_only or a.ep
             or a.mqa_pair or a.pp_static != "off"):
         raise ValueError("TP indexer sharding requires C1 TP8 PP3/4 text DSpark, no EP/pair/static PP")
-    if a.tp_indexer_audit and (a.graph != "eager" or a.tp_indexer_shard not in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced")):
+    if a.tp_indexer_audit and (a.graph != "eager" or a.tp_indexer_shard not in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset")):
         raise ValueError("TP indexer audit requires eager execution and a guarded sharding mode")
     if a.mqa_direct_bf16 and (a.mqa_pair or a.tp_indexer_shard not in ("off", "rows-guarded")):
         raise ValueError("direct BF16 codec requires unpaired stock or guarded rows")
@@ -180,7 +180,7 @@ def parser():
     p.add_argument("--nsys-delay", type=int, default=8, help="skip worker steps before capture")
     p.add_argument("--nsys-steps", type=int, default=20, help="maximum captured worker steps")
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
-    p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused","context-merge-balanced"], default="off",
+    p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused","context-merge-balanced", "context-merge-balanced-offset"], default="off",
                    help="experimental DSA decode: guarded rows/context-merge preserve stock on ambiguous boundaries")
     p.add_argument("--tp-indexer-audit", action="store_true", help="eager-only shadow audit; return stock indices, not candidate")
     p.add_argument("--mqa-direct-bf16", action="store_true",

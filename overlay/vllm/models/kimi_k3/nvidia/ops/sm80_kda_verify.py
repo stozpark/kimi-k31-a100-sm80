@@ -171,7 +171,7 @@ def _recur(P,Beta,State,CU,IDX,ACC,Out,
            T,H:tl.constexpr,W:tl.constexpr,
            CS:tl.constexpr,SS:tl.constexpr,IS:tl.constexpr,AS:tl.constexpr,
            ST:tl.constexpr,OS:tl.constexpr,D:tl.constexpr,BV:tl.constexpr,
-           NR:tl.constexpr):
+           NR:tl.constexpr, STATE_LOAD:tl.constexpr, STATE_STORE:tl.constexpr):
     r=tl.program_id(0)
     h=tl.program_id(1)
     v=tl.program_id(2)*BV+tl.arange(0,BV)
@@ -191,7 +191,8 @@ def _recur(P,Beta,State,CU,IDX,ACC,Out,
                 tl.store(Out+(bos+t)*OS+h*D+v,0.,v<D)
         return
     sv=h*D*D+v[:,None]*D+k[None,:]
-    state=tl.load(State+initial*ST+sv,v[:,None]<D,other=0.).to(tl.float32)
+    state=tl.load(State+initial*ST+sv,v[:,None]<D,other=0.,
+                  cache_modifier=STATE_LOAD).to(tl.float32)
     # Each V tile owns every element it writes for this head. Keep FP32
     # state in registers across candidate tokens, as in stock recurrence.
     for t in range(length):
@@ -208,12 +209,13 @@ def _recur(P,Beta,State,CU,IDX,ACC,Out,
         tl.store(Out+(bos+t)*OS+h*D+v,y,v<D)
         final=tl.load(IDX+r*IS+t).to(tl.int64)
         if (final>0)&(final<SS):
-            tl.store(State+final*ST+sv,state,v[:,None]<D)
+            tl.store(State+final*ST+sv,state,v[:,None]<D,
+                     cache_modifier=STATE_STORE)
 
 
 def try_sm80_kda_verify(x,weight,conv,raw_g,raw_beta,a_log,dt_bias,state,
                         cu_seqlens,indices,accepted,lower_bound,out=None,
-                        *,v_tile=None,prep_mode=None):
+                        *,v_tile=None,prep_mode=None,state_cache_mode=None):
     """Return None before any mutation if unsupported. Otherwise run both
     kernels. All tensors are local rank tensors; no new collective or slot.
     """
@@ -259,6 +261,17 @@ def try_sm80_kda_verify(x,weight,conv,raw_g,raw_beta,a_log,dt_bias,state,
     if not (out.shape==(1,t,h,d) and out.device==x.device and
             out.dtype==x.dtype and out.stride()[2:]==(d,1) and out.stride(1)>=h*d):
         return None
+    # Cache hints only. Do not change state addresses, masks, dtypes or
+    # recurrence order. Keep all candidate slots for PP/spec acceptance.
+    cache_mode = (os.environ.get("KIMI_SM80_KDA_STATE_CACHE", "stock")
+                  if state_cache_mode is None else state_cache_mode)
+    cache_hints = {"stock": ("", ""), "stream-store": ("", ".cs"),
+                   "stream-rw": (".cg", ".cs")}
+    if cache_mode not in cache_hints:
+        raise ValueError("invalid KIMI_SM80_KDA_STATE_CACHE")
+    state_load, state_store = cache_hints[cache_mode]
+    if cache_mode != "stock" and os.environ.get("KIMI_SM80_FUSION_PLAN"):
+        raise RuntimeError("experimental KDA state cache hints require a separate ablation")
     if v_tile is None and prep_mode is None:
         from vllm.models.kimi_k3.nvidia.ops.sm80_fusion_plan import active_plan, kda_config
         plan=active_plan(x.device)
@@ -270,7 +283,7 @@ def try_sm80_kda_verify(x,weight,conv,raw_g,raw_beta,a_log,dt_bias,state,
     bv=int(os.environ.get("KIMI_SM80_KDA_V_TILE","8")) if v_tile is None else int(v_tile)
     if bv not in (4,8,16,32):
         raise ValueError("invalid KIMI_SM80_KDA_V_TILE")
-    logger.info_once("SM80 fused KDA speculative verification selected.")
+    logger.info_once("SM80 fused KDA speculative verification selected (state cache=%s).", cache_mode)
     p=torch.empty((t,h,4,d),dtype=torch.float32,device=x.device)
     b=torch.empty((t,h),dtype=torch.float32,device=x.device)
     mode=prep_mode or os.environ.get("KIMI_SM80_KDA_PREP","vector")
@@ -288,5 +301,5 @@ def try_sm80_kda_verify(x,weight,conv,raw_g,raw_beta,a_log,dt_bias,state,
     _recur[(nr,h,triton.cdiv(d,bv))](p,b,state,cu_seqlens,indices,accepted,
         out,t,h,w,conv.shape[0],state.shape[0],indices.stride(0),
         accepted.stride(0),state.stride(0),out.stride(1),d,bv,nr,
-        num_warps=1 if bv<=8 else 2 if bv==16 else 4,num_stages=1)
+        state_load,state_store,num_warps=1 if bv<=8 else 2 if bv==16 else 4,num_stages=1)
     return out

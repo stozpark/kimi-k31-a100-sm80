@@ -231,6 +231,7 @@ def fused_marlin_moe(
     output: torch.Tensor | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
     mul_topk_weights_in_gemm2: bool = True,
+    prealigned: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """This function computes a Mixture of Experts (MoE) layer using two sets of
     weights, w1 and w2, and top-k gating mechanism.
@@ -272,6 +273,7 @@ def fused_marlin_moe(
         activation_config (ApplyMoEActivationConfig|None): Extra
             configuration forwarded to the activation.
         mul_topk_weights_in_gemm2 (bool): Apply top-k weights in GEMM2.
+        prealigned: Internal opt-in SM80 producer's route metadata, or None.
 
     Returns:
         torch.Tensor: The output tensor after applying the MoE layer.
@@ -319,8 +321,12 @@ def fused_marlin_moe(
         if M * topk / E / block_size_m < 0.9:
             break
 
-    aligned = None
-    if (quant_type == scalar_types.float4_e2m1f
+    aligned = prealigned
+    if aligned is not None:
+        # The fused preparer is a narrow TP-only producer of this layout.
+        assert block_size_m == 8 and expert_map is None and global_num_experts == E
+        assert quant_type == scalar_types.float4_e2m1f and activation == MoEActivation.SITU
+    if (aligned is None and quant_type == scalar_types.float4_e2m1f
             and activation == MoEActivation.SITU
             and os.getenv("KIMI_SM80_MARLIN_ALIGN", "0") == "1"):
         from vllm.model_executor.layers.fused_moe.experts.sm80_marlin_align import try_align
@@ -777,9 +783,25 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
         assert self.w1_scale is not None
         assert self.w2_scale is not None
 
-        hidden_states = self._maybe_emulate_act_quant(hidden_states)
         hooked = self._uses_post_gemm2_hook(hidden_states.shape[0])
         ctx = self._lora_context
+        prealigned = None
+        if (os.environ.get("KIMI_SM80_MARLIN_FUSED_PREP", "0") == "1"
+                and self.emulate_mxfp8_activations
+                and self.quant_config.use_mxfp4_w4a16
+                and activation == MoEActivation.SITU
+                and ctx is None and not hooked and not apply_router_weight_on_input
+                and os.environ.get("KIMI_SM80_FUSED_MOE") != "1"
+                and os.environ.get("KIMI_SM80_MOE_MMA") != "1"):
+            from vllm.model_executor.layers.fused_moe.experts.sm80_marlin_prep import (
+                try_prepare,
+            )
+            prepared = try_prepare(hidden_states, topk_ids, w1.size(0),
+                                   global_num_experts, expert_map)
+            if prepared is not None:
+                hidden_states, prealigned = prepared
+        if prealigned is None:
+            hidden_states = self._maybe_emulate_act_quant(hidden_states)
         if hooked and (apply_router_weight_on_input or ctx is not None):
             raise NotImplementedError(
                 "post_gemm2_hook needs unweighted GEMM2 rows; it supports neither "
@@ -859,6 +881,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 intermediate_cache13=workspace2,
                 intermediate_cache2=workspace13,
                 mul_topk_weights_in_gemm2=not hooked,
+                prealigned=prealigned,
             )
             return
 

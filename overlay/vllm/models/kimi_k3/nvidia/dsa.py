@@ -775,6 +775,9 @@ class KimiK3DSAAttention(nn.Module):
     ) -> torch.Tensor:
         if self._packed is None:
             return self.mla_attn(positions, hidden_states)
+        if self._use_sm80_prep_overlap(hidden_states):
+            attn_out, gate = self._sm80_prep_overlap(hidden_states)
+            return self.o_proj(_gate_sigmoid_mul(attn_out, gate))[0]
         # As in the dense Kimi-K3 MLA: the output-gate GEMM overlaps the
         # attention front-end on the aux stream for small batches.
         if (
@@ -791,6 +794,80 @@ class KimiK3DSAAttention(nn.Module):
             attn_out = self._fused_attention(hidden_states)
             gate = self.g_proj(hidden_states)[0]
         return self.o_proj(_gate_sigmoid_mul(attn_out, gate))[0]
+
+    def _use_sm80_prep_overlap(self, hidden_states: torch.Tensor) -> bool:
+        if (os.environ.get("KIMI_SM80_DSA_PREP_OVERLAP", "0") != "1"
+                or not self._packed_sm80_bf16 or self._gate_events is None
+                or self.aux_stream is None
+                or not 1 <= hidden_states.shape[0] <= 8
+                or not isinstance(self.g_proj.quant_method, UnquantizedLinearMethod)
+                or self.g_proj.gather_output):
+            return False
+        from vllm import envs
+
+        if (envs.VLLM_BATCH_INVARIANT or self.dsa_indexer.use_pcp
+                or self.dsa_indexer.dcp_world_size != 1
+                or os.environ.get("KIMI_SM80_TP_INDEXER_SHARD", "off") != "off"):
+            return False
+        attn = cast(Any, self.mla_attn.mla_attn)
+        metadata = get_forward_context().attn_metadata
+        # Decode-only. Prefill and dummy paths retain the original schedule.
+        return (isinstance(metadata, dict) and attn.kv_cache.numel() > 0
+                and attn.layer_name in metadata
+                and cast(Any, metadata[attn.layer_name]).num_prefills == 0)
+
+    def _sm80_prep_overlap(self, hidden_states: torch.Tensor):
+        """Overlap only independent preparations; join BEFORE persistent Top-k.
+
+        Same packed GEMMs and BF16 norm/FP8 insertion operators. The existing
+        gate overlap is deliberately replaced, not nested: no concurrent
+        persistent selector or TP collective is launched by this branch.
+        """
+        assert self._packed is not None and self.q_lora_rank is not None
+        assert self._gate_events is not None and self.aux_stream is not None
+        indexer = self.dsa_indexer
+        attn = cast(Any, self.mla_attn.mla_attn)
+        input_weight, query_weight = self._packed
+        q_c, kv_c, k_pe, index_k, index_weights = low_latency_linear(
+            hidden_states, input_weight
+        ).split(
+            [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim,
+             indexer.index_head_dim, indexer.index_num_heads],
+            dim=-1,
+        )
+
+        def query():
+            q_norm = self.q_a_layernorm(q_c.contiguous())
+            q, index_q = low_latency_linear(q_norm, query_weight).split(
+                [self.num_local_heads * self.qk_head_dim,
+                 indexer.index_num_heads * indexer.index_head_dim],
+                dim=-1,
+            )
+            return (q.contiguous().view(-1, self.num_local_heads, self.qk_head_dim),
+                    index_q.view(-1, indexer.index_num_heads, indexer.index_head_dim))
+
+        def key_and_gate():
+            kv_norm = self.kv_a_layernorm(kv_c.contiguous())
+            indexer._fused_k_insert(index_k, hidden_states.shape[0])
+            return kv_norm, self.g_proj(hidden_states)[0]
+
+        (q, index_q), (kv_norm, gate) = maybe_execute_in_parallel(
+            query, key_and_gate, *self._gate_events, self.aux_stream,
+        )
+        # The join makes the aux writes visible before score/attention.
+        # record_stream additionally protects aux-allocated tensors against
+        # reuse while main-stream consumers are outstanding.
+        main = torch.cuda.current_stream(hidden_states.device)
+        kv_norm.record_stream(main)
+        gate.record_stream(main)
+        indexer.score(hidden_states, index_q, index_weights, None)
+        attn.impl.record_logical_topk_ready()
+        output = attn(
+            q, kv_norm, k_pe.unsqueeze(1),
+            output_shape=(hidden_states.shape[0], self.num_local_heads * self.v_head_dim),
+        )
+        logger.info_once("SM80 DSA independent preparation overlap selected.")
+        return output, gate
 
     def _fused_attention(self, hidden_states: torch.Tensor) -> torch.Tensor:
         assert self.q_lora_rank is not None and self._packed is not None

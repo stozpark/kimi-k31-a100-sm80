@@ -599,6 +599,31 @@ class CustomAllreduce:
             # latency) compared to the performance gain of using custom kernels
             return self.all_reduce(input, registered=False)
 
+    def try_sm80_latent_ar_norm(self, inp: torch.Tensor, weight: torch.Tensor, eps: float):
+        # Eligibility depends only on replicated shape/config, never data.
+        if not (os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO") == "1stage"
+                and not self.disabled and not self.batch_invariant
+                and not self.mnnvl_only and self.world_size == 8
+                and self.fully_connected and current_platform.is_cuda()
+                and current_platform.is_device_capability(80)
+                and inp.ndim == 2 and 1 <= inp.shape[0] <= 8
+                and 256 <= inp.shape[1] <= 8192 and inp.shape[1] % 256 == 0
+                and inp.dtype == weight.dtype == torch.bfloat16
+                and inp.is_contiguous() and weight.is_contiguous()
+                and weight.ndim == 1 and weight.numel() == inp.shape[1]
+                and inp.device == weight.device and self.should_custom_ar(inp)
+                and inp.nbytes <= self.max_size
+                and hasattr(torch.ops._C_custom_ar,"all_reduce_rmsnorm_sm80")):
+            return None
+        out = torch.empty_like(inp)
+        if self._IS_CAPTURING and not torch.cuda.is_current_stream_capturing():
+            return out
+        registered = self._IS_CAPTURING and self._capture_registered
+        buf, size = (0, 0) if registered else (self.buffer_ptrs[self.rank], self.max_size)
+        torch.ops._C_custom_ar.all_reduce_rmsnorm_sm80(
+            self._ptr, inp, out, weight, float(eps), buf, size)
+        return out
+
     def should_custom_all_gather(self, inp: torch.Tensor) -> bool:
         if self.disabled or not current_platform.is_cuda():
             return False

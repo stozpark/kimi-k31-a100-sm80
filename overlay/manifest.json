@@ -104,7 +104,7 @@
     {
       "path": "vllm/models/kimi_k3/nvidia/dsa.py",
       "base_blob": "93a9cf68cddd8a887b806c95281db43ed51dfba7",
-      "origin": "Local opt-in SM80 BF16 DSA projection packing using upstream packed-weight views and standard cache insertion; gate overlap uses upstream stream events. GPU parity pending."
+      "origin": "Local opt-in SM80 BF16 DSA projection packing using upstream packed-weight views and standard cache insertion; gate overlap uses upstream stream events. GPU parity pending.; independent SM80 query/KV-key-gate prep scheduling with pre-Top-k join, opt-in and unqualified"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/low_latency_gemm.py",
@@ -209,12 +209,12 @@
     {
       "path": "vllm/model_executor/layers/fused_moe/experts/marlin_moe.py",
       "base_blob": "cb5d8d29819137e4d1d21e8b31c3fef476b98c3c",
-      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs; opt-in grouped BF16 Tensor Core dispatch; guarded input QDQ geometry and active-route alignment"
+      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs; opt-in grouped BF16 Tensor Core dispatch; guarded input QDQ geometry and active-route alignment; optional combined input QDQ/alignment with existing GEMMs and reduction unchanged"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_kda_verify.py",
       "base_blob": null,
-      "origin": "Local opt-in two-stage SM80 speculative KDA: conv4+SiLU+QK normalization+decay/beta, tiled register recurrence, original candidate state slots; physical parity pending; vectorized all-verify-position preparation per Q/K/V/head, serial reference candidate preserved; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable; restrict measured plan to tested shape/mode/verify window"
+      "origin": "Local opt-in two-stage SM80 speculative KDA: conv4+SiLU+QK normalization+decay/beta, tiled register recurrence, original candidate state slots; physical parity pending; vectorized all-verify-position preparation per Q/K/V/head, serial reference candidate preserved; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable; restrict measured plan to tested shape/mode/verify window; optional FP32 state cache policy variants change only load/store cache modifiers"
     },
     {
       "path": "vllm/model_executor/layers/quantization/utils/mxfp8_utils.py",
@@ -259,17 +259,17 @@
     {
       "path": "csrc/custom_all_reduce.cuh",
       "base_blob": "1a4d12ec3269f8b169aea13372f613217253de8c",
-      "origin": "SM80 TP8 custom IPC small-message geometry tuning, unchanged synchronization and math"
+      "origin": "SM80 TP8 custom IPC small-message geometry tuning, unchanged synchronization and math; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
     },
     {
       "path": "vllm/distributed/device_communicators/custom_all_reduce.py",
       "base_blob": "3c6609b4f5ac7068e62c7e84e33c5e029b48ffc4",
-      "origin": "Collective agreement for custom AR launch geometry"
+      "origin": "Collective agreement for custom AR launch geometry; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
     },
     {
       "path": "vllm/distributed/device_communicators/cuda_communicator.py",
       "base_blob": "1d938970b2a87ea47a1eaa89aea71a2cb429219b",
-      "origin": "Opt-in TP8 custom-vs-NCCL dispatch, collective startup validation"
+      "origin": "Opt-in TP8 custom-vs-NCCL dispatch, collective startup validation; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/dspark_mla.py",
@@ -410,6 +410,31 @@
       "path": "vllm/models/kimi_k3/nvidia/ops/third_party/kda/chunk_intra.py",
       "base_blob": "286d23c814d010b0a6271de6e70c1b348b167439",
       "origin": "Pinned fused intra/solve with optional full Akk store"
+    },
+    {
+      "path": "vllm/model_executor/layers/fused_moe/experts/sm80_marlin_prep.py",
+      "base_blob": null,
+      "origin": "Experimental SM80 disjoint-CTA fusion of unchanged input MXFP8 QDQ and stable active-route alignment; GPU compilation/parity pending"
+    },
+    {
+      "path": "csrc/custom_all_reduce.cu",
+      "base_blob": "07fca99ddd9e58874c5b26164579686dd6fbd37a",
+      "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
+    },
+    {
+      "path": "csrc/ops.h",
+      "base_blob": "912967422e623615d237f01cfcd784015705bd56",
+      "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
+    },
+    {
+      "path": "csrc/torch_bindings.cpp",
+      "base_blob": "a4e96a2b2ab5c4b468ce5b60b7827d7d6669fbfa",
+      "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/latent_moe_runner.py",
+      "base_blob": "724bfcbf44107204f4deb6c4b399506b9b31a5db",
+      "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
     }
   ]
 }

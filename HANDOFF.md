@@ -1,31 +1,35 @@
-# Kimi K3.1 A100 SM80 — handoff (2026-12-11)
+# Integrated exact SM80 — handoff (2026-12-11)
 
-Repository: https://github.com/stozpark/kimi-k31-a100-sm80
-Development branch: `optimization/exact-context-merge-sm80`
-Source snapshot before this documentation commit: `e93a28575630efc2d3a7ffd96b54a0257fb6f332`.
+Status: SOURCE_INTEGRATED / GPU_UNQUALIFIED / NOT_DEPLOYED.
 
-## Scope and synchronization status
-This handoff is based on inspected GitHub files and prior recorded experiments, not recovery of another chat's local working tree. The previous local directory, uncommitted files, local git log/status/remotes and local HEAD were unavailable in this session. Do not infer that all local work has been pushed. No force push or main merge.
+Parents: Prefill `c902dcab777a932481a6c070405a22ca5c680d0d`; Decode `ccb7ef209aa250f2e053c46439d418290e427f9c`; common ancestor `298041308bf16ae67e35059fadca4ac1136c24ba`.
+Stable operator reference: `optimization/marlin-qdq-50-sm80` / `71e9757`, venv5; preserve the actual working image and launch command. Last operator-tested context candidate `bcc2c1a`; 122 later Prefill commits are not covered by that test. No merge to main or change to either original branch.
 
-## Existing development
-See [detailed implementation and qualification notes](docs/TP8_INDEXER_LONG_CONTEXT.md).
-Remote launcher exposes prefill-key-reuse, prefill-dynamic-certificate, prefill-regression-trace, prefill-local-pair, and kda-prefill-plan. Remote test files for dynamic certificate, local pair, GPU prefill sharding and KDA prefill plan were inspected for existence. This is not a fresh full source audit.
-- Dynamic certificate: runtime width/tile count, original strict rejection predicate; preserve native fallback.
-- Rank-local paired scorer/key reuse: isolated experimental path, no extra sharding collective, shadow first.
-- Regression trace: NVTX/Nsight ranges for score, selection, certificate, gather, host wait and repair.
-- KDA metadata/store ablations and PP component profiler: default off.
+All 25 nonoverlapping Decode files are imported by original Git blob SHA.
+Only launch.py and overlay/manifest.json overlap; merge retains every
+Prefill launcher line and all Decode additions. Manifest uses the same
+pinned upstream and merges independent path entries. Default profile
+is unchanged. Integrated policy blocks mixed unqualified Decode/Prefill
+experiments; all four new Decode controls default off. Added host tests
+compare command/env to the two source references, but these are not
+GPU performance tests.
 
-## Recorded validation (not rerun in this session)
-Detailed notes report 12/12 dynamic certificate/local-pair CPU tests, 5/5 KDA metadata/store tests, 3/3 component profile tests and 13/13 profiling/planner regressions. These use extracted or mocked CPU paths, not physical A100 kernels.
-Reported real-model TTFT (stock vs guarded rows + key reuse): actual 75,481 tokens 14.2 vs 69.6 s; 150,953 tokens 35.6 vs 106.3 s; 978,841 tokens 905.0 vs 889.7 s (small difference, not established gain). Paired TP8 sharding remains FAIL_REGRESSION / NOT_ADOPTED. Known-good decode reported 31.4–31.8 tok/s; actual timing context needs verification.
-GPU compilation, actual worker integration, model parity and new performance gains remain unverified.
+Operator-reported evidence: 3-node spec4-marlin-qdq 34.18/32.70 tok/s
+(4K/32K), 4-node TP8 PP4 31.82/31.43, 1M capacity success with
+2,409,732 KV tokens; 32K TTFT 5.440s. These are supplied measurements,
+not independently rerun. MoE MMA 3.88 tok/s, static PP graph+fused pack
+33.33/31.24 (KV 244K->215K), spec7 dual fusion 8.20, draft W8A16 startup
+failure, decode row-shard stock A/A ordering failure, prefill guarded rows
++ key reuse TTFT 14.2->69.6 / 35.6->106.3 / 905->889.7 s: do not deploy
+these configurations. Fused KDA verify showed no established gain.
 
-## Next steps (recommended order)
-1. Recover original local checkout; inspect git status/log/remotes, compare local HEAD and untracked source/tests with this remote branch. Commit reviewed missing changes and push fast-forward only.
-2. Run isolated rank-local pair and dynamic certificate component gates and regression trace per detailed notes; preserve stock tie/fallback semantics and all precision boundaries.
-3. Profile stock cold/warm real-model prefill and separate JIT, all-gather, host waits, fallback and kernel costs. Run KDA metadata/store GPU gate independently.
-4. Pursue direct FP8-to-BF16 and certificate fusion only after evidence identifies worthwhile bottlenecks; audit KDA FP32 state fusion for mathematical equivalence. Do not combine unqualified options.
-5. Require matched actual context, logits/greedy outputs, state and acceptance checks, memory fit and TTFT/decode A/B before adoption. Keep stable serving settings and experimental defaults off.
+Next: use a new build/environment, run host tests; qualify all-off integrated
+against actual unchanged venv5 on the same nodes/checkpoint/flags. Require
+matched greedy output, logprobs, KDA state, cache, acceptance, memory fit,
+warm/cold TTFT and TPOT, p50/p95 with repeated paired runs. No numerical
+precision/rejection changes and no performance regression. Only then
+qualify one candidate at a time. Never replace venv5 based on source merge,
+component tests, or a single benchmark. See docs/INTEGRATED_EXACT.md.
 
-## Resume
-Fetch this branch, read the detailed notes, inspect existing implementation and tests before editing. Do not assume the remote is a complete copy of the missing prior local workspace.
+No actual A100 access or direct clone in authoring environment; GitHub
+object/diff checks are not CUDA compilation or host test execution.

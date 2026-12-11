@@ -1147,6 +1147,7 @@ def sparse_attn_indexer(
                                 key_reuse=os.environ.get("KIMI_SM80_PREFILL_KEY_REUSE", "0") == "1",
                                 score_block=int(os.environ.get("KIMI_SM80_PREFILL_SCORE_BLOCK", "0")),
                                 fused_score=os.environ.get("KIMI_SM80_PREFILL_FUSED_SCORE", "0") == "1",
+                                long_context_only=os.environ.get("KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY", "0") == "1",
                             ):
                                 # DCP=1: no later consumer of these logits.
                                 logits = q_slice.new_empty((0, 0), dtype=torch.float32)

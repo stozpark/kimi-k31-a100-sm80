@@ -84,6 +84,8 @@ def command(a):
             or a.seqs != 1 or not a.spec or not a.text_only or a.ep
             or a.mqa_pair or a.pp_static != "off"):
         raise ValueError("TP indexer sharding requires C1 TP8 PP3/4 text DSpark, no EP/pair/static PP")
+    if a.tp_indexer_audit and (a.graph != "eager" or a.tp_indexer_shard not in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced")):
+        raise ValueError("TP indexer audit requires eager execution and a guarded sharding mode")
     if a.mqa_direct_bf16 and (a.mqa_pair or a.tp_indexer_shard not in ("off", "rows-guarded")):
         raise ValueError("direct BF16 codec requires unpaired stock or guarded rows")
     if not 0.75 <= a.mem <= 0.97 or a.context < 1024 or a.seqs < 1 or a.batch_tokens<1:
@@ -180,6 +182,7 @@ def parser():
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
     p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused","context-merge-balanced"], default="off",
                    help="experimental DSA decode: guarded rows/context-merge preserve stock on ambiguous boundaries")
+    p.add_argument("--tp-indexer-audit", action="store_true", help="eager-only shadow audit; return stock indices, not candidate")
     p.add_argument("--mqa-direct-bf16", action="store_true",
                    help="opt-in exact FP8 byte to BF16 decode, rank-local or guarded rows")
     p.add_argument("--tp-ar",choices=["auto","custom","nccl"],default="auto")
@@ -234,6 +237,7 @@ def main():
     env.setdefault('NCCL_DEBUG','WARN')
     env['KIMI_SM80_MQA_PAIR']='1' if a.mqa_pair else '0'
     env['KIMI_SM80_TP_INDEXER_SHARD']=a.tp_indexer_shard
+    env['KIMI_SM80_TP_INDEXER_AUDIT']='1' if a.tp_indexer_audit else '0'
     env['KIMI_SM80_MQA_DIRECT_BF16']='1' if a.mqa_direct_bf16 else '0'
     if a.tp_indexer_shard != 'off' or a.mqa_direct_bf16:
         env['VLLM_ENABLE_STARTUP_PLAN']='0'

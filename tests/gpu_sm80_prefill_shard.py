@@ -1,0 +1,130 @@
+"""TP8 synthetic prefill qualification on A100; no model checkpoint needed."""
+import argparse
+import time
+
+import torch
+import torch.distributed as dist
+
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.distributed import (
+    init_distributed_environment, initialize_model_parallel, get_tp_group,
+    destroy_model_parallel, destroy_distributed_environment,
+)
+from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+from vllm.v1.attention.ops.mqa_logits_triton import fp8_mqa_logits_triton as score
+from vllm.v1.attention.ops.sm80_prefill_shard import run_window, certify
+from vllm.v1.attention.ops.sm80_indexer_audit import row_selection, unique_sets_equal
+from vllm.v1.worker.workspace import init_workspace_manager
+
+
+def check_certificate(device):
+    k, w = 2048, 4096
+    s = torch.arange(w, dtype=torch.float32, device=device).repeat(5, 1)
+    ends = torch.tensor([0, 17, w, w, w], dtype=torch.int32, device=device)
+    ids = torch.full((5,k), -1, dtype=torch.int32, device=device)
+    ids[1,:17] = torch.arange(17, dtype=torch.int32, device=device)
+    ids[2:] = torch.arange(w-k,w,dtype=torch.int32,device=device)
+    s[3].zero_()
+    s[4,0] = float("nan")
+    expected = torch.tensor([False, False, False, True, True], device=device)
+    assert torch.equal(certify(s,ends,ids),expected)
+    ids[2,0] = ids[2,1]
+    expected[2] = True
+    assert torch.equal(certify(s,ends,ids),expected)
+
+
+def run(tp, rows, width, repeats, shadow, ties=False):
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(2027)
+    q = torch.randn(rows,32,128,device=device).to(torch.float8_e4m3fn)
+    key = torch.randn(width+64,128,device=device).to(torch.float8_e4m3fn)
+    scales = torch.exp2(torch.randint(-4,1,(width+64,),device=device).float())
+    weights = torch.rand(rows,32,device=device)
+    ks = torch.full((rows,),64,device=device,dtype=torch.int32)
+    ends = (width-torch.arange(rows-1,-1,-1,device=device,dtype=torch.int32)).clamp_min(1)
+    ke = ks+ends
+    if ties:
+        weights[0].zero_()
+    k = 2048
+    out = torch.full((rows,k),-1,device=device,dtype=torch.int32)
+    topk = get_indexer_topk("auto")
+
+    def stock():
+        full = score(q,(key,scales),weights,ks,ke,width)
+        ids = torch.full_like(out,-1)
+        topk.forward_prefill(full,None,ends,ids,k)
+        return full,ids
+
+    def candidate(mode):
+        assert run_window(mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp)
+
+    full,ids = stock()
+    valid, boundary_ties = row_selection(full,ends.tolist(),ids)
+    assert all(valid)
+    if ties:
+        assert boundary_ties[0]
+    if shadow:
+        candidate("shadow")
+        good, t = row_selection(full,ends.tolist(),out)
+        assert all(good) and t == boundary_ties and unique_sets_equal(ids,out,t)
+    candidate("guarded")
+    good, t = row_selection(full,ends.tolist(),out)
+    assert all(good) and t == boundary_ties and unique_sets_equal(ids,out,t)
+    del full, ids
+
+    def timed(fn):
+        dist.barrier()
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        for _ in range(repeats):
+            fn()
+        torch.cuda.synchronize()
+        elapsed = torch.tensor((time.perf_counter()-start)*1000/repeats,device=device)
+        dist.all_reduce(elapsed,op=dist.ReduceOp.MAX)
+        return float(elapsed)
+
+    base = timed(stock)
+    new = timed(lambda: candidate("guarded"))
+    if tp.rank_in_group == 0:
+        print(dict(rows=rows,width=width,forced_tie=ties,cutoff_ties=sum(boundary_ties),
+                   stock_ms=base,guarded_ms=new,speedup=base/new,
+                   component_gate="PASS_EXACT_SET",
+                   deployment_gate="PENDING_REAL_MODEL"),flush=True)
+
+
+def main():
+    import os
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--rows",type=int,nargs="+",default=[32,33,128])
+    p.add_argument("--widths",type=int,nargs="+",default=[32768,262144])
+    p.add_argument("--repeats",type=int,default=3)
+    p.add_argument("--shadow",action="store_true")
+    p.add_argument("--ties",action="store_true")
+    a = p.parse_args()
+    if min(a.rows)<32 or max(a.rows)>12288 or min(a.widths)<4096 or a.repeats<1:
+        p.error("unsupported prefill shape or repeat count")
+    rank = int(os.environ["LOCAL_RANK"])
+    assert int(os.environ["WORLD_SIZE"]) == 8
+    torch.cuda.set_device(rank)
+    assert torch.cuda.get_device_capability() == (8,0)
+    device = torch.device("cuda",rank)
+    init_distributed_environment(world_size=8,rank=rank,local_rank=rank,
+                                 distributed_init_method="env://",backend="nccl")
+    try:
+        with set_current_vllm_config(VllmConfig()):
+            initialize_model_parallel(tensor_model_parallel_size=8,pipeline_model_parallel_size=1)
+            init_workspace_manager(device)
+            tp = get_tp_group()
+            check_certificate(device)
+            for width in a.widths:
+                for rows in a.rows:
+                    run(tp,rows,width,a.repeats,a.shadow)
+                    if a.ties:
+                        run(tp,rows,width,a.repeats,a.shadow,ties=True)
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+if __name__ == "__main__":
+    main()

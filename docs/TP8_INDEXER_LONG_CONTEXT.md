@@ -769,3 +769,104 @@ Next development target: combine score generation and candidate
 extraction in a tile-local kernel without materializing intermediate
 FP32/int64 blocks. Keep this bounded exact reference for validation
 and do not trade precision or search coverage for memory reduction.
+
+### Fused score/threshold candidate compaction (2026-12-11)
+
+New default-off option: `--prefill-fused-score` with a positive
+`--prefill-score-block` and an explicit shadow-rows/guarded-rows mode.
+The existing streaming eligibility (width >= 4 blocks, pure eager SM80
+prefill) remains. Paired key reuse is intentionally mutually exclusive
+with this first implementation; direct BF16 is independently selectable.
+The baseline and fallback code remain unchanged.
+
+The first segment seeds a certified exact top-(K+1) frontier using the
+previous dense streaming implementation. Thereafter, let T be the
+lowest packed key in the current frontier (zero if not full). Every
+valid causal key is scored with the same 32x128 by 128x64 BF16 dot,
+FP32 accumulation, ReLU, head weights, head reduction and FP32 scale.
+The new kernel packs the FP32 score order and original row-local ID
+and emits it only when the packed key is greater than T. It does
+NOT skip any dot or search position. Packed keys are unique across
+segments, and the order is total. If the frontier is full, every
+discarded packed key is already dominated by K+1 distinct keys;
+otherwise T is zero and all positive valid keys survive. Induction
+over segments proves that filtering plus exact checked merges
+preserves the global top-(K+1). Comparing its final K/K+1 numerical
+score bits (ignoring ID, normalizing signed zero) detects a genuine
+cutoff tie. NaNs, integrity failures, and ties trigger native repair.
+
+Each owner segment allocates capacity min(span, max(K+1, span//4)).
+Atomic reservation order is irrelevant to the final sorted frontier.
+Writes are bounded even on overflow. The kernel records per-tile
+live, emitted and NaN counts; the controller checks tile coverage,
+counter agreement, candidate count, ID bounds, threshold and ID
+uniqueness. If any owner row overflows or fails compaction integrity,
+recompute that owner segment with the existing dense streaming scorer.
+Integrity failures also mark affected rows for native stock repair.
+The 25% capacity is an unmeasured heuristic. A separate top-k and
+frontier merge still run; this is score/threshold compaction fusion,
+NOT a single all-context score-and-top-k kernel.
+
+Shadow mode observes the actual fused FP32 score buffer and checks
+bitwise parity and coverage against full stock scores. It additionally
+independently packs the debug scores, verifies the qualifying count
+and every emitted score/ID association (including overflow), checks
+recomputed segment score bits, and reports per-TP-rank fused_blocks,
+overflow_blocks, integrity_blocks, dense_blocks, and audit_ok.
+An integrity or score disagreement fails the audit. Shadow always
+returns the original native stock indices on success. Guarded mode
+does not materialize the dense debug buffer, and bookkeeping alone
+cannot establish source-score equivalence: GPU and model qualification
+are required before using it.
+
+For 16 owner rows and span 32768, the prior streaming score and key
+arrays occupy 2 MiB and 4 MiB respectively. A successful non-seed
+compact segment instead has a 1 MiB candidate buffer, 96 KiB tile
+statistics and small counters/cutoffs, excluding verification, top-k
+and frontier scratch. Seed segments, overflow recovery, and shadow
+mode still materialize dense buffers. Existing fallback reserve is
+retained and provisional additional verification scratch is reserved.
+Do not claim a smaller overall peak, greater KV capacity, reduced
+HBM traffic, or higher throughput without measurement. Atomic
+reservations, sort/check overhead, one eager host decision per fused
+segment, and overflow re-scoring may negate the benefit.
+
+Executed CPU tests: 12/12 new compact controller tests, plus 8/8
+previous streaming tests, total 20/20 on PyTorch 2.10.0+cpu.
+The exact CPU-tested Git blobs are compact controller
+ba22177f5c419c03621fde1f2c68990f631e0b71, streaming reference
+6a9885168f4993fe53a515b186fb4e435c073a44, and compact tests
+d2d8162e627bd6df25d928981229adaa67373897. A simulated emitter
+injects arbitrary reservation order, overflow, missing tiles/keys,
+counter errors, duplicate/out-of-range IDs and score-bit corruption.
+Tests exercise the actual Python controller and CPU pack/selection
+logic, not the Triton kernels. This environment has no CUDA or Triton.
+
+Qualification in the patched runtime:
+
+```sh
+PYTHONPATH=overlay python -m unittest discover -s tests -p test_sm80_prefill_compact.py -v
+python tests/gpu_sm80_prefill_stream.py --widths 32769 262144 1048576 --block 8192 --fused-score
+python tests/gpu_sm80_prefill_stream.py --widths 262144 1048576 --block 32768 --fused-score
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_prefill_shard.py \
+  --rows 8 16 32 --widths 32768 262144 1048576 --shadow --selective \
+  --score-block 8192 --fused-score
+```
+
+Repeat component tests independently with --direct-bf16. The GPU
+tests compare actual compact score bits and selection with the prior
+streaming reference, force real compact buffer overflow, check
+candidate source/count/coverage in audit-on and audit-off execution,
+and measure allocation/timing. TP8 tests retain strict stock A/A
+and shadow set gates and report incremental latency versus the
+same-codec streaming path. Repeat with --ties as a negative/repair
+qualification; stock A/A tied-set failure is not a successful
+qualification. These GPU tests are implemented but unexecuted here.
+
+Real model: keep the known stable checkpoint and serving parameters,
+add `--graph eager --prefill-shard shadow-rows --prefill-score-block
+32768 --prefill-fused-score`. Verify actual fused-block coverage,
+FP32 score bits, integrity counts, repaired exact sets, and
+end-to-end model outputs. Only after those gates pass, compare
+guarded TTFT, peak memory, fallback rate and 1M startup against
+both dense sharding and unfused streaming. Reject slower variants.

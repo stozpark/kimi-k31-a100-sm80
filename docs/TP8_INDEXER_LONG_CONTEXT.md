@@ -612,3 +612,72 @@ add `--prefill-direct-bf16`. Examine actual layer/window coverage,
 recomputed_rows, fallback_runs, repair_score_bits and repair_exact_set
 in the audit. Do not use guarded-rows for production until synthetic,
 real-model strict parity and end-to-end TTFT/quality/memory gates pass.
+
+### Paired prefill Key Tile reuse (2026-12-11)
+
+New default-off option: `--prefill-key-reuse`, requiring an explicit
+non-off prefill sharding mode. It affects the owner candidate only;
+the stock reference and selective/full-window repair use the original
+unpaired scorer. It can be tested with or without
+`--prefill-direct-bf16`. One owner row still uses the unpaired scorer.
+
+The pair kernel groups adjacent rows within an owner partition. Only
+when their original causal key start indices match does it load and
+decode the union of the two live key ranges once per tile. Each row
+still performs its own 32x128 by 128x64 BF16 dot with FP32 accumulation,
+ReLU, head weights, 32-head reduction and FP32 scale multiplication.
+No concatenation of query heads, no new quantization, no change to the
+FP32 output layout, no pruning. Distinct key starts are evaluated in
+independent loops. The odd final row uses a valid pointer for the
+unused partner, with its partner length set to zero; no partner stores.
+Each row preserves its own causal length and stock final-tile padding.
+The altered launch geometry and compiler scheduling may change
+roundoff; bitwise GPU score qualification is mandatory.
+
+For two equal-length 1M rows with the same valid start, logical
+key/scale reads fall from 264 MiB to 132 MiB (128+4 bytes per key).
+This is not actual HBM traffic, which depends on caches, and dot
+arithmetic is unchanged. Holding two queries and the shared tile may
+increase register pressure or reduce occupancy; no speed gain is
+assumed until measured. For two distinct starts or an odd unpaired row
+there is no sharing. Shadow audit reports reused_pairs and
+shared_live_keys (logical overlap) across the actual owner partitions.
+Check coverage, not merely the requested flag.
+
+CPU reference contracts: 6/6 executed successfully. Committed test
+blob 19b21df366e3247cba4f98072b4ab4aa03359d6f matches the local
+executed test. It compares a paired address/store enumeration against
+independent stock enumeration for random ragged ranges, invalid keys,
+empty rows, uneven widths/splits, odd rows, and an exact integer-valued
+BF16-input numeric example. These tests are not execution of the
+Triton implementation. GPU compilation and actual latency remain
+unverified in this development session.
+
+On one A100 in the patched runtime:
+
+```sh
+python -m unittest discover -s tests -p test_sm80_prefill_key_reuse.py -v
+python tests/gpu_sm80_prefill_key_reuse.py
+python tests/gpu_sm80_prefill_key_reuse.py --direct-bf16
+```
+
+The GPU test compares all defined FP32 output bits, including padding
+in the last live tile, strided inputs, differing starts and odd rows.
+A poison-buffer direct launch checks unwritten tail locations.
+Separate same-codec timing isolates key reuse from direct conversion.
+
+Then TP8 synthetic and full-model shadow qualification:
+
+```sh
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_prefill_shard.py \
+  --rows 16 24 32 128 --widths 32768 262144 1048576 --shadow --selective --key-reuse
+```
+
+Repeat with `--ties` and independently with `--direct-bf16`.
+The strict selective gate requires stock A/A and repaired selected-set
+parity; if stock A/A itself differs on ties, do not qualify the mode.
+Run the unchanged real model with `--graph eager --prefill-shard
+shadow-rows --prefill-key-reuse`, then separately combine the codec.
+Observe actual pair coverage, full-score bits and repaired sets.
+Guarded deployment requires those gates and end-to-end TTFT,
+full-model quality, memory and 1M-context startup tests.

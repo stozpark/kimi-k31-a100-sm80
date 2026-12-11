@@ -1040,3 +1040,177 @@ peak memory at matched prompt lengths/output budgets. Shadow timings
 are not performance evidence. Also measure actual live-length
 distribution and window coverage, including rows outside the
 rectangle, before widening the policy or enabling any combination.
+
+### Real-model diagnostic controls and PP planning (2026-12-11)
+
+All new diagnostics default off. Existing candidate score/selection
+arithmetic and the conservative paired-prefill shape rectangle are
+unchanged. This development does not independently rerun the operator's
+A100 result or qualify deployment.
+
+The pinned dense planner defaults to
+VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=512. The score window upper bound
+is floor(budget_bytes / (4 * width)). It is 512 rows at width 262144,
+256 at 524288, and 128 at 1048576. Actual window shapes depend on
+metadata/chunk planning, final chunks and the configured budget.
+The current long-context policy excludes rows >128. Measure coverage
+before widening the policy; do not infer a 1M TTFT speedup from a
+single favorable component shape.
+
+#### Coverage and bounded shadow
+
+In a separate eager C1 TP8 PP3/4 run, add
+`--prefill-window-profile shape` to the existing stock or candidate
+configuration. This counts observed dense SM80 FP32 pure-prefill
+layer-windows, not every model forward or every indexer backend.
+Shape mode uses no extra device read; live mode
+(`--prefill-window-profile live`) reads the valid-pair count and
+synchronizes a scalar. Both are diagnostics, not benchmark modes.
+One TP leader per stage emits cumulative JSON histograms every 512
+windows and on graceful shutdown. Power-of-two buckets retain exact
+observed min/max rows and widths; routes distinguish mode_off,
+outer_gate, unsupported_shape, shape_policy, audit_width,
+audit_budget, audited, accepted and repaired. Stock observations
+are dispatch counts; successful model completion is a separate gate.
+
+A bounded, stock-returning audit example, appended to the known-good
+launch configuration (with all other experimental prefill options off):
+
+```sh
+--graph eager --prefill-shard shadow-rows --prefill-key-reuse \
+--prefill-long-context-only --prefill-audit-scope 4 983040 1048576 \
+--prefill-window-profile shape
+```
+
+The three scope parameters are LIMIT MIN_WIDTH MAX_WIDTH. Each worker
+audits the first LIMIT otherwise eligible windows per layer over its
+lifetime, restricted to the inclusive allocated-score-width range.
+Start a fresh server for each independent scope. The bounded audit
+checks TP decision consensus via a CPU object collective before the
+candidate path. Unselected windows return to native stock; a scope
+skip is NOT a pass, and no candidate output is published in shadow.
+The shape rectangle and all normal eligibility constraints still
+apply, so a requested width alone does not guarantee audit coverage.
+For earlier contexts repeat with a corresponding width range or use
+full shadow on a manageable prompt. Inspect actual PASS records and
+all failure logs. Budget exhaustion is not a global model parity
+certificate.
+
+Collect logs from all nodes for a single run, then:
+
+```sh
+python scripts/sm80_pp_plan.py --windows logs/node*.log --stages 3 \
+  --out window_report.json
+```
+
+The summary uses only the latest cumulative snapshot for each worker
+run, reports missing stage logs, per-stage/layer buckets, candidate
+window fraction, allocated-pair fraction and live-pair fraction
+(only when complete live counts are available). These are fractions
+of the observed dense branch; shadow fraction is audit coverage,
+not deployed acceleration. Preserve logs through graceful shutdown
+to capture final counts. A crashed server may have incomplete snapshots.
+Do not mix restarts in the same report. Keep raw audit logs as well.
+
+After component and real-model parity gates, do unprofiled stock vs
+guarded A/B with the same checkpoint/image, context limits, prompts,
+prefix-cache settings, graph mode, spec settings, seeds and output
+budgets. Compare TTFT, prefill throughput, generation and memory.
+Retain original stable settings for the actual baseline.
+
+#### Measured PP layer partition candidate
+
+Use a separate debug run with no shadow, window profiler, Nsight or
+experimental PP transport, and enforce eager mode. The target Kimi
+93-layer model is identified through its KimiLinearModel and actual
+global start/end layer indices. All TP ranks record CUDA-event spans
+of each executed local layer; only selected forwards synchronize their
+end event. Labels must be unique per independent run and identical
+across nodes. Example additions to otherwise matched launch commands:
+
+```sh
+# Long-prefill sample near 1M context; fresh run.
+--graph eager --pp-layer-profile prefill-1m-a \
+--pp-profile-phase prefill --pp-profile-context 983040 1048576 \
+--pp-profile-every 1 --pp-profile-limit 8
+
+# Separate decode sample; choose a context range matching the workload.
+--graph eager --pp-layer-profile decode-32k-a \
+--pp-profile-phase decode --pp-profile-context 32768 65536 \
+--pp-profile-every 4 --pp-profile-limit 16
+```
+
+Context and phase are scheduling-time C1 metadata, not measured
+attention key counts. No prompt text or request IDs are logged. The
+profiler records step, stage, TP lane, layer IDs, types and spans.
+Specialized decode may bypass ordinary module hooks; such records are
+explicitly incomplete and rejected by the offline tool. Layer event
+spans are on the observed model stream and only include auxiliary
+work when joined by that stream; stage span may include upstream
+receive waiting, and excludes subsequent sends/sampling. They are
+diagnostic costs, not unprofiled throughput.
+
+```sh
+python scripts/sm80_pp_plan.py --stages 3 \
+  --scenario prefill-1m-a 1 logs/prefill-node*.log \
+  --scenario decode-32k-a 1 logs/decode-node*.log \
+  --out pp_candidate.json
+```
+
+The parser rejects missing stages/TP lanes, inconsistent scheduler
+steps, incomplete layers, duplicate conflicting records and invalid
+timings. Each scenario takes the median over matched samples of the
+maximum layer time across TP ranks. The DP minimizes the maximum
+weighted, normalized sum of contiguous layer costs over all stages
+and supplied scenarios. For scenario s, normalization is total
+layer_ms / PP size; weight is an operator preference, not a measured
+request mix. PP3 and PP4 are supported. The actual existing partition
+is the baseline if its stage count matches; override with
+`--baseline 31,31,31` only if that is the actual baseline. The result
+contains a proposed --pp-layers argument, not an automatically
+deployed configuration.
+
+Optional `--forbid-cut N` (repeatable) blocks an internal global layer
+boundary, e.g. one disallowed by auxiliary-hidden-state/AttnRes
+constraints. These boundaries must be supplied from the actual model
+configuration. Optional `--memory memory.json` takes arrays of
+nonnegative integer bytes: layer_bytes (93), stage_fixed_bytes (PP),
+stage_budget_bytes (PP). They are operator-supplied additive estimates
+including required weights, states, KV/cache and fixed memory at the
+intended context. An infeasible estimate rejects the plan; a feasible
+estimate does not prove peak allocation. Without memory constraints
+the result is explicitly not memory-qualified. Stage spans are
+reported, not added to layer sums because they can include upstream
+waiting and double count compute. The cost model excludes non-layer
+embedding, final norm/head/drafter overhead, PP communication,
+stage placement effects and nonadditive workspace peaks. A minimax
+stage cost mainly targets pipelined throughput; single-request
+decode latency can depend on the sum of serial stage costs instead.
+Remeasure the full model after repartition and validate exact outputs,
+auxiliary-state boundary restrictions, memory/1M startup and latency
+before adopting a candidate. No real partition recommendation is
+claimed in the absence of measured profiles.
+
+#### CPU validation and remaining gates
+
+Executed 13/13 tests using the actual copied helper modules and planner,
+PyTorch 2.10.0+cpu. Verified Git blobs:
+- sm80_prefill_telemetry.py c358061c1f43979c5ea118b4bad1765e685f7019
+- sm80_pp_layer_profile.py d053d6d2e90f330f9a6eea35f76056488bad7039
+- scripts/sm80_pp_plan.py dc870c9d0689ea5fd120ad3c6368ffb94e772470
+- tests/test_sm80_profile_plan.py c636c96e22ee0ece95c9a829f8a305093bf5bc38
+
+```sh
+PYTHONPATH=overlay python -m unittest discover -s tests \
+  -p test_sm80_profile_plan.py -v
+```
+
+The tests exercise actual scope decisions, mocked TP consensus,
+cumulative snapshots and deduplication, scheduler metadata, actual
+PyTorch hooks with mock CUDA events, all-rank profile aggregation,
+rejection of incomplete records and exact minimax DP versus exhaustive
+enumeration on 60 random constrained problems, plus 93-layer PP3/PP4.
+Python compileall on the three copied modules also passed. Full worker
+integration, actual GPU event behavior, production log coverage,
+partition memory/auxiliary constraints and performance remain untested
+here; real-model gate remains PENDING_REAL_MODEL.

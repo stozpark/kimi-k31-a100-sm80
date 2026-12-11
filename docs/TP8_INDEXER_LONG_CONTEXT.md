@@ -972,3 +972,71 @@ gates, compare guarded TTFT, memory and 1M startup with stock. Reject
 any regression. The next extension is an independent combined paged
 scorer + query sharding/compaction path; avoid doing so before this
 component gate passes.
+
+### User-reported paired-prefill A100 component results (2026-12-11)
+
+Reported by the operator, not independently rerun by this development
+session. Single-A100 paired scorer: PASS_PAIR_ADDRESS_AND_SCORE_BITS.
+TP8 guarded-rows + key reuse: PASS_STRICT_SET. Deployment status:
+PENDING_REAL_MODEL. Reported timings in milliseconds, stock -> candidate:
+
+| Score width | 16 rows | 24 rows | 32 rows | 128 rows |
+|---|---:|---:|---:|---:|
+| 32768 | 0.24 -> 0.69 | 0.31 -> 0.67 | 0.38 -> 0.67 | 1.10 -> 0.68 |
+| 262144 | 1.41 -> 0.67 | 1.98 -> 0.98 | 2.52 -> 0.97 | 8.39 -> 1.36 |
+| 1048576 | 5.55 -> 1.46 | 6.47 -> 1.62 | 8.34 -> 1.56 | 33.26 -> 3.50 |
+
+The operator also reports about 1.5-1.6x paired-only speedup at 1M,
+and one cutoff-tied row in each 256K 24/32/128-row case with strict set
+gate passing. These are component timings, not full-model TTFT, and
+not evidence for the untested direct codec, streaming, compaction,
+paged prefill or PP-overlap variants. The raw logs, repetition
+distribution, and tested image/source digest were not provided.
+
+New opt-in `--prefill-long-context-only` selects an initial shape
+policy for the isolated paired TP8 row-shard candidate. It permits
+16..128 query rows and score width 262144..1048576, inclusive. Other
+windows return False to the unchanged stock caller before scoring,
+allocation, device synchronization or TP collective. Shadow emits
+SKIP_SHAPE_POLICY for a policy bypass. The option is default-off and
+requires shadow-rows or guarded-rows with --prefill-key-reuse and no
+prefill direct codec, score-block or fused-score option. The startup
+configuration check includes this switch on all TP ranks.
+
+This is a conservative interpolation of reported tested shapes,
+not an optimal crossover policy. It deliberately forgoes the 1.6x
+observed 32K/128-row gain to avoid unqualified short-context regressions.
+Allocated score width is a shape proxy; actual causal lengths and
+real-model window coverage can differ. No new GPU read or collective
+is added to make the decision. No change is made to the score,
+selection, or repair mathematics. Existing explicit modes and
+default stock behavior are unchanged.
+
+CPU validation: 6/6 tests passed on PyTorch 2.10.0+cpu, using the
+copied source prefix through the new early policy dispatch (not the
+complete vLLM runtime); the executed test file blob matches
+6571a721a8f3c1a28f91a3931f7863f1f241903c. Scorer, selector, CUDA
+capture check and collectives are forbidden mocks in bypass tests.
+The GPU benchmark now distinguishes PASS_STOCK_BYPASS from
+PASS_STRICT_SET and checks actual dispatch. New GPU test code has
+not been run in this session.
+
+```sh
+python -m unittest discover -s tests -p test_sm80_prefill_long_policy.py -v
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_prefill_shard.py \
+  --rows 8 16 24 32 128 129 --widths 32768 131072 262144 1048576 \
+  --shadow --selective --key-reuse --long-context-only
+```
+
+Real-model next gate: same known-working image/checkpoint and serving
+configuration, with `--graph eager --prefill-shard shadow-rows
+--prefill-key-reuse --prefill-long-context-only`. Audit full FP32
+score bits and TP replicas, selected sets (including repaired rows),
+coverage (PASS versus SKIP_SHAPE_POLICY), and final logits/greedy
+tokens/KDA/cache state. First compare stock A/A, then stock/shadow.
+Only after correctness passes, run guarded-rows with the same policy
+and compare cold-prefill TTFT, prefill throughput, decode speed and
+peak memory at matched prompt lengths/output budgets. Shadow timings
+are not performance evidence. Also measure actual live-length
+distribution and window coverage, including rows outside the
+rectangle, before widening the policy or enabling any combination.

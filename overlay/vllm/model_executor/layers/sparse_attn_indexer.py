@@ -794,6 +794,14 @@ def sparse_attn_indexer(
             prefill_extra = packet_bound + 32 * 1024 * 1024
             if prefill_shard.startswith("shadow"):
                 prefill_extra += max(prefill_budget, 4 * max_model_len)
+            score_block = int(os.environ.get("KIMI_SM80_PREFILL_SCORE_BLOCK", "0"))
+            if score_block and max_model_len >= 4*score_block:
+                # The dense planner still limits rows using the original full width.
+                # Reserve additional packed-key, frontier, and provisional topk
+                # workspace headroom. Do not reclaim the stock fallback reserve.
+                active_rows = min(window_rows, max(1, prefill_budget // (16*score_block)))
+                owners = (active_rows+7)//8
+                prefill_extra += owners * (24*score_block + 128*(topk_tokens+1))
             max_logits_bytes += prefill_extra
         _ = torch.empty(
             max_logits_bytes, dtype=torch.uint8, device=hidden_states.device
@@ -1086,6 +1094,7 @@ def sparse_attn_indexer(
                                 get_tp_group(), layer_name=k_cache_prefix,
                                 direct_bf16=os.environ.get("KIMI_SM80_PREFILL_DIRECT_BF16", "0") == "1",
                                 key_reuse=os.environ.get("KIMI_SM80_PREFILL_KEY_REUSE", "0") == "1",
+                                score_block=int(os.environ.get("KIMI_SM80_PREFILL_SCORE_BLOCK", "0")),
                             ):
                                 # DCP=1: no later consumer of these logits.
                                 logits = q_slice.new_empty((0, 0), dtype=torch.float32)

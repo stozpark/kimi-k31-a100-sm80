@@ -47,11 +47,12 @@ def validate_startup(config) -> None:
     prefill_reuse = os.environ.get("KIMI_SM80_PREFILL_KEY_REUSE", "0")
     score_block = os.environ.get("KIMI_SM80_PREFILL_SCORE_BLOCK", "0")
     fused_score = os.environ.get("KIMI_SM80_PREFILL_FUSED_SCORE", "0")
+    paged_prefill = os.environ.get("KIMI_SM80_PREFILL_PAGED_KV", "off")
     tp = get_tp_group()
     if tp.world_size > 1:
         flags = [None] * tp.world_size
-        dist.all_gather_object(flags, (mode, pair, direct, audit, prefill, prefill_codec, prefill_reuse, score_block, fused_score), group=tp.cpu_group)
-        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "0" or x[8] != "0" for x in flags):
+        dist.all_gather_object(flags, (mode, pair, direct, audit, prefill, prefill_codec, prefill_reuse, score_block, fused_score, paged_prefill), group=tp.cpu_group)
+        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "0" or x[8] != "0" or x[9] != "off" for x in flags):
             if any(x != flags[0] for x in flags):
                 raise RuntimeError("TP indexer mode/pair/codec/audit/prefill differs across TP ranks")
     if audit not in ("0", "1"):
@@ -73,7 +74,9 @@ def validate_startup(config) -> None:
     if prefill not in ("off", "shadow", "guarded", "shadow-rows", "guarded-rows"):
         raise RuntimeError("invalid KIMI_SM80_PREFILL_SHARD")
     pc = config.parallel_config
-    if prefill != "off":
+    if paged_prefill not in ("off", "shadow", "guarded") or (paged_prefill != "off" and prefill != "off"):
+        raise RuntimeError("invalid paged prefill configuration")
+    if prefill != "off" or paged_prefill != "off":
         if (not current_platform.is_cuda()
                 or not current_platform.is_device_capability(80)
                 or tp.world_size != 8 or pc.tensor_parallel_size != 8
@@ -82,11 +85,12 @@ def validate_startup(config) -> None:
                 or pc.prefill_context_parallel_size != 1
                 or pc.decode_context_parallel_size != 1
                 or config.scheduler_config.max_num_seqs != 1
-                or (prefill.startswith("shadow") and not config.model_config.enforce_eager)):
+                or ((prefill.startswith("shadow") or paged_prefill == "shadow")
+                    and not config.model_config.enforce_eager)):
             raise RuntimeError("Prefill sharding requires SM80 C1 TP8 PP3/4, PCP=DCP=1, no EP; shadow requires eager")
         if not all(in_the_same_node_as(tp.cpu_group, source_rank=0)):
             raise RuntimeError("Prefill sharding requires node-local TP8")
-        init_logger(__name__).info("Experimental SM80 prefill query sharding: %s", prefill)
+        init_logger(__name__).info("Experimental SM80 prefill query sharding: %s; paged: %s", prefill, paged_prefill)
     if mode == "off":
         return
     if (mode not in ("rows", "rows-compact", "rows-guarded", "context", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset") or pair != "0"

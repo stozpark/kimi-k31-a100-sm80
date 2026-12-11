@@ -1587,3 +1587,151 @@ Marlin/MoE knobs must be benchmarked independently; do not infer that
 an alternative experimental MXFP4 backend is faster or mathematically
 equivalent. Keep the 31+ tok/s known-good decode path and the real
 model performance gate separate.
+
+### KDA prefill metadata and complete Akk store ablations (2026-12-11)
+
+The paired TP8 row-sharding real-model performance decision remains
+FAIL_REGRESSION / NOT_ADOPTED. Do not enable it when qualifying these
+independent KDA changes. New default-off launcher option:
+
+```sh
+--graph eager --kda-prefill-plan metadata
+--graph eager --kda-prefill-plan metadata-store
+```
+
+Use one mode per run. Both require isolated SM80 Kimi 93-layer C1
+node-local TP8 PP3/4 text-only, no EP/PCP/DCP, no experimental
+prefill sharding/local pair/paged prefill/static PP, fresh startup
+profiling. Startup checks the setting across stages. The new plan is
+constructed only for pure prefill with exactly one request, one
+positive query extent and no decode/spec-decode tokens, matching
+CPU sequence offsets [0,T] and the actual token count. Unsupported
+CPU metadata returns the original path. An unexpected device/CPU
+offset discrepancy on the candidate plan triggers an asynchronous
+device assertion (fatal worker error, NOT a recoverable fallback).
+The new optional plan belongs to the current metadata object, not
+a process-wide cache; reuse with a different source sequence tensor,
+shape/device/dtype or chunk size is rejected. Only the safe-gate
+Triton KDA path consumes it, using the same varlen kernels and
+chunk size 64. Other backends/unsafe-gate paths retain stock math.
+Look for the worker log "SM80 KDA C1 prefill plan dispatched" to
+establish that the experiment was actually reached; a startup flag
+or this once-only dispatch log is not an exhaustive coverage or
+correctness pass.
+
+The pinned prepare_chunk_indices computes GPU chunk counts, uses
+.tolist(), builds the indices on CPU and copies them back. It has
+an eight-entry tensor-identity cache, so this is not necessarily
+a per-layer synchronization. The metadata mode directly constructs
+the identical [0,chunk_id] rows from the existing CPU offsets and
+int64 [0,ceil(T/64)] chunk offsets (the dtype of the pinned cumsum).
+Both use the existing async host-to-device transfer helper.
+The original GPU offsets are retained as kernel inputs. An async
+device consistency check is added before use. The same index tensor
+is passed to the safe-gate intra, gate/cumsum, recomputation,
+recurrent-state and output kernels; the explicit offset tensor goes
+to the recurrent-state kernel. No recurrent update, gate, normalization,
+dot precision, checkpoint, input shape or sequence order is changed.
+Actual savings may be small or negative because stock metadata is
+cached across layers and the new guard/transfer has a cost.
+
+The metadata-store mode additionally removes the separate zeros
+allocation for the inverse Akk buffer. The pinned fused inter/solve
+writes ten of sixteen 16x16 blocks of each 64x64 inverse (including
+diagonal blocks). The six upper off-diagonal blocks were supplied
+by the initial zero fill. The new specialized store writes those six
+blocks as +0 with the same live-row masks, after the original ten
+stores. The new allocation is empty ONLY in the validated C1
+safe-gate BT64/BC16 mode. Every valid row's 64 columns are covered
+exactly once, including partial last chunks. The existing dot,
+triangular solve, dtypes and lower/diagonal store expressions are
+unchanged. The existing autotune key is retained to permit a matched
+same-process stock/candidate config; a new process may still select a
+different autotune config. Do not claim actual GPU bit parity from
+this source-level argument.
+
+For full 64-token chunks, the old logical writes are one full
+zero fill plus ten block stores; the new logical writes are sixteen
+block stores, saving ten blocks' worth of writes (0.625 times the
+Akk payload, or 38.46% of the old logical writes to Akk). Actual
+memory traffic, register pressure, allocator effects, kernel time
+and TTFT must be measured. This is not a reduction of persistent
+FP32 KDA state or of the allocated Akk buffer size.
+
+A100 component qualification (not run here):
+
+```sh
+python tests/gpu_sm80_kda_prefill_plan.py --tokens 1 16 63 64 65 129 4096
+```
+
+Use actual TP-local head count/dim via --heads/--dim. Test stock
+A/A first, compare actual GPU-generated metadata, all Akk bytes
+(including upper zero blocks), actual KDA outputs, FP32 final state
+and checkpoint state (for T>64), both zero and nonzero initial state.
+The benchmark times stock, metadata and metadata-store full calls
+with fresh sequence tensor identities, so the component timing
+includes cross-forward setup. This does NOT reproduce real-model
+amortization across 69 KDA layers. Require exact byte equality,
+no new NaNs and actual dispatch. Then compare matched real-model
+stock/metadata/metadata-store cold and warm TTFT, tokens/logits,
+KDA/cache state, prefix hits and 1M fit; keep the known-good decode
+settings and separate graph qualification. Do not deploy based on
+component speed alone.
+
+#### Real-model component profiler
+
+Existing PP layer profile now accepts --pp-profile-components, only
+for sampled prefill. Use separate stock eager diagnostics, for example:
+
+```sh
+--graph eager --prefill-shard off --prefill-local-pair off \
+--kda-prefill-plan off --pp-layer-profile stock-prefill-long-a \
+--pp-profile-components --pp-profile-phase prefill \
+--pp-profile-context 900000 1048576 --pp-profile-limit 8
+```
+
+Collect every worker's logs for the same startup/label, then:
+
+```sh
+python scripts/sm80_pp_plan.py --stages 3 --components \
+  --scenario stock-prefill-long-a 1 logs/node*.log \
+  --out pp_component_report.json
+```
+
+The hooks measure each layer's inclusive attention and MLP module
+spans with CUDA events; KimiK3DeltaAttention, KimiK3DSAAttention,
+KimiMoE and KimiMLP are classified separately, with a layer remainder.
+Nested DSA indexer timings are included only if an actual module hook
+is observed on the same stream. Fused/direct calls or auxiliary-stream
+execution can bypass those timings; report missing coverage, not
+zero time. The nested indexer is never added to attention twice.
+The offline analyzer validates matched all-rank/step/layer profiles and
+takes each layer's slowest measured TP lane, using the components of
+that SAME lane (not independent per-component maxima). Fractions are
+based on the sum of inclusive layer spans over sampled steps, not
+end-to-end TTFT or a causal critical-path attribution. Hooks, event
+synchronization and stream waits affect diagnostics. Stage/embedding/
+sampling/PP costs and overlapped auxiliary work may not be fully
+represented. Use bounded Nsight traces to locate individual Marlin
+W13/W2/activation/route costs and KDA internal kernels before selecting
+another algorithm. No new Marlin arithmetic/backend change was made.
+
+CPU validation executed: 5/5 new metadata/store tests, 3/3 new
+component profile tests, 13/13 existing profiling/planner regressions
+on PyTorch 2.10.0+cpu. Verified actual copied helper/profiler/planner
+and test source blobs:
+- sm80_kda_prefill_plan.py 8c0afe60e84ebc5e29518d2a4f6086f8151d0020
+- tests/test_sm80_kda_prefill_plan.py 50b8fbbf31710bb56c4988969cf069e707d47f52
+- sm80_pp_layer_profile.py ff7e2c8cf3b4fba57ecd2625e21e9cb232843a06
+- scripts/sm80_pp_plan.py 28cd418b36c0c2f242f82b5b06e6f438febb0e8e
+- tests/test_sm80_component_profile.py 306b79c349a3371f445faf0bead6de6059f29cdb
+
+The KDA CPU test compares 624 integer length/dtype cases to the pinned
+formula and executes actual extracted store address/mask expressions
+with NumPy to check disjoint complete coverage and the upper-block
+zeros. The locally executed store test uses the copied kernel excerpt,
+not a Triton kernel or the full upstream overlay. Component tests use
+real PyTorch hooks with mocked CUDA events and synthetic all-rank
+reports. No A100, actual vLLM worker integration, full Triton
+compilation, actual GPU parity, or TTFT gain was verified in this
+session. Deployment remains PENDING_REAL_MODEL.

@@ -74,7 +74,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     k = out.shape[1]
     if (mode not in PREFILL_MODES or tp.world_size != 8
             or torch.cuda.is_current_stream_capturing()
-            or not 32 <= rows <= 12288 or width < 4096
+            or not (8 if mode in ROW_MODES else 32) <= rows <= 12288 or width < 4096
             or q.shape != (rows, 32, 128) or q.dtype != torch.float8_e4m3fn
             or weights.shape != (rows, 32) or weights.dtype != torch.float32
             or ks.shape != (rows,) or ke.shape != (rows,)
@@ -169,6 +169,8 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     owner_ok = all(same_bits(local[row-first, :lengths[row]],
                              full[row, :lengths[row]])
                    for row in range(first,last))
+    # Do not hold owner scores during subsequent full-window repair.
+    del local
     valid, ties = row_selection(full, lengths, result)
     proposed = gathered[:, :k].contiguous()
     candidate_valid, candidate_ties = row_selection(full, lengths, proposed)

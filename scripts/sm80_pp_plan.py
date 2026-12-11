@@ -206,7 +206,7 @@ def optimize(scenarios, p, *, forbidden=(), memory=None, baseline=None):
     return result
 
 
-def summarize_windows(rows):
+def summarize_windows(rows, expected_stages=None):
     """Use the newest cumulative snapshot per worker; no double-counting."""
     latest = {}
     for x in rows:
@@ -238,11 +238,21 @@ def summarize_windows(rows):
                     a[f] += b[f]
     total = sum(v["windows"] for v in by_route.values())
     pairs = sum(v["allocated_pairs"] for v in by_route.values())
-    eligible = sum(v["windows"] for k,v in by_route.items() if k.startswith(("shadow:","guarded:")))
+    active = [v for k,v in by_route.items() if k.startswith(("shadow:","guarded:"))]
+    eligible = sum(v["windows"] for v in active)
+    live_windows = sum(v["live_windows"] for v in by_route.values())
+    live_pairs = sum(v["live_pairs"] for v in by_route.values())
     return dict(denominator="observed dense SM80 FP32 pure-prefill windows, layer-window weighted",
                 workers=len(latest),stages=sorted(stages),windows=total,
                 candidate_window_fraction=eligible/total if total else None,
+                candidate_allocated_pair_fraction=(sum(v["allocated_pairs"] for v in active)/pairs if pairs else None),
+                live_pairs=live_pairs if live_windows==total else None,
+                candidate_live_pair_fraction=(sum(v["live_pairs"] for v in active)/live_pairs
+                                              if live_windows==total and live_pairs else None),
+                missing_stage_logs=(sorted(set(range(expected_stages))-set(stages))
+                                    if expected_stages is not None else None),
                 allocated_pairs=pairs,by_route=by_route,
+                stage_bins=[dict(stage=x["stage"], bins=x["bins"]) for x in latest.values()],
                 histogram=[dict(route=k[0],rows_log2=k[1],width_log2=k[2],**v)
                            for k,v in sorted(hist.items())],
                 gate="DIAGNOSTIC_ONLY_NOT_MODEL_QUALIFICATION")
@@ -262,7 +272,7 @@ def main():
     if bool(a.windows)==bool(a.scenario):
         p.error("select --windows or --scenario")
     if a.windows:
-        result=summarize_windows(records(a.windows,WINDOW_MARKER))
+        result=summarize_windows(records(a.windows,WINDOW_MARKER),a.stages)
     else:
         scenarios=[]
         for args in a.scenario:

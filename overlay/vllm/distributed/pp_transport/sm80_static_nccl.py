@@ -31,12 +31,17 @@ class Edge:
         self.fields = fields
         self.tp = tp
         self.mode = mode
+        if not fields:
+            raise ValueError("missing PP receiver schema")
+        if mode == "overlap":
+            # Variable-width layouts are computed per step. The dedicated
+            # transport owns its bounded wire buffers and completion events.
+            self.plans = {}
+            return
         self.plans = {
             rows: packet_layout(fields, rows, tp)
             for rows in range(1, max_rows + 1)
         }
-        if not fields:
-            raise ValueError("missing PP receiver schema")
         if mode in ("packed", "graph"):
             capacity = max(size for _, size in self.plans.values())
             self.packet = torch.empty(capacity, dtype=torch.uint8, device=device)
@@ -121,13 +126,22 @@ class StaticNcclPP:
         self.mode = mode
         self.fused_pack = fused_pack
         self.graph_transport = None
+        self.overlap_transport = None
         runner = worker.model_runner
         config = worker.vllm_config
         persistent = runner.intermediate_tensors
         self.persistent = None if persistent is None else persistent.tensors
         handler = runner.pp_handler
         reasons = []
-        if mode not in ("direct", "packed", "graph") or not 1 <= max_rows <= 8:
+        if mode == "overlap":
+            if (not 9 <= max_rows <= min(16384, config.scheduler_config.max_num_batched_tokens)
+                    or not config.model_config.enforce_eager or pack_sampled or fused_pack
+                    or self.tp.world_size != 8 or self.pp.world_size not in (3,4)
+                    or config.parallel_config.enable_expert_parallel
+                    or getattr(config, "kv_transfer_config", None) is not None
+                    or getattr(config, "ec_transfer_config", None) is not None):
+                reasons.append("overlap needs eager C1 TP8 PP3/4, 9..16384 rows, no EP/connector/pack")
+        elif mode not in ("direct", "packed", "graph") or not 1 <= max_rows <= 8:
             reasons.append("invalid static PP mode or row limit")
         if fused_pack and mode not in ("packed", "graph"):
             reasons.append("fused pack needs packed or graph transport")
@@ -221,12 +235,20 @@ class StaticNcclPP:
             from vllm.distributed.pp_transport.sm80_pp_graph import GraphPP
 
             self.graph_transport = GraphPP(self, device)
+        if mode == "overlap":
+            from vllm.distributed.pp_transport.sm80_pp_overlap import OverlapPP
+
+            self.overlap_transport = OverlapPP(self, device)
         self.logged_send = False
         self.logged_recv = False
         logger.info("SM80 static PP enabled: mode=%s rows<=%d sampled=%s fused_pack=%s",
                     mode, max_rows, pack_sampled, fused_pack)
 
     def eligible(self, scheduler_output):
+        if self.mode == "overlap":
+            from vllm.distributed.pp_transport.sm80_pp_overlap import eligible_rows
+
+            return eligible_rows(scheduler_output, self.max_rows)
         rows = scheduler_output.total_num_scheduled_tokens
         # Adaptive verification, DP padding, PCP and sequence sharding are
         # excluded at startup, so these rows match the unpadded model output.
@@ -240,6 +262,14 @@ class StaticNcclPP:
         if fields_of(tensors) != edge.fields or any(
                 t.shape[0] != rows or not t.is_cuda for t in tensors.values()):
             raise RuntimeError("static PP send schema/rows mismatch; abort run")
+        if self.overlap_transport is not None:
+            self.overlap_transport.send(tensors, rows)
+            if not self.logged_send:
+                logger.info("SM80 PP overlap send selected rows=%d", rows)
+                self.logged_send = True
+            # The separate wire ring owns the send lifetime; do not insert
+            # the stock blanket wait before the next forward.
+            return []
         slots, size = edge.plans[rows]
         dst = self.pp.ranks[self.pp.rank_in_group + 1]
         group = self.pp.device_group
@@ -274,6 +304,11 @@ class StaticNcclPP:
 
         edge = self.recv_edge
         assert edge is not None and self.persistent is not None
+        if self.overlap_transport is not None:
+            if not self.logged_recv:
+                logger.info("SM80 PP overlap recv selected rows=%d", rows)
+                self.logged_recv = True
+            return self.overlap_transport.recv(rows)
         slots, size = edge.plans[rows]
         src = self.pp.ranks[self.pp.rank_in_group - 1]
         group = self.pp.device_group
@@ -319,7 +354,14 @@ class StaticNcclPP:
         return AsyncIntermediateTensors(out, comm_handles=handles,
                                         comm_postprocess=postprocess)
 
+    def flush_pending(self):
+        if self.overlap_transport is not None:
+            self.overlap_transport.drain()
+
     def close(self):
+        if self.overlap_transport is not None:
+            self.overlap_transport.close()
+            self.overlap_transport = None
         if self.graph_transport is not None:
             self.graph_transport.close()
             self.graph_transport = None

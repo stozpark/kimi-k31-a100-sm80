@@ -51,6 +51,7 @@ def validate_startup(config) -> None:
     long_context_only = os.environ.get("KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY", "0")
     audit_scope = os.environ.get("KIMI_SM80_PREFILL_AUDIT_SCOPE", "off")
     profile_mode = os.environ.get("KIMI_SM80_PREFILL_WINDOW_PROFILE", "off")
+    local_pair = os.environ.get("KIMI_SM80_PREFILL_LOCAL_PAIR", "off")
     dynamic_certificate = os.environ.get("KIMI_SM80_PREFILL_DYNAMIC_CERTIFICATE", "0")
     regression_trace = os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0")
     tp = get_tp_group()
@@ -70,8 +71,8 @@ def validate_startup(config) -> None:
             raise RuntimeError("static PP, layer profile or memory configuration differs across world ranks")
     if tp.world_size > 1:
         flags = [None] * tp.world_size
-        dist.all_gather_object(flags, (mode, pair, direct, audit, prefill, prefill_codec, prefill_reuse, score_block, fused_score, paged_prefill, long_context_only, audit_scope, profile_mode, dynamic_certificate, regression_trace), group=tp.cpu_group)
-        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "0" or x[8] != "0" or x[9] != "off" or x[10] != "0" or x[11] != "off" or x[12] != "off" or x[13] != "0" or x[14] != "0" for x in flags):
+        dist.all_gather_object(flags, (mode, pair, direct, audit, prefill, prefill_codec, prefill_reuse, score_block, fused_score, paged_prefill, long_context_only, audit_scope, profile_mode, dynamic_certificate, regression_trace, local_pair), group=tp.cpu_group)
+        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "0" or x[8] != "0" or x[9] != "off" or x[10] != "0" or x[11] != "off" or x[12] != "off" or x[13] != "0" or x[14] != "0" or x[15] != "off" for x in flags):
             if any(x != flags[0] for x in flags):
                 raise RuntimeError("TP indexer mode/pair/codec/audit/prefill differs across TP ranks")
     if audit not in ("0", "1"):
@@ -95,7 +96,7 @@ def validate_startup(config) -> None:
              or prefill_codec != "0" or score_block != "0" or fused_score != "0"))):
         raise RuntimeError("long-context policy requires isolated paired row sharding")
     from vllm.v1.attention.ops.sm80_prefill_telemetry import parse_scope
-    if parse_scope(audit_scope) is not None and not prefill.startswith("shadow"):
+    if parse_scope(audit_scope) is not None and not (prefill.startswith("shadow") or local_pair == "shadow"):
         raise RuntimeError("bounded prefill audit requires shadow mode")
     if profile_mode not in ("off", "shape", "live"):
         raise RuntimeError("invalid prefill window profile mode")
@@ -127,7 +128,8 @@ def validate_startup(config) -> None:
                 or pc.pipeline_parallel_size not in (3,4) or pc.data_parallel_size != 1
                 or pc.prefill_context_parallel_size != 1 or pc.decode_context_parallel_size != 1
                 or pc.enable_expert_parallel or config.scheduler_config.max_num_seqs != 1
-                or prefill.startswith("shadow") or profile_mode != "off" or paged_prefill != "off"
+                or prefill.startswith("shadow") or local_pair == "shadow"
+                or profile_mode != "off" or paged_prefill != "off"
                 or os.environ.get("KIMI_SM80_PP_LAYER_PROFILE","off") != "off"):
             raise RuntimeError("invalid eager C1 prefill regression trace configuration")
         if not all(in_the_same_node_as(tp.cpu_group, source_rank=0)):
@@ -153,13 +155,17 @@ def validate_startup(config) -> None:
                 or pc.enable_expert_parallel or config.scheduler_config.max_num_seqs != 1
                 or os.environ.get("KIMI_SM80_STATIC_PP", "off") != "off"
                 or profile_mode != "off" or prefill.startswith("shadow")
-                or paged_prefill == "shadow" or audit == "1"):
+                or paged_prefill == "shadow" or local_pair == "shadow" or audit == "1"):
             raise RuntimeError("invalid eager PP layer profiling configuration")
         if not all(in_the_same_node_as(tp.cpu_group, source_rank=0)):
             raise RuntimeError("PP layer profiling requires node-local TP8")
     if paged_prefill not in ("off", "shadow", "guarded") or (paged_prefill != "off" and prefill != "off"):
         raise RuntimeError("invalid paged prefill configuration")
-    if prefill != "off" or paged_prefill != "off":
+    if local_pair not in ("off","shadow","active") or (local_pair != "off" and
+            (prefill != "off" or paged_prefill != "off"
+             or os.environ.get("KIMI_SM80_STATIC_PP","off") != "off")):
+        raise RuntimeError("invalid rank-local paired prefill configuration")
+    if prefill != "off" or paged_prefill != "off" or local_pair != "off":
         if (not current_platform.is_cuda()
                 or not current_platform.is_device_capability(80)
                 or tp.world_size != 8 or pc.tensor_parallel_size != 8
@@ -168,12 +174,12 @@ def validate_startup(config) -> None:
                 or pc.prefill_context_parallel_size != 1
                 or pc.decode_context_parallel_size != 1
                 or config.scheduler_config.max_num_seqs != 1
-                or ((prefill.startswith("shadow") or paged_prefill == "shadow")
+                or ((prefill.startswith("shadow") or paged_prefill == "shadow" or local_pair == "shadow")
                     and not config.model_config.enforce_eager)):
             raise RuntimeError("Prefill sharding requires SM80 C1 TP8 PP3/4, PCP=DCP=1, no EP; shadow requires eager")
         if not all(in_the_same_node_as(tp.cpu_group, source_rank=0)):
             raise RuntimeError("Prefill sharding requires node-local TP8")
-        init_logger(__name__).info("Experimental SM80 prefill query sharding: %s; paged: %s", prefill, paged_prefill)
+        init_logger(__name__).info("Experimental SM80 prefill query sharding: %s; paged: %s; local pair: %s", prefill, paged_prefill, local_pair)
     if mode == "off":
         return
     if (mode not in ("rows", "rows-compact", "rows-guarded", "context", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset") or pair != "0"

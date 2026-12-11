@@ -24,7 +24,8 @@ from vllm.distributed.parallel_state import (
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 from vllm.v1.attention.ops.mqa_logits_triton import fp8_paged_mqa_logits_triton as score
 from vllm.v1.attention.ops.sm80_tp_indexer import (
-    balanced_context_score, context_score, join_context_scores, row_ends, score_row, sharded_topk,
+    balanced_context_score, balanced_offset_score, context_score,
+    join_context_scores, row_ends, score_row, sharded_topk,
 )
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -93,7 +94,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
             return result
         assert sharded_topk(mode, q, cache, weights, lens, table, cap,
                             indices, result, "auto", cap, tp,
-                            guard_status=guard_status if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced") else None)
+                            guard_status=guard_status if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset") else None)
         return result
 
     guard_status = torch.zeros((), device=device, dtype=torch.bool)
@@ -110,14 +111,14 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
         return result
 
     def check_guard(label):
-        if mode not in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced"):
+        if mode not in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset"):
             return
         expected = ambiguous.any()
         # Rejecting an otherwise unique cutoff is safe, but it must not
         # silently qualify the optimization as fast. Report separately and
         # optionally fail the component qualification on any such event.
         conservative = guard_status & ~expected
-        permit_conservative = (mode in ("context-merge", "context-merge-fused", "context-merge-balanced")
+        permit_conservative = (mode in ("context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset")
                                and not require_fast_path)
         match = (guard_status == expected) | (conservative & permit_conservative)
         ok = match.to(torch.int32)
@@ -139,10 +140,16 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
             actual = score(q, cache, weights, lens, table, cap, indices,
                            direct_bf16=True)
             lhs, rhs = ref[live], actual[live]
-        elif mode == "context-merge-balanced":
-            local, start, lengths = balanced_context_score(
-                q, cache, weights, lens, table, cap, indices,
-                tp.rank_in_group, tp.world_size)
+        elif mode in ("context-merge-balanced", "context-merge-balanced-offset"):
+            if mode == "context-merge-balanced-offset":
+                local, start, lengths, actual_ends = balanced_offset_score(
+                    q, cache, weights, lens, table, cap, indices,
+                    tp.rank_in_group, tp.world_size)
+                assert torch.equal(actual_ends, row_ends(lens,b,n).clamp(max=cap))
+            else:
+                local, start, lengths = balanced_context_score(
+                    q, cache, weights, lens, table, cap, indices,
+                    tp.rank_in_group, tp.world_size)
             # Compare every shard against every rank's own stock score row.
             # The host reads below are for the test oracle only, never runtime.
             gathered = tp.all_gather(local, dim=0).reshape(tp.world_size, rows, -1)
@@ -205,7 +212,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
         equal_order = bool(order_rows.all())
         # Guarded stock fallback must preserve every unique-boundary set.
         # Different tied IDs are legitimate ONLY for an ambiguous stock row.
-        allowed_set = equal_set or (mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "codec") and ambiguous is not None
+        allowed_set = equal_set or (mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset", "codec") and ambiguous is not None
                                     and bool((eq_rows | ambiguous).all()))
         status = torch.tensor([int(equal_set), int(equal_order), int(allowed_set)], device=device)
         dist.all_reduce(status, op=dist.ReduceOp.MIN)
@@ -227,7 +234,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
         # When the guard takes the original local stock path, independent
         # ranks need not return identical ordering or tied sets.
         require_order = require_order and not (
-            mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced") and bool(guard_status))
+            mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset") and bool(guard_status))
         check_ids(gathered[0], ids, label, require_order=require_order)
 
     def check_exact_cutoff(ids, label):
@@ -281,7 +288,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
 
         # Do not pretend different tied sets are numerically equivalent.
         # The guarded path is qualified by the stock-fallback certificate.
-        if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "codec"):
+        if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset", "codec"):
             has_tie = ambiguous.any().to(torch.int32)
             dist.all_reduce(has_tie, op=dist.ReduceOp.MAX)
             if bool(has_tie):
@@ -317,7 +324,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
 
     qualify_set = diagnose_order or exact_set
     check_scores("fp32_scores")
-    if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "codec"):
+    if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset", "codec"):
         ambiguous = census()
     a = stock()
     if qualify_set:
@@ -355,7 +362,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
     if pages > 2:
         table[0, 1] = -1
     graph.replay()
-    if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "codec"):
+    if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset", "codec"):
         ambiguous = census()
     check_guard("guard_changed_pages")
     check_scores("fp32_changed_pages")
@@ -367,7 +374,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
     # Restore original metadata before performance measurement.
     lens.copy_(saved_lens)
     table.copy_(saved_table)
-    if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "codec"):
+    if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset", "codec"):
         ambiguous = census()
     if cap == length and length > 32768:
         # Capture on a short live context using the real configured cap,
@@ -382,7 +389,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
                 grown = candidate()
         lens.copy_(saved_lens)
         growth_graph.replay()
-        if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "codec"):
+        if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset", "codec"):
             ambiguous = census()
         check_guard("guard_growth")
         check_scores("fp32_growth")
@@ -391,7 +398,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
             check_exact_cutoff(grown, "candidate_growth_exact_cutoff")
             check_rank_ids(grown, "candidate_growth_rank_agreement",
                            require_order=(mode in ("rows", "rows-compact", "rows-guarded")))
-    if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced"):
+    if mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset"):
         # Replay the SAME graph with a guaranteed partial cutoff tie and
         # restore original data. This checks the fallback is a device decision,
         # not a host branch frozen at graph capture.
@@ -433,7 +440,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
         return worst.item()
 
     t0, t1 = timed(stock), timed(candidate)
-    guarded = mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced")
+    guarded = mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset")
     timed_fallback = bool(guard_status) if guarded else None
     if tp.rank_in_group == 0:
         print(dict(mode=mode, length=length, context_cap=cap, rows=rows, layout=layout,
@@ -446,7 +453,7 @@ def run(tp, length, rows, mode, layout, repeats, ties=False,
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--mode", choices=["rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused", "context-merge-balanced","codec"], required=True)
+    p.add_argument("--mode", choices=["rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset","codec"], required=True)
     p.add_argument("--lengths", type=int, nargs="+", default=[32768, 262144, 1048576])
     p.add_argument("--rows", type=int, nargs="+", default=[5])
     p.add_argument("--layouts", nargs="+", choices=["native1d","native2d","flat"],
@@ -477,7 +484,7 @@ def main():
             or (a.exact_set and a.diagnose_order)
             or (a.mode in ("rows","rows-compact","rows-guarded") and min(a.rows) < 2)
             or (a.direct_bf16 and a.mode != "rows-guarded")
-            or (a.mode in ("rows-guarded","context-merge","context-merge-fused", "context-merge-balanced","codec") and not (a.exact_set or a.diagnose_order))):
+            or (a.mode in ("rows-guarded","context-merge","context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset","codec") and not (a.exact_set or a.diagnose_order))):
         p.error("invalid lengths/rows/repeats/page-size/context-cap")
     os.environ["KIMI_SM80_MQA_PAIR"] = "0"
     os.environ["KIMI_SM80_MQA_DIRECT_BF16"] = "1" if a.direct_bf16 else "0"
@@ -513,7 +520,7 @@ def main():
                                order_failures=failures), flush=True)
                 else:
                     print(dict(component_gate=("PASS_GUARDED_EXACT_SET"
-                                               if a.mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced") else
+                                               if a.mode in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset") else
                                                "PASS_EXACT_SET" if a.exact_set else "PASS_ORDERED"),
                                deployment_gate="PENDING_FULL_MODEL_QUALITY",
                                order_failures=failures), flush=True)

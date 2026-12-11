@@ -768,9 +768,9 @@ def sparse_attn_indexer(
             # directly into the stock-shaped matrix; compact owns only 1 row.
             # Keep the normal profiling bound too, since unsupported shapes
             # still use the stock scorer.
-            if shard_mode in ("context", "context-merge", "context-merge-fused", "context-merge-balanced"):
+            if shard_mode in ("context", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset"):
                 extra_bound = 4 * max_decode_tokens * (3 * padded_width + padded_width // 8)
-                if shard_mode in ("context-merge", "context-merge-fused", "context-merge-balanced"):
+                if shard_mode in ("context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset"):
                     # Retain conservative full-score fallback accounting, plus
                     # provisional candidate sort/certificate scratch allowance.
                     # CUDA graph memory profiling remains required on target.

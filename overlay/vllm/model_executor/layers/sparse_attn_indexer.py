@@ -802,6 +802,10 @@ def sparse_attn_indexer(
                 active_rows = min(window_rows, max(1, prefill_budget // (16*score_block)))
                 owners = (active_rows+7)//8
                 prefill_extra += owners * (24*score_block + 128*(topk_tokens+1))
+                if os.environ.get("KIMI_SM80_PREFILL_FUSED_SCORE", "0") == "1":
+                    # Compaction verification and optional actual-score audit
+                    # have additional transient buffers; retain dense reserve.
+                    prefill_extra += owners * (16*score_block + 64*(topk_tokens+1))
             max_logits_bytes += prefill_extra
         _ = torch.empty(
             max_logits_bytes, dtype=torch.uint8, device=hidden_states.device
@@ -1095,6 +1099,7 @@ def sparse_attn_indexer(
                                 direct_bf16=os.environ.get("KIMI_SM80_PREFILL_DIRECT_BF16", "0") == "1",
                                 key_reuse=os.environ.get("KIMI_SM80_PREFILL_KEY_REUSE", "0") == "1",
                                 score_block=int(os.environ.get("KIMI_SM80_PREFILL_SCORE_BLOCK", "0")),
+                                fused_score=os.environ.get("KIMI_SM80_PREFILL_FUSED_SCORE", "0") == "1",
                             ):
                                 # DCP=1: no later consumer of these logits.
                                 logits = q_slice.new_empty((0, 0), dtype=torch.float32)

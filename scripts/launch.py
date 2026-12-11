@@ -86,8 +86,10 @@ def command(a):
         raise ValueError("TP indexer sharding requires C1 TP8 PP3/4 text DSpark, no EP/pair/static PP")
     if a.prefill_shard != "off" and (tp != 8 or pp not in (3,4)
             or a.seqs != 1 or not a.text_only or a.ep or a.pp_static != "off"
-            or (a.prefill_shard == "shadow" and a.graph != "eager")):
+            or (a.prefill_shard.startswith("shadow") and a.graph != "eager")):
         raise ValueError("Prefill sharding requires text C1 TP8 PP3/4, no EP/static PP; shadow requires eager")
+    if a.prefill_direct_bf16 and a.prefill_shard == "off":
+        raise ValueError("prefill direct BF16 requires an explicit prefill sharding mode")
     if a.tp_indexer_audit and (a.graph != "eager" or a.tp_indexer_shard not in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset")):
         raise ValueError("TP indexer audit requires eager execution and a guarded sharding mode")
     if a.mqa_direct_bf16 and (a.mqa_pair or a.tp_indexer_shard not in ("off", "rows-guarded")):
@@ -186,8 +188,10 @@ def parser():
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
     p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused","context-merge-balanced", "context-merge-balanced-offset"], default="off",
                    help="experimental DSA decode: guarded rows/context-merge preserve stock on ambiguous boundaries")
-    p.add_argument("--prefill-shard", choices=["off","shadow","guarded"], default="off",
+    p.add_argument("--prefill-shard", choices=["off","shadow","guarded","shadow-rows","guarded-rows"], default="off",
                    help="experimental TP8 pure-prefill row sharding; shadow returns stock, guarded requires GPU/model qualification")
+    p.add_argument("--prefill-direct-bf16", action="store_true",
+                   help="experimental exact E4M3FN bit conversion for sharded prefill candidate only")
     p.add_argument("--tp-indexer-audit", action="store_true", help="eager-only shadow audit; return stock indices, not candidate")
     p.add_argument("--mqa-direct-bf16", action="store_true",
                    help="opt-in exact FP8 byte to BF16 decode, rank-local or guarded rows")
@@ -245,6 +249,7 @@ def main():
     env['KIMI_SM80_TP_INDEXER_SHARD']=a.tp_indexer_shard
     env['KIMI_SM80_TP_INDEXER_AUDIT']='1' if a.tp_indexer_audit else '0'
     env['KIMI_SM80_PREFILL_SHARD']=a.prefill_shard
+    env['KIMI_SM80_PREFILL_DIRECT_BF16']='1' if a.prefill_direct_bf16 else '0'
     env['KIMI_SM80_MQA_DIRECT_BF16']='1' if a.mqa_direct_bf16 else '0'
     if a.tp_indexer_shard != 'off' or a.mqa_direct_bf16 or a.prefill_shard != 'off':
         env['VLLM_ENABLE_STARTUP_PLAN']='0'

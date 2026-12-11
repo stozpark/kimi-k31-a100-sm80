@@ -51,6 +51,8 @@ def validate_startup(config) -> None:
     long_context_only = os.environ.get("KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY", "0")
     audit_scope = os.environ.get("KIMI_SM80_PREFILL_AUDIT_SCOPE", "off")
     profile_mode = os.environ.get("KIMI_SM80_PREFILL_WINDOW_PROFILE", "off")
+    dynamic_certificate = os.environ.get("KIMI_SM80_PREFILL_DYNAMIC_CERTIFICATE", "0")
+    regression_trace = os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0")
     tp = get_tp_group()
     # The optional PP transport must agree across stages as well as TP lanes.
     # All SM80 PP workers join, even when their local option is off.
@@ -68,8 +70,8 @@ def validate_startup(config) -> None:
             raise RuntimeError("static PP, layer profile or memory configuration differs across world ranks")
     if tp.world_size > 1:
         flags = [None] * tp.world_size
-        dist.all_gather_object(flags, (mode, pair, direct, audit, prefill, prefill_codec, prefill_reuse, score_block, fused_score, paged_prefill, long_context_only, audit_scope, profile_mode), group=tp.cpu_group)
-        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "0" or x[8] != "0" or x[9] != "off" or x[10] != "0" or x[11] != "off" or x[12] != "off" for x in flags):
+        dist.all_gather_object(flags, (mode, pair, direct, audit, prefill, prefill_codec, prefill_reuse, score_block, fused_score, paged_prefill, long_context_only, audit_scope, profile_mode, dynamic_certificate, regression_trace), group=tp.cpu_group)
+        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "0" or x[8] != "0" or x[9] != "off" or x[10] != "0" or x[11] != "off" or x[12] != "off" or x[13] != "0" or x[14] != "0" for x in flags):
             if any(x != flags[0] for x in flags):
                 raise RuntimeError("TP indexer mode/pair/codec/audit/prefill differs across TP ranks")
     if audit not in ("0", "1"):
@@ -97,6 +99,11 @@ def validate_startup(config) -> None:
         raise RuntimeError("bounded prefill audit requires shadow mode")
     if profile_mode not in ("off", "shape", "live"):
         raise RuntimeError("invalid prefill window profile mode")
+    if dynamic_certificate not in ("0","1") or (dynamic_certificate == "1" and
+            (prefill not in ("shadow-rows","guarded-rows") or score_block != "0" or fused_score != "0")):
+        raise RuntimeError("invalid dynamic prefill certificate configuration")
+    if regression_trace not in ("0","1"):
+        raise RuntimeError("invalid prefill regression trace flag")
     if prefill not in ("off", "shadow", "guarded", "shadow-rows", "guarded-rows"):
         raise RuntimeError("invalid KIMI_SM80_PREFILL_SHARD")
     pc = config.parallel_config
@@ -114,6 +121,17 @@ def validate_startup(config) -> None:
             raise RuntimeError("SM80 memory experiment requires Kimi K3 C1 TP8 PP3/4 and fresh profiling")
         if not all(in_the_same_node_as(tp.cpu_group, source_rank=0)):
             raise RuntimeError("SM80 memory experiment requires node-local TP8")
+    if regression_trace == "1":
+        if (not current_platform.is_cuda() or not current_platform.is_device_capability(80)
+                or not config.model_config.enforce_eager or tp.world_size != 8
+                or pc.pipeline_parallel_size not in (3,4) or pc.data_parallel_size != 1
+                or pc.prefill_context_parallel_size != 1 or pc.decode_context_parallel_size != 1
+                or pc.enable_expert_parallel or config.scheduler_config.max_num_seqs != 1
+                or prefill.startswith("shadow") or profile_mode != "off" or paged_prefill != "off"
+                or os.environ.get("KIMI_SM80_PP_LAYER_PROFILE","off") != "off"):
+            raise RuntimeError("invalid eager C1 prefill regression trace configuration")
+        if not all(in_the_same_node_as(tp.cpu_group, source_rank=0)):
+            raise RuntimeError("prefill regression trace requires node-local TP8")
     if profile_mode != "off":
         if (not current_platform.is_cuda() or not current_platform.is_device_capability(80)
                 or not config.model_config.enforce_eager or tp.world_size != 8

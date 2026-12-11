@@ -537,3 +537,78 @@ or mixed windows may intentionally bypass the path. Numerical
 roundoff/order policy must be set before examining results. The
 profiling reserve is conservative and may reduce available KV capacity;
 recheck 1M startup and memory budgets. Keep stable launch unchanged.
+
+### Selective prefill fallback and direct E4M3FN conversion (2026-12-11)
+
+Two independent experimental additions:
+- `--prefill-shard shadow-rows` (eager, returns full-window stock only)
+  and `--prefill-shard guarded-rows` (candidate plus selective repair).
+- `--prefill-direct-bf16` (requires a non-off prefill sharding mode).
+  Direct codec is applied only to the owner candidate scorer. Stock
+  reference and repair always use the original codec.
+
+Legacy off/shadow/guarded modes remain available. The row modes support
+8..12288 rows instead of 32..12288. The gathered flag vector is read
+once on the host; consecutive rejected rows become contiguous original
+query/weight/causal-metadata slices. All TP ranks repair those same rows
+with the existing native prefill scorer and selector, without gathering
+FP8 query tensors or changing the key range. If there are more than
+eight disjoint repair runs, use the original full window instead of
+launching many small repairs. Eight is a provisional launch-overhead
+heuristic, not a measured optimum. No new pruning or quantization.
+
+For an equal-length 128-row window with one rejected row, TP8 has 16
+owner rows per rank. Legacy guarded computes 16+128 rows; selective
+computes 16+1. This is a score-work comparison, not measured latency.
+With many fragmented rejected rows the original full fallback remains.
+
+The native selector is not necessarily deterministic at a cutoff tie.
+Calling the same native selector on a smaller slice does not prove
+identical selected IDs. The new shadow checks all repaired score bits
+and exact repaired sets against full-window stock, INCLUDING tied rows.
+It raises on a differing tied set. It never returns candidate or repair
+indices. The GPU test also requires stock A/A exact set parity before
+qualifying selective mode; if A/A or repair parity fails, leave selective
+mode disabled. Do not interpret an alternative valid tied set as a
+roundoff-only difference. A passing audit is observed evidence, not a
+universal proof for unseen inputs.
+
+The existing exact byte mapping in the decode scorer is reused in the
+prefill scorer for both Q and K. It preserves signed zero, all finite
+E4M3FN values in BF16 and NaN classification; no FP32 intermediate
+conversion is needed. Dot, ReLU, weights, head reduction and scale
+remain unchanged in source. Triton may generate a different instruction
+schedule; GPU FP32 bitwise qualification remains mandatory.
+
+Executed CPU tests: 12/12 with PyTorch 2.10.0+cpu. Runtime module and test
+Git blobs match the executed copies (3c85b94828e1f80c2af4a1904302bca699c98cbd
+and f35693019af48eabac7ed23c8dd8dbb61dfe1f09).
+The tests exercise selective dispatch, padding/empty owners, remote
+flags, fragmented fallback, strict tie rejection, injected one-bit
+differences and all 256 FP8 encodings (254 finite BF16 bit matches and
+two NaNs). CUDA scorer, selector, certificate and TP are mocked in CPU
+tests; codec test evaluates the arithmetic reference, not Triton.
+The audit releases local scores before allocating repair scores;
+the conservative shadow profiling reserve remains. Actual GPU peak
+memory, compiled kernels, 1M startup and performance are unverified.
+
+In the patched A100 runtime:
+
+```sh
+python -m unittest discover -s tests -p test_sm80_prefill_selective.py -v
+# Separate codec and selective experiments first.
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_prefill_shard.py \
+  --rows 32 128 --widths 32768 262144 1048576 --shadow --direct-bf16
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_prefill_shard.py \
+  --rows 8 9 32 128 --widths 32768 262144 1048576 --shadow --selective --ties
+# Combined only after both separate component gates.
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_prefill_shard.py \
+  --rows 8 32 128 --widths 32768 262144 1048576 --shadow --selective --direct-bf16 --ties
+```
+
+Real model: use the unchanged checkpoint and stable launch parameters,
+first `--graph eager --prefill-shard shadow-rows`, then separately
+add `--prefill-direct-bf16`. Examine actual layer/window coverage,
+recomputed_rows, fallback_runs, repair_score_bits and repair_exact_set
+in the audit. Do not use guarded-rows for production until synthetic,
+real-model strict parity and end-to-end TTFT/quality/memory gates pass.

@@ -40,14 +40,18 @@ def checked_top(keys, take):
     """
     n = min(take, keys.shape[1])
     values, indices = keys.topk(n, dim=1, largest=True, sorted=True)
-    positive = values > 0
-    want = (keys > 0).sum(dim=1).clamp(max=n)
-    cutoff = values[:, -1:]
-    ge = ((keys >= cutoff) & (keys > 0)).sum(dim=1)
-    bad = ((keys.gather(1, indices) != values).any(dim=1)
-           | (positive.sum(dim=1) != want) | (ge != want)
-           | ((values[:, :-1] == values[:, 1:]) & positive[:, :-1]).any(dim=1)
-           | (values[:, :-1] < values[:, 1:]).any(dim=1))
+    if keys.is_cuda:
+        from vllm.v1.attention.ops.sm80_prefill_stream_kernels import certify_keys
+        bad = certify_keys(keys, values, indices)
+    else:
+        positive = values > 0
+        want = (keys > 0).sum(dim=1).clamp(max=n)
+        cutoff = values[:, -1:]
+        ge = ((keys >= cutoff) & (keys > 0)).sum(dim=1)
+        bad = ((keys.gather(1, indices) != values).any(dim=1)
+               | (positive.sum(dim=1) != want) | (ge != want)
+               | ((values[:, :-1] == values[:, 1:]) & positive[:, :-1]).any(dim=1)
+               | (values[:, :-1] < values[:, 1:]).any(dim=1))
     if n < take:
         values = torch.nn.functional.pad(values, (0, take-n))
     return values, bad

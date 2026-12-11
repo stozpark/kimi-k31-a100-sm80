@@ -360,6 +360,11 @@
       "path": "vllm/v1/attention/ops/sm80_prefill_compact_kernels.py",
       "base_blob": null,
       "origin": "Local experimental exact score/threshold compaction and bounded overflow recovery; GPU qualification pending"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_prefill_paged.py",
+      "base_blob": null,
+      "origin": "Local opt-in rank-local direct-page FP8 prefill with full-chunk stock fallback and shadow; GPU qualification pending"
     }
   ]
 }

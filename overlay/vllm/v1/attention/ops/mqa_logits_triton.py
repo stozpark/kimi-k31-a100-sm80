@@ -269,6 +269,8 @@ def _fp8_paged_mqa_logits_kernel(
     HAS_INDICES: tl.constexpr,
     EMULATE_FP8: tl.constexpr,
     DIRECT_BF16: tl.constexpr = False,
+    context_start_ptr=None,
+    HAS_CONTEXT_START: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
@@ -329,10 +331,17 @@ def _fp8_paged_mqa_logits_kernel(
     bt_row_ptr = block_tables_ptr + req_idx * stride_bt_b
     scale_section_bytes: tl.constexpr = BLOCK_SIZE * HEAD_DIM
 
+    if HAS_CONTEXT_START:
+        page_start = tl.load(context_start_ptr).to(tl.int64) // BLOCK_SIZE
+    else:
+        page_start = 0
+
     for tile_id in range(split, row_tiles, num_splits):
         pos = tile_id * BLOCK_N + offs_n
         valid_pos = pos < seq_len
         logical_block = pos // BLOCK_SIZE
+        if HAS_CONTEXT_START:
+            logical_block = logical_block.to(tl.int64) + page_start
         offset_in_block = pos % BLOCK_SIZE
         valid_blk = valid_pos & (logical_block < max_blocks)
 
@@ -695,6 +704,7 @@ def fp8_paged_mqa_logits_triton(
     *,
     out: torch.Tensor | None = None,
     direct_bf16: bool = False,
+    context_start: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute paged decode FP8 MQA logits `[B * next_n, max_model_len]` in FP32.
 
@@ -800,8 +810,15 @@ def fp8_paged_mqa_logits_triton(
     kernel = _sm80_paged_mqa_pair_kernel if pair else _fp8_paged_mqa_logits_kernel
     if direct_bf16 and (pair or not emulate_fp8):
         raise ValueError("direct BF16 codec requires the unpaired software FP8 path")
+    if context_start is not None:
+        if (pair or context_start.dtype != torch.int32 or context_start.ndim != 0
+                or context_start.device != q.device):
+            raise ValueError("context_start requires unpaired scorer and device int32 scalar")
+        # Caller guarantees a nonnegative page-aligned token start. Context
+        # lengths are LOCAL effective lengths; block table stays GLOBAL.
     extra = (dict(NUM_ROWS=num_rows, PAIR=True) if pair else
-             dict(DIRECT_BF16=direct_bf16))
+             dict(DIRECT_BF16=direct_bf16, context_start_ptr=context_start,
+                  HAS_CONTEXT_START=context_start is not None))
     kernel[(num_groups, num_splits)](
         q_arg,
         kv_cache,

@@ -97,12 +97,18 @@ def command(a):
         raise ValueError("Prefill sharding requires text C1 TP8 PP3/4, no EP/static PP; shadow requires eager")
     if (a.prefill_direct_bf16 or a.prefill_key_reuse) and a.prefill_shard == "off":
         raise ValueError("prefill codec/key reuse requires an explicit prefill sharding mode")
+    if a.prefill_local_pair != "off" and (tp != 8 or pp not in (3,4)
+            or a.seqs != 1 or not a.text_only or a.ep or a.pp_static != "off"
+            or a.prefill_shard != "off" or a.prefill_paged_kv != "off"
+            or (a.prefill_local_pair == "shadow" and a.graph != "eager")):
+        raise ValueError("local pair requires isolated C1 TP8 PP3/4 text; shadow requires eager")
     if a.prefill_dynamic_certificate and (a.prefill_shard not in ("shadow-rows", "guarded-rows")
             or a.prefill_score_block or a.prefill_fused_score):
         raise ValueError("dynamic certificate requires dense row sharding")
     if a.prefill_regression_trace and (a.graph != "eager" or not a.nsys_output
             or tp != 8 or pp not in (3,4) or a.seqs != 1 or not a.text_only or a.ep
-            or a.prefill_shard.startswith("shadow") or a.prefill_window_profile != "off"
+            or a.prefill_shard.startswith("shadow") or a.prefill_local_pair == "shadow"
+            or a.prefill_window_profile != "off"
             or a.pp_layer_profile or a.prefill_paged_kv != "off"):
         raise ValueError("prefill regression trace requires isolated eager C1 TP8 PP3/4 Nsight run")
     if a.prefill_score_block and a.prefill_shard not in ("shadow-rows", "guarded-rows"):
@@ -121,14 +127,16 @@ def command(a):
         if (a.graph != "eager" or a.seqs != 1 or not a.text_only
                 or tp != 8 or pp not in (3,4) or a.ep or a.pp_static != "off"
                 or a.prefill_window_profile != "off" or a.prefill_shard.startswith("shadow")
-                or a.prefill_paged_kv == "shadow" or a.tp_indexer_audit or a.nsys_output
+                or a.prefill_paged_kv == "shadow" or a.prefill_local_pair == "shadow"
+                or a.tp_indexer_audit or a.nsys_output
                 or not 1 <= a.pp_profile_every <= 1000000
                 or not 1 <= a.pp_profile_limit <= 1000000
                 or not 0 <= low <= high <= 2**30 or len(a.pp_layer_profile)>128):
             raise ValueError("PP layer profiling requires separate eager C1 TP8 PP3/4 text run with valid sampling settings")
     if a.prefill_audit_scope is not None:
         limit, low, high = a.prefill_audit_scope
-        if (not a.prefill_shard.startswith("shadow") or not 1 <= limit <= 1000000
+        if (not (a.prefill_shard.startswith("shadow") or a.prefill_local_pair == "shadow")
+                or not 1 <= limit <= 1000000
                 or not 1 <= low <= high <= 2**30):
             raise ValueError("audit scope requires shadow and valid LIMIT MIN_WIDTH MAX_WIDTH")
     if a.prefill_window_profile != "off" and (a.graph != "eager" or not a.text_only
@@ -253,6 +261,8 @@ def parser():
                    help="experimental exact E4M3FN bit conversion for sharded prefill candidate only")
     p.add_argument("--prefill-key-reuse", action="store_true",
                    help="experimental paired query key tile reuse in sharded prefill candidate")
+    p.add_argument("--prefill-local-pair", choices=["off","shadow","active"], default="off",
+                   help="independent rank-local paired scorer with original native topk; width >=256K")
     p.add_argument("--prefill-dynamic-certificate", action="store_true",
                    help="experimental dense prefill certificate with runtime width/tile count")
     p.add_argument("--prefill-regression-trace", action="store_true",
@@ -334,6 +344,7 @@ def main():
     env['KIMI_SM80_PREFILL_DIRECT_BF16']='1' if a.prefill_direct_bf16 else '0'
     env['KIMI_SM80_PREFILL_KEY_REUSE']='1' if a.prefill_key_reuse else '0'
     env['KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY']='1' if a.prefill_long_context_only else '0'
+    env['KIMI_SM80_PREFILL_LOCAL_PAIR']=a.prefill_local_pair
     env['KIMI_SM80_PREFILL_DYNAMIC_CERTIFICATE']='1' if a.prefill_dynamic_certificate else '0'
     env['KIMI_SM80_PREFILL_REGRESSION_TRACE']='1' if a.prefill_regression_trace else '0'
     env['KIMI_SM80_PREFILL_AUDIT_SCOPE']=':'.join(map(str,a.prefill_audit_scope)) if a.prefill_audit_scope is not None else 'off'
@@ -343,7 +354,7 @@ def main():
     env['KIMI_SM80_PREFILL_FUSED_SCORE']='1' if a.prefill_fused_score else '0'
     env['KIMI_SM80_PREFILL_PAGED_KV']=a.prefill_paged_kv
     env['KIMI_SM80_MQA_DIRECT_BF16']='1' if a.mqa_direct_bf16 else '0'
-    if a.tp_indexer_shard != 'off' or a.mqa_direct_bf16 or a.prefill_shard != 'off' or a.prefill_paged_kv != 'off':
+    if a.tp_indexer_shard != 'off' or a.mqa_direct_bf16 or a.prefill_shard != 'off' or a.prefill_paged_kv != 'off' or a.prefill_local_pair != 'off':
         env['VLLM_ENABLE_STARTUP_PLAN']='0'
         env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
     env['KIMI_SM80_DRAFT_LOCAL_GREEDY']='1' if a.draft_local_greedy else '0'

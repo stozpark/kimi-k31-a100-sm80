@@ -105,6 +105,14 @@ def command(a):
             or not a.prefill_key_reuse or a.prefill_direct_bf16
             or a.prefill_score_block or a.prefill_fused_score):
         raise ValueError("long-context policy requires isolated paired row sharding")
+    if a.prefill_audit_scope is not None:
+        limit, low, high = a.prefill_audit_scope
+        if (not a.prefill_shard.startswith("shadow") or not 1 <= limit <= 1000000
+                or not 1 <= low <= high <= 2**30):
+            raise ValueError("audit scope requires shadow and valid LIMIT MIN_WIDTH MAX_WIDTH")
+    if a.prefill_window_profile != "off" and (a.graph != "eager" or not a.text_only
+            or a.seqs != 1 or tp != 8 or pp not in (3,4) or a.prefill_paged_kv != "off"):
+        raise ValueError("window profiling requires eager C1 text TP8 PP3/4 dense prefill")
     if a.prefill_paged_kv != "off" and (tp != 8 or pp not in (3,4)
             or a.seqs != 1 or not a.text_only or a.ep or a.pp_static != "off"
             or a.prefill_shard != "off"
@@ -217,6 +225,10 @@ def parser():
                    help="experimental paired query key tile reuse in sharded prefill candidate")
     p.add_argument("--prefill-long-context-only", action="store_true",
                    help="initial measured-shape policy: paired TP8 row shard only, width 256K..1M, 16..128 rows")
+    p.add_argument("--prefill-audit-scope", type=int, nargs=3, metavar=("LIMIT","MIN_WIDTH","MAX_WIDTH"),
+                   help="shadow only: first LIMIT eligible windows per layer per worker lifetime in width range")
+    p.add_argument("--prefill-window-profile", choices=["off","shape","live"], default="off",
+                   help="debug cumulative dense prefill histograms; live adds device sync")
     p.add_argument("--prefill-score-block", type=int, choices=[0,8192,16384,32768,65536,131072], default=0,
                    help="experimental bounded exact prefill selection; active for width >= 4 blocks")
     p.add_argument("--prefill-fused-score", action="store_true",
@@ -283,6 +295,8 @@ def main():
     env['KIMI_SM80_PREFILL_DIRECT_BF16']='1' if a.prefill_direct_bf16 else '0'
     env['KIMI_SM80_PREFILL_KEY_REUSE']='1' if a.prefill_key_reuse else '0'
     env['KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY']='1' if a.prefill_long_context_only else '0'
+    env['KIMI_SM80_PREFILL_AUDIT_SCOPE']=':'.join(map(str,a.prefill_audit_scope)) if a.prefill_audit_scope is not None else 'off'
+    env['KIMI_SM80_PREFILL_WINDOW_PROFILE']=a.prefill_window_profile
     env['KIMI_SM80_PREFILL_SCORE_BLOCK']=str(a.prefill_score_block)
     env['KIMI_SM80_PREFILL_FUSED_SCORE']='1' if a.prefill_fused_score else '0'
     env['KIMI_SM80_PREFILL_PAGED_KV']=a.prefill_paged_kv

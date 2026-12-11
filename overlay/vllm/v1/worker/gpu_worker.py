@@ -584,7 +584,8 @@ class Worker(WorkerBase):
                     or os.environ.get("KIMI_SM80_PREFILL_LOCAL_PAIR", "off") != "off"
                     or os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0") != "0"
                     or os.environ.get("KIMI_SM80_C1_INDEXER_WORKSPACE", "0") != "0"
-                    or os.environ.get("KIMI_SM80_MEMORY_REPORT", "0") != "0"):
+                    or os.environ.get("KIMI_SM80_MEMORY_REPORT", "0") != "0"
+                    or os.environ.get("KIMI_SM80_KDA_PREFILL_PLAN", "off") != "off"):
                 from vllm.v1.attention.ops.sm80_tp_indexer import validate_startup
                 validate_startup(self.vllm_config)
 

@@ -56,7 +56,7 @@ def certify(scores, ends, ids):
 
 
 def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
-               *, layer_name="", direct_bf16=False):
+               *, layer_name="", direct_bf16=False, key_reuse=False):
     """Return whether a supported window was handled.
 
     Each owner scores its rows against the complete gathered keys. Legacy
@@ -79,6 +79,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
             or weights.shape != (rows, 32) or weights.dtype != torch.float32
             or ks.shape != (rows,) or ke.shape != (rows,)
             or ks.dtype != torch.int32 or ke.dtype != torch.int32
+            or (key_reuse and (not ks.is_contiguous() or not ke.is_contiguous()))
             or kv[0].dtype != torch.float8_e4m3fn or kv[1].dtype != torch.float32
             or ((rows + 7) // 8) * width >= 2**31
             or k != 2048 or out.shape != (rows, k)
@@ -101,7 +102,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     if shadow:
         # Verify shared logical row metadata before the score-byte collectives.
         meta = (str(layer_name), rows, width, backend, ks.tolist(), ke.tolist(),
-                mode, bool(direct_bf16),
+                mode, bool(direct_bf16), bool(key_reuse),
                 tuple(q.shape), tuple(weights.shape), tuple(kv[0].shape),
                 tuple(kv[1].shape))
         metas = _gather_objects(meta, tp)
@@ -114,6 +115,8 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     ids = torch.full((last-first, k), -1, dtype=torch.int32, device=q.device)
     if first < last:
         codec = {"direct_bf16": True} if direct_bf16 else {}
+        if key_reuse:
+            codec["key_reuse"] = True
         local = score(q[first:last], kv, weights[first:last],
                       ks[first:last], ke[first:last], width, **codec)
         selector.forward_prefill(local, None, ends[first:last], ids, k)
@@ -190,12 +193,26 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
               repair_bits_ok, repaired_ok)
     reports = _gather_objects(checks, tp)
     ok = all(all(x) for x in reports)
+    # Report actual eligible same-start pairs across all owner partitions.
+    # A requested option alone is not evidence of kernel coverage.
+    reused_pairs = 0
+    shared_live_keys = 0
+    if key_reuse:
+        starts = meta[4]
+        for rank in range(tp.world_size):
+            lo, hi, _ = row_partition(rows, rank, tp.world_size)
+            for i in range(lo, hi-1, 2):
+                if starts[i] == starts[i+1] and min(lengths[i], lengths[i+1]) > 0:
+                    reused_pairs += 1
+                    shared_live_keys += min(lengths[i], lengths[i+1])
     _emit(tp, dict(kind="prefill", layer=str(layer_name), mode=mode,
                    status="PASS" if ok else "FAIL_PREFILL", rows=rows,
                    width=width, cutoff_ties=sum(ties), fallback=fallback,
                    rejected_rows=sum(rejected) if rejected is not None else None,
                    recomputed_rows=sum(hi-lo for lo,hi in runs),
                    fallback_runs=len(runs), direct_bf16=direct_bf16,
+                   key_reuse=key_reuse, reused_pairs=reused_pairs,
+                   shared_live_keys=shared_live_keys,
                    repair_score_bits=repair_bits_ok, repair_exact_set=repaired_ok,
                    stock_returned=ok, checks=reports))
     if not ok:

@@ -43,6 +43,7 @@ def fill(tensors, step):
         (torch.arange(rows,device=device,dtype=torch.int64)+step*100003).reshape(rows,1))
 
 
+@torch.inference_mode()
 def run(transport, mode, schedule, compute_repeats, device):
     pp, tp = transport.transport.pp, transport.transport.tp
     world = get_world_group()

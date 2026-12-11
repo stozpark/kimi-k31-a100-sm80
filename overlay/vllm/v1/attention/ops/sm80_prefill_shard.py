@@ -57,7 +57,7 @@ def certify(scores, ends, ids):
 
 def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                *, layer_name="", direct_bf16=False, key_reuse=False,
-               score_block=0):
+               score_block=0, fused_score=False):
     """Return whether a supported window was handled.
 
     Each owner scores its rows against the complete gathered keys. Legacy
@@ -91,8 +91,13 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
         raise ValueError("unsupported prefill score block size")
     if score_block and mode not in ROW_MODES:
         raise ValueError("streaming selection requires strict row fallback mode")
+    if fused_score and (not score_block or key_reuse):
+        raise ValueError("fused score requires score block and excludes paired key reuse")
     streaming = (score_block > 0 and width >= 4*score_block
                  and width < 2**30 and kv[0].shape[0]+width < 2**31)
+    compact = streaming and fused_score
+    compact_info = dict(fused_blocks=0, overflow_blocks=0, integrity_blocks=0,
+                        dense_blocks=0, audit_ok=True)
     ends = (ke - ks).contiguous()
     selector = get_indexer_topk(backend)
 
@@ -109,7 +114,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     if shadow:
         # Verify shared logical row metadata before the score-byte collectives.
         meta = (str(layer_name), rows, width, backend, ks.tolist(), ke.tolist(),
-                mode, bool(direct_bf16), bool(key_reuse), score_block, streaming,
+                mode, bool(direct_bf16), bool(key_reuse), score_block, streaming, compact,
                 tuple(q.shape), tuple(weights.shape), tuple(kv[0].shape),
                 tuple(kv[1].shape))
         metas = _gather_objects(meta, tp)
@@ -141,7 +146,13 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
         codec = {"direct_bf16": True} if direct_bf16 else {}
         if key_reuse:
             codec["key_reuse"] = True
-        if streaming:
+        if compact:
+            from vllm.v1.attention.ops.sm80_prefill_compact import compact_stream_topk
+            ids, flags = compact_stream_topk(score, q[first:last], kv, weights[first:last],
+                                             ks[first:last], ke[first:last], width, k,
+                                             score_block, score_kwargs=codec, observer=observer,
+                                             telemetry=compact_info if shadow else None)
+        elif streaming:
             from vllm.v1.attention.ops.sm80_prefill_stream import stream_topk
             ids, flags = stream_topk(score, q[first:last], kv, weights[first:last],
                                      ks[first:last], ke[first:last], width, k,
@@ -155,6 +166,8 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
         flags = torch.empty(0, dtype=torch.bool, device=q.device)
     if shadow and streaming:
         owner_ok = owner_ok and observed == lengths[first:last]
+        if compact:
+            owner_ok = owner_ok and compact_info["audit_ok"]
     packet = torch.full((per, k+4), -1, dtype=torch.int32, device=q.device)
     packet[:last-first, :k].copy_(ids)
     packet[:last-first, k].copy_(flags.to(torch.int32))
@@ -234,6 +247,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
               all(candidate_valid), candidate_ties == ties, sets_ok, guard_ok,
               repair_bits_ok, repaired_ok)
     reports = _gather_objects(checks, tp)
+    compact_reports = _gather_objects(compact_info, tp) if compact else []
     ok = all(all(x) for x in reports)
     # Report actual eligible same-start pairs across all owner partitions.
     # A requested option alone is not evidence of kernel coverage.
@@ -256,6 +270,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    key_reuse=key_reuse, reused_pairs=reused_pairs,
                    shared_live_keys=shared_live_keys,
                    score_block=score_block, streaming=streaming,
+                   fused_score=compact, compact_per_rank=compact_reports,
                    streamed_owner_score_bits=owner_ok if streaming else None,
                    repair_score_bits=repair_bits_ok, repair_exact_set=repaired_ok,
                    stock_returned=ok, checks=reports))

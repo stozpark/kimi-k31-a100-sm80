@@ -101,6 +101,10 @@ def command(a):
         raise ValueError("streaming prefill selection requires strict row fallback mode")
     if a.prefill_fused_score and (not a.prefill_score_block or a.prefill_key_reuse):
         raise ValueError("fused prefill score requires score block and excludes paired key reuse")
+    if a.prefill_long_context_only and (a.prefill_shard not in ("shadow-rows", "guarded-rows")
+            or not a.prefill_key_reuse or a.prefill_direct_bf16
+            or a.prefill_score_block or a.prefill_fused_score):
+        raise ValueError("long-context policy requires isolated paired row sharding")
     if a.prefill_paged_kv != "off" and (tp != 8 or pp not in (3,4)
             or a.seqs != 1 or not a.text_only or a.ep or a.pp_static != "off"
             or a.prefill_shard != "off"
@@ -211,6 +215,8 @@ def parser():
                    help="experimental exact E4M3FN bit conversion for sharded prefill candidate only")
     p.add_argument("--prefill-key-reuse", action="store_true",
                    help="experimental paired query key tile reuse in sharded prefill candidate")
+    p.add_argument("--prefill-long-context-only", action="store_true",
+                   help="initial measured-shape policy: paired TP8 row shard only, width 256K..1M, 16..128 rows")
     p.add_argument("--prefill-score-block", type=int, choices=[0,8192,16384,32768,65536,131072], default=0,
                    help="experimental bounded exact prefill selection; active for width >= 4 blocks")
     p.add_argument("--prefill-fused-score", action="store_true",
@@ -276,6 +282,7 @@ def main():
     env['KIMI_SM80_PREFILL_SHARD']=a.prefill_shard
     env['KIMI_SM80_PREFILL_DIRECT_BF16']='1' if a.prefill_direct_bf16 else '0'
     env['KIMI_SM80_PREFILL_KEY_REUSE']='1' if a.prefill_key_reuse else '0'
+    env['KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY']='1' if a.prefill_long_context_only else '0'
     env['KIMI_SM80_PREFILL_SCORE_BLOCK']=str(a.prefill_score_block)
     env['KIMI_SM80_PREFILL_FUSED_SCORE']='1' if a.prefill_fused_score else '0'
     env['KIMI_SM80_PREFILL_PAGED_KV']=a.prefill_paged_kv

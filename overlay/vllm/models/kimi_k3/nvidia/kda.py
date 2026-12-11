@@ -1575,6 +1575,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         checkpoint_offsets=checkpoint_offsets,
                         prefill_plan=m.sm80_prefill_plan,
                     )
+                    if m.sm80_prefill_plan is not None and self.gate_lower_bound is not None:
+                        logger.info_once(
+                            "SM80 KDA C1 prefill plan dispatched; complete Akk store=%s",
+                            m.sm80_prefill_plan.complete_store,
+                        )
                     if checkpoint is not None:
                         assert self._checkpoint_exporter is not None
                         self._checkpoint_exporter.export(

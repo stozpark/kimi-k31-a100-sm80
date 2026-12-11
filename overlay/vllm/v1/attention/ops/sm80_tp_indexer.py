@@ -49,6 +49,8 @@ def validate_startup(config) -> None:
     fused_score = os.environ.get("KIMI_SM80_PREFILL_FUSED_SCORE", "0")
     paged_prefill = os.environ.get("KIMI_SM80_PREFILL_PAGED_KV", "off")
     long_context_only = os.environ.get("KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY", "0")
+    audit_scope = os.environ.get("KIMI_SM80_PREFILL_AUDIT_SCOPE", "off")
+    profile_mode = os.environ.get("KIMI_SM80_PREFILL_WINDOW_PROFILE", "off")
     tp = get_tp_group()
     # The optional PP transport must agree across stages as well as TP lanes.
     # All SM80 PP workers join, even when their local option is off.
@@ -64,8 +66,8 @@ def validate_startup(config) -> None:
             raise RuntimeError("static PP mode/rows/pack differs across world ranks")
     if tp.world_size > 1:
         flags = [None] * tp.world_size
-        dist.all_gather_object(flags, (mode, pair, direct, audit, prefill, prefill_codec, prefill_reuse, score_block, fused_score, paged_prefill, long_context_only), group=tp.cpu_group)
-        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "0" or x[8] != "0" or x[9] != "off" or x[10] != "0" for x in flags):
+        dist.all_gather_object(flags, (mode, pair, direct, audit, prefill, prefill_codec, prefill_reuse, score_block, fused_score, paged_prefill, long_context_only, audit_scope, profile_mode), group=tp.cpu_group)
+        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "0" or x[8] != "0" or x[9] != "off" or x[10] != "0" or x[11] != "off" or x[12] != "off" for x in flags):
             if any(x != flags[0] for x in flags):
                 raise RuntimeError("TP indexer mode/pair/codec/audit/prefill differs across TP ranks")
     if audit not in ("0", "1"):
@@ -88,6 +90,11 @@ def validate_startup(config) -> None:
             (prefill not in ("shadow-rows", "guarded-rows") or prefill_reuse != "1"
              or prefill_codec != "0" or score_block != "0" or fused_score != "0"))):
         raise RuntimeError("long-context policy requires isolated paired row sharding")
+    from vllm.v1.attention.ops.sm80_prefill_telemetry import parse_scope
+    if parse_scope(audit_scope) is not None and not prefill.startswith("shadow"):
+        raise RuntimeError("bounded prefill audit requires shadow mode")
+    if profile_mode not in ("off", "shape", "live"):
+        raise RuntimeError("invalid prefill window profile mode")
     if prefill not in ("off", "shadow", "guarded", "shadow-rows", "guarded-rows"):
         raise RuntimeError("invalid KIMI_SM80_PREFILL_SHARD")
     pc = config.parallel_config

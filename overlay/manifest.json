@@ -370,6 +370,11 @@
       "path": "vllm/distributed/pp_transport/sm80_pp_overlap.py",
       "base_blob": null,
       "origin": "Local experimental eager large-row PP double-buffered raw NCCL side-stream transport; GPU qualification pending"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_prefill_telemetry.py",
+      "base_blob": null,
+      "origin": "Local opt-in bounded shadow and cumulative dense prefill diagnostics"
     }
   ]
 }

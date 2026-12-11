@@ -7,6 +7,28 @@ requires prior checkpoint-level replica/score and end-to-end qualification.
 """
 import torch
 
+PREFILL_MODES = ("shadow", "guarded", "shadow-rows", "guarded-rows")
+SHADOW_MODES = ("shadow", "shadow-rows")
+ROW_MODES = ("shadow-rows", "guarded-rows")
+
+
+def fallback_runs(flags, *, max_runs=8):
+    """Return contiguous rejected-row ranges, or a full window when fragmented.
+
+    Each range is sliced directly from the original query/metadata, preserving
+    ordering and avoiding dtype-specific gather operations on FP8 queries.
+    """
+    runs = []
+    for i, flag in enumerate(flags):
+        if flag:
+            if runs and runs[-1][1] == i:
+                runs[-1] = (runs[-1][0], i+1)
+            else:
+                runs.append((i, i+1))
+    if len(runs) > max_runs:
+        return [(0, len(flags))]
+    return runs
+
 
 def row_partition(rows, rank, world):
     if rows < 1 or not 0 <= rank < world:
@@ -17,7 +39,6 @@ def row_partition(rows, rank, world):
 
 def certify(scores, ends, ids):
     """One flag per row; exact IEEE score ordering; no score quantization."""
-    from vllm.triton_utils import tl, triton
     from vllm.v1.attention.ops.sm80_prefill_shard_kernels import threshold
     from vllm.v1.attention.ops.sm80_context_merge_fused import local_certificate
 
@@ -35,12 +56,13 @@ def certify(scores, ends, ids):
 
 
 def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
-               *, layer_name=""):
+               *, layer_name="", direct_bf16=False):
     """Return whether a supported window was handled.
 
-    Each owner scores its rows against the complete gathered keys. A bad
-    certificate anywhere triggers the original full-window stock path on
-    every rank. Eager host synchronization is intentional in this prototype.
+    Each owner scores its rows against the complete gathered keys. Legacy
+    modes retain full-window fallback. Row modes recompute rejected runs
+    independently on every rank with the unchanged stock scorer/selector.
+    Eager host synchronization is intentional in this prototype.
     """
     from vllm.model_executor.layers.indexer_topk import get_indexer_topk
     from vllm.v1.attention.ops.mqa_logits_triton import fp8_mqa_logits_triton as score
@@ -50,7 +72,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     )
     rows = q.shape[0]
     k = out.shape[1]
-    if (mode not in ("shadow", "guarded") or tp.world_size != 8
+    if (mode not in PREFILL_MODES or tp.world_size != 8
             or torch.cuda.is_current_stream_capturing()
             or not 32 <= rows <= 12288 or width < 4096
             or q.shape != (rows, 32, 128) or q.dtype != torch.float8_e4m3fn
@@ -66,15 +88,20 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     ends = (ke - ks).contiguous()
     selector = get_indexer_topk(backend)
 
-    def stock():
-        full = score(q, kv, weights, ks, ke, width)
-        result = torch.full_like(out, -1)
-        selector.forward_prefill(full, None, ends, result, k)
+    shadow = mode in SHADOW_MODES
+    row_mode = mode in ROW_MODES
+
+    def stock(first=0, last=rows):
+        full = score(q[first:last], kv, weights[first:last], ks[first:last],
+                     ke[first:last], width)
+        result = torch.full((last-first, k), -1, device=q.device, dtype=torch.int32)
+        selector.forward_prefill(full, None, ends[first:last], result, k)
         return full, result
 
-    if mode == "shadow":
+    if shadow:
         # Verify shared logical row metadata before the score-byte collectives.
         meta = (str(layer_name), rows, width, backend, ks.tolist(), ke.tolist(),
+                mode, bool(direct_bf16),
                 tuple(q.shape), tuple(weights.shape), tuple(kv[0].shape),
                 tuple(kv[1].shape))
         metas = _gather_objects(meta, tp)
@@ -86,8 +113,9 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     first, last, per = row_partition(rows, tp.rank_in_group, tp.world_size)
     ids = torch.full((last-first, k), -1, dtype=torch.int32, device=q.device)
     if first < last:
+        codec = {"direct_bf16": True} if direct_bf16 else {}
         local = score(q[first:last], kv, weights[first:last],
-                      ks[first:last], ke[first:last], width)
+                      ks[first:last], ke[first:last], width, **codec)
         selector.forward_prefill(local, None, ends[first:last], ids, k)
         flags = certify(local, ends[first:last], ids)
     else:
@@ -97,14 +125,34 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     packet[:last-first, :k].copy_(ids)
     packet[:last-first, k].copy_(flags.to(torch.int32))
     gathered = tp.all_gather(packet, dim=0)[:rows]
-    fallback = bool((gathered[:, k] != 0).any())
-    if mode == "guarded":
-        if fallback:
-            del local
-            full, result = stock()
-            out.copy_(result)
-        else:
-            out.copy_(gathered[:, :k])
+    if row_mode:
+        rejected = (gathered[:, k] != 0).tolist()
+        runs = fallback_runs(rejected)
+        fallback = bool(runs)
+    else:
+        fallback = bool((gathered[:, k] != 0).any())
+        rejected = None
+        runs = [(0, rows)] if fallback else []
+
+    def repair(target, reference=None):
+        # Preserve the rank-local native selection rule on rejected rows.
+        # Native ties may still be nondeterministic (including stock A/A).
+        # Shadow requires exact tied-set parity for this new mode.
+        bits_ok = True
+        for lo, hi in runs:
+            logits, chosen = stock(lo, hi)
+            if reference is not None:
+                for i, n in enumerate(lengths[lo:hi]):
+                    match = same_bits(logits[i, :n], reference[lo+i, :n])
+                    bits_ok = bits_ok and match
+            target[lo:hi].copy_(chosen)
+            del logits, chosen
+        return bits_ok
+
+    if not shadow:
+        del local
+        out.copy_(gathered[:, :k])
+        repair(out)
         return True
 
     # Debug-only: full reference on every rank, plus exact comparisons of
@@ -127,13 +175,26 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     sets_ok = unique_sets_equal(result, proposed, ties)
     guard_ok = all(not tie or bool(gathered[row, k])
                    for row,tie in enumerate(ties))
+    repaired_ok = True
+    repair_bits_ok = True
+    if row_mode:
+        repaired = proposed.clone()
+        repair_bits_ok = repair(repaired, reference=full)
+        # No tie exemption here: an alternative valid tied set can change
+        # downstream attention. Reject on observed set mismatch.
+        repaired_ok = unique_sets_equal(result, repaired, [False]*rows)
     checks = (replica_ok, weight_ok, score_ok, owner_ok, all(valid),
-              all(candidate_valid), candidate_ties == ties, sets_ok, guard_ok)
+              all(candidate_valid), candidate_ties == ties, sets_ok, guard_ok,
+              repair_bits_ok, repaired_ok)
     reports = _gather_objects(checks, tp)
     ok = all(all(x) for x in reports)
     _emit(tp, dict(kind="prefill", layer=str(layer_name), mode=mode,
                    status="PASS" if ok else "FAIL_PREFILL", rows=rows,
                    width=width, cutoff_ties=sum(ties), fallback=fallback,
+                   rejected_rows=sum(rejected) if rejected is not None else None,
+                   recomputed_rows=sum(hi-lo for lo,hi in runs),
+                   fallback_runs=len(runs), direct_bf16=direct_bf16,
+                   repair_score_bits=repair_bits_ok, repair_exact_set=repaired_ok,
                    stock_returned=ok, checks=reports))
     if not ok:
         raise RuntimeError("SM80 prefill audit: exact score/selection mismatch")

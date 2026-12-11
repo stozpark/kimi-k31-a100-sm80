@@ -116,6 +116,88 @@ def aggregate_layer_profiles(rows, label, *, n=LAYERS, tp=8):
                 stage_span_ms=[median(x) for x in zip(*spans)])
 
 
+def component_summary(rows, label, *, n=LAYERS, tp=8):
+    """Decompose sampled layer spans on each layer's slowest measured TP lane.
+
+    This is a sum of inclusive layer spans, not end-to-end TTFT or PP wall
+    time. Indexer is nested within DSA and is never added to the total.
+    """
+    rows = [x for x in rows if x["label"] == label]
+    validated = aggregate_layer_profiles(rows,label,n=n,tp=tp)
+    by_step = {}
+    for x in rows:
+        if not x.get("component_profile") or x["phase"] != "prefill":
+            raise ValueError("component summary requires complete prefill component profiles")
+        group = by_step.setdefault(x["step"],{})
+        group[x["stage"],x["tp_rank"]] = x
+    keys = ("kda_attention","dsa_attention","other_attention",
+            "moe","dense_mlp","other_mlp","layer_remainder")
+    def accum():
+        return dict.fromkeys(keys,0.0)
+    sums = accum()
+    stages = {}
+    total = 0.0
+    indexer_ms = 0.0
+    dsa_ms_observed = 0.0
+    expected = observed = 0
+    for group in by_step.values():
+        pp = next(iter(group.values()))["pp"]
+        for stage in range(pp):
+            stage_sum = stages.setdefault(stage,accum())
+            lanes = [group[stage,r]["layers"] for r in range(tp)]
+            for candidates in zip(*lanes):
+                # Validate all lanes, not only the selected slowest one.
+                for entry in candidates:
+                    c = entry.get("components")
+                    if not c:
+                        raise ValueError("missing component timings")
+                    a,m,i = c["attention_ms"],c["mlp_ms"],c["indexer_ms"]
+                    if (a is None or m is None or not all(
+                            math.isfinite(v) and v>=0 for v in (a,m))
+                            or a+m>entry["ms"]+0.01
+                            or not isinstance(c["mlp_kind"],str)
+                            or type(c["indexer_expected"]) is not bool
+                            or (i is not None and (not c["indexer_expected"]
+                                or not math.isfinite(i) or i<0 or i>a+0.01))):
+                        raise ValueError("incomplete or invalid component span")
+                if len({(v["components"]["mlp_kind"],v["components"]["indexer_expected"])
+                        for v in candidates}) != 1:
+                    raise ValueError("component module types differ across TP ranks")
+                e = max(candidates,key=lambda x:x["ms"])
+                c = e["components"]
+                a,m = c["attention_ms"],c["mlp_ms"]
+                ak = {"KimiK3DeltaAttention":"kda_attention",
+                      "KimiK3DSAAttention":"dsa_attention"}.get(e["kind"],"other_attention")
+                mk = {"KimiMoE":"moe","KimiMLP":"dense_mlp"}.get(c["mlp_kind"],"other_mlp")
+                # Allow small signed timing residuals rather than manufacture
+                # a nonnegative decomposition by independently rounding spans.
+                for k,v in ((ak,a),(mk,m),("layer_remainder",e["ms"]-a-m)):
+                    sums[k]+=v
+                    stage_sum[k]+=v
+                total+=e["ms"]
+                if ak == "dsa_attention":
+                    expected+=1
+                    if c["indexer_ms"] is not None:
+                        observed+=1
+                        indexer_ms+=c["indexer_ms"]
+                        dsa_ms_observed+=a
+    count = validated["samples"]
+    if total<=0:
+        raise ValueError("zero layer component span")
+    return dict(samples=count,
+                denominator="sum of matched per-layer slowest-TP inclusive CUDA-event spans",
+                mean_layer_sum_ms=total/count,
+                components_ms={k:v/count for k,v in sums.items()},
+                fractions={k:v/total for k,v in sums.items()},
+                stage_component_ms={str(s):{k:v/count for k,v in x.items()} for s,x in stages.items()},
+                nested_indexer=dict(observed_dsa_layers=observed,expected_dsa_layers=expected,
+                                    observed_fraction=observed/expected if expected else None,
+                                    observed_sum_ms=indexer_ms,
+                                    observed_parent_sum_ms=dsa_ms_observed,
+                                    fraction_of_observed_parent=indexer_ms/dsa_ms_observed if dsa_ms_observed else None),
+                gate="DIAGNOSTIC_ONLY_NOT_TTFT_ATTRIBUTION")
+
+
 def prefixes(values):
     out = [0]
     for v in values:
@@ -263,6 +345,7 @@ def main():
     p.add_argument("--windows",nargs="+",help="summarize cumulative window logs from one run")
     p.add_argument("--scenario",nargs="+",action="append",metavar="ARG",
                    help="LABEL WEIGHT LOG [LOG ...]; repeat for independent phases/contexts")
+    p.add_argument("--components",action="store_true",help="include component breakdown from prefill layer profiles")
     p.add_argument("--stages",type=int,choices=[3,4],default=3)
     p.add_argument("--baseline",help="comma-separated current layer counts")
     p.add_argument("--forbid-cut",type=int,action="append",default=[])
@@ -271,6 +354,8 @@ def main():
     a=p.parse_args()
     if bool(a.windows)==bool(a.scenario):
         p.error("select --windows or --scenario")
+    if a.windows and a.components:
+        p.error("--components requires --scenario")
     if a.windows:
         result=summarize_windows(records(a.windows,WINDOW_MARKER),a.stages)
     else:
@@ -279,7 +364,10 @@ def main():
             if len(args)<3:
                 p.error("--scenario needs LABEL WEIGHT LOG [LOG ...]")
             label,weight,*paths=args
-            s=aggregate_layer_profiles(records(paths,MARKER),label)
+            profile_rows=list(records(paths,MARKER))
+            s=aggregate_layer_profiles(profile_rows,label)
+            if a.components:
+                s["components"]=component_summary(profile_rows,label)
             s["weight"]=float(weight)
             scenarios.append(s)
         if any(s["kinds"]!=scenarios[0]["kinds"] for s in scenarios):

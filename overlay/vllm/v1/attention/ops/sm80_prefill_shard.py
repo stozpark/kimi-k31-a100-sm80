@@ -67,7 +67,8 @@ def certify(scores, ends, ids):
 
 def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                *, layer_name="", direct_bf16=False, key_reuse=False,
-               score_block=0, fused_score=False, long_context_only=False):
+               score_block=0, fused_score=False, long_context_only=False,
+               audit_scope=None, window_stats=None):
     """Return whether a supported window was handled.
 
     Each owner scores its rows against the complete gathered keys. Legacy
@@ -83,12 +84,19 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     )
     rows = q.shape[0]
     k = out.shape[1]
+    if audit_scope is not None and mode not in SHADOW_MODES:
+        raise ValueError("bounded audit is only allowed with stock-returning shadow")
+    def status(route, reason, rejected=0, recomputed=0):
+        if window_stats is not None:
+            window_stats.update(route=route, reason=reason,
+                                rejected_rows=rejected, recomputed_rows=recomputed)
     if long_context_only:
         if (mode not in ROW_MODES or not key_reuse or direct_bf16
                 or score_block or fused_score):
             raise ValueError("long-context policy is qualified only for the paired row-shard experiment")
         if not long_context_shape(rows, width):
-            if mode in SHADOW_MODES:
+            status("stock", "shape_policy")
+            if mode in SHADOW_MODES and audit_scope is None:
                 _emit(tp, dict(kind="prefill", layer=str(layer_name), mode=mode,
                                status="SKIP_SHAPE_POLICY", rows=rows, width=width))
             return False
@@ -105,7 +113,14 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
             or k != 2048 or out.shape != (rows, k)
             or out.dtype != torch.int32 or not out.is_contiguous()
             or backend not in ("auto", "persistent", "per_row")):
+        status("stock", "unsupported_shape")
         return False
+    if audit_scope is not None:
+        from vllm.v1.attention.ops.sm80_prefill_telemetry import select_shadow
+        selected, reason = select_shadow(tp, layer_name, rows, width, *audit_scope)
+        if not selected:
+            status("stock", "audit_"+reason)
+            return False
     if score_block not in (0, 8192, 16384, 32768, 65536, 131072):
         raise ValueError("unsupported prefill score block size")
     if score_block and mode not in ROW_MODES:
@@ -229,6 +244,10 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
         del local
         out.copy_(gathered[:, :k])
         repair(out)
+        if window_stats is not None:
+            nbad = sum(rejected) if rejected is not None else int((gathered[:,k]!=0).sum().item())
+            status("guarded", "repaired" if fallback else "accepted",
+                   nbad, sum(hi-lo for lo,hi in runs))
         return True
 
     # Debug-only: full reference on every rank, plus exact comparisons of
@@ -298,4 +317,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     if not ok:
         raise RuntimeError("SM80 prefill audit: exact score/selection mismatch")
     out.copy_(result)
+    if window_stats is not None:
+        nbad = sum(rejected) if rejected is not None else int((gathered[:,k]!=0).sum().item())
+        status("shadow", "audited", nbad, sum(hi-lo for lo,hi in runs))
     return True

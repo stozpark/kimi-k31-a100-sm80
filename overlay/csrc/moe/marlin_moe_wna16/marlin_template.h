@@ -222,7 +222,8 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
                                    // with a separate quantization scale
           const bool is_zp_float,  // is zero point of float16 type?
           const bool warp_route_meta,
-          const bool reuse_expanded_scale
+          const bool reuse_expanded_scale,
+          const bool skip_tail_reg_load
           >
 __global__ void Marlin(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -692,8 +693,9 @@ __global__ void Marlin(
   constexpr int b_sh_wr_delta = threads * b_thread_vecs;
   constexpr int b_sh_stage = b_sh_stride * thread_k_blocks;
   constexpr int b_sh_wr_iters = b_sh_stage / b_sh_wr_delta;
-  if constexpr (reuse_expanded_scale) {
-    static_assert(!warp_route_meta && m_block_size_8 && thread_m_blocks == 1);
+  if constexpr (reuse_expanded_scale || skip_tail_reg_load) {
+    static_assert(!warp_route_meta && !(reuse_expanded_scale && skip_tail_reg_load));
+    static_assert(m_block_size_8 && thread_m_blocks == 1);
     static_assert(a_type == vllm::kBFloat16 && c_type == vllm::kBFloat16 &&
                   b_type == vllm::kFE2M1f && s_type == vllm::kFE8M0fnu);
     static_assert(!has_zp && !is_zp_float && stages == 4 &&
@@ -1626,9 +1628,15 @@ __global__ void Marlin(
     for (int pipe = 0; pipe < stages;) {
   #pragma unroll
       for (int k = 0; k < b_sh_wr_iters; k++) {
-        fetch_to_registers(k + 1, pipe % stages);
-        fetch_scales_to_registers(k + 1, pipe);
-        fetch_zp_to_registers(k + 1, pipe);
+        // The last odd subtile consumes buffer 1. Its lookahead to buffer
+        // 0 is dead at the end of this slice: start_pipes() reloads it for
+        // the next slice. Skip only that shared->register transfer; preserve
+        // the cp.async issue/commit/wait/barrier sequence and every matmul.
+        if (!skip_tail_reg_load || k != b_sh_wr_iters - 1 || slice_iters > 1) {
+          fetch_to_registers(k + 1, pipe % stages);
+          fetch_scales_to_registers(k + 1, pipe);
+          fetch_zp_to_registers(k + 1, pipe);
+        }
         if (k == b_sh_wr_iters - 2) {
           fetch_to_shared((pipe + stages - 1) % stages, pipe,
                           slice_iters >= stages);

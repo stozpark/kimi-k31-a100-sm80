@@ -93,3 +93,17 @@ Host JS dataflow model 1320/1320 cases passed; 25200 subtile
 comparisons. Added Python tests and GPU require-mode gate; neither
 executed here. CUDA compilation and device equivalence/performance
 pending. No speed claim. See docs/MARLIN_SCALE_REUSE.md.
+
+## Marlin tail register-load candidate
+
+Base `38dd3a1`. Isolated `--marlin-tail-load` removes only final
+unused buffer-0 lookahead per M8 K-slice; no global fetch, async
+synchronization, MMA, scale arithmetic or Split-K change. Existing
+B packing address and bank-layout model found no reason to swizzle.
+Local Python host test (blob 9bfb35922651dcd537b0fe9bcf96d5677d09546b):
+3/3 groups passed (1,285 liveness, 720 partition, 189 layout cases).
+Actual CUDA build/device qualification pending. Short-K W2-like
+shapes show larger modeled opportunity than long-K W13-like shapes.
+Pinned upstream E8M0 extreme-value conversion caveat recorded;
+native runtime/checkpoint parity is not established. See
+`docs/MARLIN_TAIL_LOAD.md`.

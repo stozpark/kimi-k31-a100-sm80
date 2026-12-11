@@ -139,7 +139,7 @@
     {
       "path": "csrc/moe/marlin_moe_wna16/marlin_template.h",
       "base_blob": "47ed8e755add57bf6d40e3c12ddefa7dbdc44181",
-      "origin": "PR #71489 exact hunk backport to pinned source; closed unmerged; GPU-scope memory ordering candidate, not a reproduced local error; GPU/host regression pending; separate opt-in SM80 M8 warp route metadata and expanded E8M0 scale reuse candidates, unchanged MMA and Split-K math"
+      "origin": "PR #71489 exact hunk backport to pinned source; closed unmerged; GPU-scope memory ordering candidate, not a reproduced local error; GPU/host regression pending; separate opt-in SM80 M8 warp route metadata, expanded E8M0 scale reuse and tail register load elision candidates, unchanged MMA and Split-K math"
     },
     {
       "path": "csrc/quantization/marlin/marlin_template.h",
@@ -444,12 +444,12 @@
     {
       "path": "csrc/moe/marlin_moe_wna16/kernel.h",
       "base_blob": "baf1a364e465e818a078ddc40082a05eee765702",
-      "origin": "Separate MoE template instantiations for SM80 warp metadata and expanded scale reuse; stock defaults false"
+      "origin": "Separate MoE template instantiations for SM80 warp metadata, expanded scale reuse and tail load elision; stock defaults false"
     },
     {
       "path": "csrc/moe/marlin_moe_wna16/ops.cu",
       "base_blob": "6b6d5c02c738ac6e256662f4db7fce04554d1034",
-      "origin": "Independent optional same-geometry warp metadata or expanded scale reuse kernel, gated by stock resource/occupancy"
+      "origin": "Independent optional same-geometry metadata, scale reuse or tail register load kernel, gated by stock resource/occupancy"
     },
     {
       "path": "csrc/quantization/marlin/generate_kernels.py",

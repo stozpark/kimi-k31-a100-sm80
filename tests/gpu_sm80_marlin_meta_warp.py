@@ -18,7 +18,8 @@ from gpu_sm80_marlin_qdq import same_bits, graph_us
 
 BF = torch.bfloat16
 MODES = {"meta-warp": "KIMI_SM80_MARLIN_META_WARP",
-         "scale-reuse": "KIMI_SM80_MARLIN_SCALE_REUSE"}
+         "scale-reuse": "KIMI_SM80_MARLIN_SCALE_REUSE",
+         "tail-load": "KIMI_SM80_MARLIN_TAIL_LOAD"}
 
 
 def case(k, n, e, m, candidate):

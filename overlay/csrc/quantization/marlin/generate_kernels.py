@@ -217,14 +217,15 @@ def generate_new_kernels():
                             ", true>( MARLIN_KERNEL_PARAMS );",
                         )
                     )
-                    # Independent same-geometry scale candidate. No combined
-                    # metadata + scale instantiation or stock selector change.
-                    all_template_str_list.append(
-                        template_str.replace(
-                            ">( MARLIN_KERNEL_PARAMS );",
-                            ", false, true>( MARLIN_KERNEL_PARAMS );",
+                    # Independent scale and tail-load candidates.
+                    # No combined instantiation or stock selector change.
+                    for suffix in (", false, true", ", false, false, true"):
+                        all_template_str_list.append(
+                            template_str.replace(
+                                ">( MARLIN_KERNEL_PARAMS );",
+                                suffix + ">( MARLIN_KERNEL_PARAMS );",
+                            )
                         )
-                    )
 
                 conditions = [
                     f"a_type == vllm::{a_type}",

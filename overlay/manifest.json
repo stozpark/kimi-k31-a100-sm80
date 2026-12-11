@@ -320,6 +320,11 @@
       "path": "vllm/v1/attention/ops/sm80_indexer_audit.py",
       "base_blob": null,
       "origin": "Local eager-only shadow audit of TP replicated FP32 scores and actual candidate shards; always returns stock on success"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_context_plan.py",
+      "base_blob": null,
+      "origin": "Local SM80 dynamic length plan with original page-table offset, fixed graph shapes; GPU qualification pending"
     }
   ]
 }

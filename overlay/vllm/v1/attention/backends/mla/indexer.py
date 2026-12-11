@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -915,7 +916,11 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
     # size while still fitting within the flashmla_sparse workspace.
     # For DeepSeek-V3.2, the max_model_len is 163840.
     #   40 * 163840 * 132 = 865075200 bytes = 825 MB
-    return max_model_len * (576 * 2 // 132) * factor
+    stock_capacity = max_model_len * (576 * 2 // 132) * factor
+    if os.environ.get("KIMI_SM80_C1_INDEXER_WORKSPACE", "0") == "1":
+        from vllm.v1.worker.sm80_memory import gather_capacity
+        return gather_capacity(vllm_config, stock_capacity)
+    return stock_capacity
 
 
 def dense_logits_rows(max_seqlen_k: int, max_logits_bytes: int | None = None) -> int:
@@ -1676,8 +1681,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     request_offset=num_decodes,
                 )
             else:
+                split_lengths = self._prefill_split_seq_lens(compressed_seq_lens_cpu[num_decodes:])
+                if os.environ.get("KIMI_SM80_C1_INDEXER_WORKSPACE", "0") == "1":
+                    from vllm.v1.worker.sm80_memory import check_prefill_plan
+                    check_prefill_plan(split_lengths, self.max_prefill_buffer_size)
                 chunk_specs = self._split_indexer_prefill_chunks(
-                    self._prefill_split_seq_lens(compressed_seq_lens_cpu[num_decodes:]),
+                    split_lengths,
                     prefill_query_lens_cpu,
                     self.max_prefill_buffer_size,
                     max_logits_bytes,

@@ -94,6 +94,11 @@ def command(a):
         raise ValueError("streaming prefill selection requires strict row fallback mode")
     if a.prefill_fused_score and (not a.prefill_score_block or a.prefill_key_reuse):
         raise ValueError("fused prefill score requires score block and excludes paired key reuse")
+    if a.prefill_paged_kv != "off" and (tp != 8 or pp not in (3,4)
+            or a.seqs != 1 or not a.text_only or a.ep or a.pp_static != "off"
+            or a.prefill_shard != "off"
+            or (a.prefill_paged_kv == "shadow" and a.graph != "eager")):
+        raise ValueError("paged prefill requires C1 TP8 PP3/4 text, no EP/static PP/prefill sharding; shadow requires eager")
     if a.tp_indexer_audit and (a.graph != "eager" or a.tp_indexer_shard not in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset")):
         raise ValueError("TP indexer audit requires eager execution and a guarded sharding mode")
     if a.mqa_direct_bf16 and (a.mqa_pair or a.tp_indexer_shard not in ("off", "rows-guarded")):
@@ -202,6 +207,8 @@ def parser():
                    help="experimental bounded exact prefill selection; active for width >= 4 blocks")
     p.add_argument("--prefill-fused-score", action="store_true",
                    help="experimental score/threshold compaction, requires score block; no paired key reuse")
+    p.add_argument("--prefill-paged-kv", choices=["off","shadow","guarded"], default="off",
+                   help="experimental rank-local FP8 paged prefill; shadow returns stock; excludes prefill sharding")
     p.add_argument("--tp-indexer-audit", action="store_true", help="eager-only shadow audit; return stock indices, not candidate")
     p.add_argument("--mqa-direct-bf16", action="store_true",
                    help="opt-in exact FP8 byte to BF16 decode, rank-local or guarded rows")
@@ -263,8 +270,9 @@ def main():
     env['KIMI_SM80_PREFILL_KEY_REUSE']='1' if a.prefill_key_reuse else '0'
     env['KIMI_SM80_PREFILL_SCORE_BLOCK']=str(a.prefill_score_block)
     env['KIMI_SM80_PREFILL_FUSED_SCORE']='1' if a.prefill_fused_score else '0'
+    env['KIMI_SM80_PREFILL_PAGED_KV']=a.prefill_paged_kv
     env['KIMI_SM80_MQA_DIRECT_BF16']='1' if a.mqa_direct_bf16 else '0'
-    if a.tp_indexer_shard != 'off' or a.mqa_direct_bf16 or a.prefill_shard != 'off':
+    if a.tp_indexer_shard != 'off' or a.mqa_direct_bf16 or a.prefill_shard != 'off' or a.prefill_paged_kv != 'off':
         env['VLLM_ENABLE_STARTUP_PLAN']='0'
         env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
     env['KIMI_SM80_DRAFT_LOCAL_GREEDY']='1' if a.draft_local_greedy else '0'

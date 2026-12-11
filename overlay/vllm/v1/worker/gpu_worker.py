@@ -806,6 +806,10 @@ class Worker(WorkerBase):
             by adjusting the `gpu_memory_utilization` parameter.
 
         """
+        memory_report = os.environ.get("KIMI_SM80_MEMORY_REPORT", "0") == "1"
+        if memory_report:
+            from vllm.v1.worker.sm80_memory import report_worker
+            report_worker(self, "before_profile", requested_bytes=int(self.requested_memory))
         maybe_apply_startup_plan(self)
 
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
@@ -830,6 +834,8 @@ class Worker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
+            if memory_report:
+                report_worker(self, "explicit_kv_after_profile", configured_kv_bytes=int(kv_cache_memory_bytes))
             return reserve_mm_ipc_gpu_memory(
                 kv_cache_memory_bytes,
                 self.model_config.multimodal_config,
@@ -904,6 +910,12 @@ class Worker(WorkerBase):
             - cudagraph_memory_estimate
         )
 
+        if memory_report:
+            report_worker(self, "after_profile", requested_bytes=int(self.requested_memory),
+                          consumed_bytes=int(self.total_consumed),
+                          transient_bytes=int(profile_result.transient_peak_headroom),
+                          graph_estimate_bytes=int(cudagraph_memory_estimate),
+                          available_kv_bytes=int(self.available_kv_cache_memory_bytes))
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
             "Initial free memory: %s GiB; Requested memory: %f (util), %s GiB",
@@ -1213,10 +1225,24 @@ class Worker(WorkerBase):
                 # after capture.
                 kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
 
+        memory_report = os.environ.get("KIMI_SM80_MEMORY_REPORT", "0") == "1"
+        if memory_report:
+            from vllm.v1.worker.sm80_memory import report_worker, graph_accounting
+            report_worker(self, "before_capture")
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             with self._get_cudagraph_capture_context():
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
+
+        if memory_report:
+            report_worker(self, "after_capture", graph_actual_bytes=int(cuda_graph_memory_bytes))
+            if hasattr(self, "peak_activation_memory"):
+                estimate = int(self.cudagraph_memory_estimate)
+                accounting = graph_accounting(
+                    int(self.requested_memory), int(self.total_consumed),
+                    int(self.peak_activation_memory)-estimate,
+                    estimate, int(cuda_graph_memory_bytes))
+                report_worker(self, "graph_accounting", **accounting)
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (

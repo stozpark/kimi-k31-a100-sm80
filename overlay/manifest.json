@@ -340,6 +340,16 @@
       "path": "vllm/v1/attention/ops/sm80_prefill_key_reuse.py",
       "base_blob": null,
       "origin": "Local opt-in paired SM80 prefill key reuse; independent stock-shaped dots; GPU qualification pending"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_prefill_stream.py",
+      "base_blob": null,
+      "origin": "Local opt-in bounded FP32 score streaming, exact K+1 frontier and Triton packing/certificate; GPU qualification pending"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_prefill_stream_kernels.py",
+      "base_blob": null,
+      "origin": "Local opt-in bounded FP32 score streaming, exact K+1 frontier and Triton packing/certificate; GPU qualification pending"
     }
   ]
 }

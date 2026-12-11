@@ -128,8 +128,20 @@ class OverlapPP:
             if cuda < (12, 3):
                 raise RuntimeError("require CUDA >=12.3 for overlapping NCCL launches")
             lib = NCCLLibrary()
-            if lib.ncclGetRawVersion() < 22600 or tuple(torch.cuda.nccl.version()[:2]) < (2,26):
+            raw = lib.ncclGetRawVersion()
+            torch_nccl = tuple(torch.cuda.nccl.version()[:3])
+            if raw < 22600 or torch_nccl[:2] < (2,26):
                 raise RuntimeError("require both raw and PyTorch NCCL >=2.26")
+            if (raw//10000, (raw//100)%100, raw%100) != torch_nccl:
+                raise RuntimeError("raw/PyTorch NCCL version mismatch")
+            # Multiple copies of libnccl may not share implicit launch-order
+            # state. Refuse that layout rather than relying on cross-library
+            # ordering. A single mapping is necessary, not a proof of safety.
+            with open("/proc/self/maps", encoding="utf-8") as maps:
+                nccl_files = {tuple(line.split()[3:5]) for line in maps
+                              if "/libnccl.so" in line and len(line.split()) >= 6}
+            if len(nccl_files) != 1:
+                raise RuntimeError("require one mapped shared libnccl instance")
             if transport.send_edge is not None:
                 cap = wire_capacity(transport.send_edge.fields, transport.max_rows, tp.world_size)
                 self.ring = SendRing(

@@ -1085,6 +1085,7 @@ def sparse_attn_indexer(
                                 chunk.max_seqlen_k, topk_indices[rows], topk_backend,
                                 get_tp_group(), layer_name=k_cache_prefix,
                                 direct_bf16=os.environ.get("KIMI_SM80_PREFILL_DIRECT_BF16", "0") == "1",
+                                key_reuse=os.environ.get("KIMI_SM80_PREFILL_KEY_REUSE", "0") == "1",
                             ):
                                 # DCP=1: no later consumer of these logits.
                                 logits = q_slice.new_empty((0, 0), dtype=torch.float32)

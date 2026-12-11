@@ -58,7 +58,7 @@ def validate_startup(config) -> None:
     if mode == "off":
         return
     pc = config.parallel_config
-    if (mode not in ("rows", "rows-compact", "rows-guarded", "context", "context-merge", "context-merge-fused", "context-merge-balanced") or pair != "0"
+    if (mode not in ("rows", "rows-compact", "rows-guarded", "context", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset") or pair != "0"
             or not current_platform.is_cuda()
             or not current_platform.is_device_capability(80)
             or tp.world_size != 8
@@ -115,6 +115,22 @@ def balanced_context_score(q, cache, weights, lens, table, max_len, indices,
         q, cache, weights, local_ends.reshape(batch, next_n), local_table,
         width, indices)
     return scores, start, local_ends
+
+
+def balanced_offset_score(q, cache, weights, lens, table, max_len, indices,
+                          rank: int, world_size: int):
+    """Use original page table directly; only the logical offset is dynamic."""
+    from vllm.v1.attention.ops.sm80_context_plan import plan
+    from vllm.v1.attention.ops.mqa_logits_triton import fp8_paged_mqa_logits_triton
+
+    batch, next_n = q.shape[:2]
+    page = cache.shape[1]
+    width = shard_width(max_len, page, world_size)
+    ends, start, local_ends = plan(lens, batch, next_n, max_len, page, rank, world_size)
+    scores = fp8_paged_mqa_logits_triton(
+        q, cache, weights, local_ends.reshape(batch, next_n), table,
+        width, indices, context_start=start)
+    return scores, start, local_ends, ends
 
 
 def join_context_scores(gathered: torch.Tensor, rows: int,
@@ -177,7 +193,7 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
     batch, next_n = q.shape[:2]
     rows = batch * next_n
     k = out.shape[1]
-    if (mode not in ("rows", "rows-compact", "rows-guarded", "context", "context-merge", "context-merge-fused", "context-merge-balanced")
+    if (mode not in ("rows", "rows-compact", "rows-guarded", "context", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset")
             or tp.world_size != 8 or not 1 <= rows <= 8
             or k != 2048 or out.shape[0] != rows
             or q.dtype != torch.float8_e4m3fn
@@ -194,7 +210,7 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
         return False
     if mode in ("rows", "rows-compact", "rows-guarded") and rows == 1:
         return False
-    if (mode in ("context-merge", "context-merge-fused", "context-merge-balanced")
+    if (mode in ("context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset")
             and shard_width(max_len, cache.shape[1], tp.world_size) < k):
         return False
     if _observer is None and os.environ.get("KIMI_SM80_TP_INDEXER_AUDIT", "0") == "1":
@@ -240,12 +256,12 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
         fallback = torch.empty((rows, k), dtype=torch.int32, device=q.device)
         topk(matrix, fallback_lens, next_n, fallback, k, max_seq_len)
         out.copy_(torch.where(use_stock, fallback, gathered[:, :k]))
-    elif mode in ("context-merge", "context-merge-fused", "context-merge-balanced"):
+    elif mode in ("context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset"):
         # Correctness-first prototype. Never change the model's FP32 scores
         # or the stock selection operator when the true cutoff is ambiguous.
         # All TP ranks must hold replicated indexer Q/K/weights/metadata;
         # this cannot be established by a synthetic component test alone.
-        if mode in ("context-merge-fused", "context-merge-balanced"):
+        if mode in ("context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset"):
             from vllm.v1.attention.ops import sm80_context_merge_fused as merge
         else:
             from vllm.v1.attention.ops import sm80_context_merge as merge
@@ -254,14 +270,19 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
         width = shard_width(max_len, cache.shape[1], tp.world_size)
         if width < k:
             return False
-        ends = row_ends(lens, batch, next_n).clamp(max=max_len).contiguous()
         balanced = mode == "context-merge-balanced"
+        offset = mode == "context-merge-balanced-offset"
+        if offset:
+            local, start, local_ends, ends = balanced_offset_score(
+                q, cache, weights, lens, table, max_len, indices, rank, tp.world_size)
+        else:
+            ends = row_ends(lens, batch, next_n).clamp(max=max_len).contiguous()
         if balanced:
             from vllm.v1.attention.ops import sm80_context_balance as balance
             local, start, local_ends = balanced_context_score(
                 q, cache, weights, lens, table, max_len, indices,
                 rank, tp.world_size)
-        else:
+        elif not offset:
             start = rank * width
             local_ends = (ends - start).clamp(0, width).contiguous()
             local = context_score(q, cache, weights, lens, table, max_len,
@@ -272,14 +293,19 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
         # Native persistent selector with a per-row effective local length.
         # Never read unwritten padded score columns as live candidates.
         topk(local, local_ends, 1, local_ids, k, width)
-        if balanced:
+        if offset:
+            packet = merge.pack_indices(local, ends, start, local_ids, local_ends=local_ends)
+        elif balanced:
             packet = balance.globalize_packet(
                 merge.pack_indices(local, local_ends, 0, local_ids), start)
         else:
             packet = merge.pack_indices(local, ends, start, local_ids)
         packets = tp.all_gather(packet, dim=0)
         selected, pivot, bad = merge.merge_packets(packets, ends, tp.world_size, k)
-        if balanced:
+        if offset:
+            counts = merge.local_certificate(
+                local, ends, start, pivot, selected, bad, local_ends=local_ends)
+        elif balanced:
             counts = balance.restore_global_ends(merge.local_certificate(
                 local, local_ends, 0, pivot, balance.localize_selected(selected, start), bad), ends)
         else:

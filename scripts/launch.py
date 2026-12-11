@@ -105,6 +105,9 @@ def command(a):
             or not a.prefill_key_reuse or a.prefill_direct_bf16
             or a.prefill_score_block or a.prefill_fused_score):
         raise ValueError("long-context policy requires isolated paired row sharding")
+    if (a.c1_indexer_workspace or a.memory_report) and (tp != 8 or pp not in (3,4)
+            or a.seqs != 1 or not a.text_only or a.ep):
+        raise ValueError("memory experiment requires C1 TP8 PP3/4 text, no EP")
     if a.pp_layer_profile:
         low, high = a.pp_profile_context
         if (a.graph != "eager" or a.seqs != 1 or not a.text_only
@@ -197,6 +200,10 @@ def parser():
     p.add_argument("--draft-local-greedy",action="store_true",help="C1 TP8 vocab-sharded greedy Markov candidate")
     p.add_argument("--draft-head",choices=["none","fp8"],default="none",help="opt-in FP8 W8A16 drafter LM head; target unchanged")
     p.add_argument("--draft-attention",choices=["auto","FLASH_ATTN","TRITON_MLA"],default="auto")
+    p.add_argument("--c1-indexer-workspace", action="store_true",
+                   help="experimental exact C1 gather workspace cap; retain stock logits/fallback reserve")
+    p.add_argument("--memory-report", action="store_true",
+                   help="debug allocator and graph memory breakdown, fresh profiling only")
     p.add_argument("--pp-layer-profile", metavar="LABEL", help="debug-only layer event profile; unique label per run")
     p.add_argument("--pp-profile-phase", choices=["prefill","decode"], default="prefill")
     p.add_argument("--pp-profile-every", type=int, default=1)
@@ -306,6 +313,11 @@ def main():
     env['KIMI_SM80_MQA_PAIR']='1' if a.mqa_pair else '0'
     env['KIMI_SM80_TP_INDEXER_SHARD']=a.tp_indexer_shard
     env['KIMI_SM80_TP_INDEXER_AUDIT']='1' if a.tp_indexer_audit else '0'
+    env['KIMI_SM80_C1_INDEXER_WORKSPACE']='1' if a.c1_indexer_workspace else '0'
+    env['KIMI_SM80_MEMORY_REPORT']='1' if a.memory_report else '0'
+    if a.c1_indexer_workspace or a.memory_report:
+        env['VLLM_ENABLE_STARTUP_PLAN']='0'
+        env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
     env['KIMI_SM80_PREFILL_SHARD']=a.prefill_shard
     env['KIMI_SM80_PREFILL_DIRECT_BF16']='1' if a.prefill_direct_bf16 else '0'
     env['KIMI_SM80_PREFILL_KEY_REUSE']='1' if a.prefill_key_reuse else '0'

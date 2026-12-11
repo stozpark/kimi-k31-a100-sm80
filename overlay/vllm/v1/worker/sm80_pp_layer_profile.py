@@ -10,7 +10,9 @@ def parse_config(raw):
     if raw == "off":
         return None
     x = json.loads(raw)
-    if (set(x) != {"label","phase","every","limit","low","high"}
+    required = {"label","phase","every","limit","low","high"}
+    if (not isinstance(x,dict) or not required <= set(x) <= required|{"components"}
+            or type(x.get("components",False)) is not bool
             or not isinstance(x["label"],str) or not x["label"]
             or len(x["label"]) > 128 or x["phase"] not in ("prefill","decode")
             or any(type(x[k]) is not int for k in ("every","limit","low","high"))
@@ -65,6 +67,10 @@ class LayerProfiler:
         self.types = {i:type(base.layers[i].self_attn).__name__
                       for i in range(self.lo,self.hi)}
         self.handles = []
+        self.component_enabled = config.get("components",False)
+        self.mlp_types = {}
+        self.indexer_layers = set()
+        self.parts = None
         self.step,self.eligible,self.samples = 0,0,0
         self.active = None
         for i in range(self.lo,self.hi):
@@ -72,6 +78,60 @@ class LayerProfiler:
                 lambda m,args,i=i: self._begin_layer(i)))
             self.handles.append(base.layers[i].register_forward_hook(
                 lambda m,args,out,i=i: self._end_layer(i)))
+            if self.component_enabled:
+                layer = base.layers[i]
+                self.mlp_types[i] = type(layer.mlp).__name__
+                self._hook_component(layer.self_attn,i,"attention")
+                self._hook_component(layer.mlp,i,"mlp")
+                indexer = getattr(layer.self_attn,"dsa_indexer",None)
+                if isinstance(indexer,torch.nn.Module):
+                    self.indexer_layers.add(i)
+                    self._hook_component(indexer,i,"indexer")
+
+    def _hook_component(self,module,i,name):
+        self.handles.append(module.register_forward_pre_hook(
+            lambda m,args,i=i,name=name: self._begin_component(i,name)))
+        self.handles.append(module.register_forward_hook(
+            lambda m,args,out,i=i,name=name: self._end_component(i,name)))
+
+    def _begin_component(self,i,name):
+        if self.parts is None:
+            return
+        key = (i,name)
+        if i not in self.active or self.active[i][1] is not None or key in self.parts:
+            raise RuntimeError("PP component profile unexpected/duplicate call")
+        if torch.cuda.current_stream(self.device).cuda_stream != self.stream_id:
+            if name != "indexer":
+                raise RuntimeError("PP primary component changed stream")
+            # A nested indexer may execute on an auxiliary stream. Do not
+            # report it as an additive portion of the parent layer.
+            self.parts[key] = [None,None]
+            return
+        self.parts[key] = [self._event(),None]
+
+    def _end_component(self,i,name):
+        if self.parts is None:
+            return
+        pair = self.parts.get((i,name))
+        if pair is None:
+            raise RuntimeError("PP component profile missing start")
+        if pair[0] is None:
+            return
+        if torch.cuda.current_stream(self.device).cuda_stream != self.stream_id:
+            if name == "indexer":
+                pair[0] = None
+                return
+            raise RuntimeError("PP primary component changed stream")
+        pair[1] = self._event()
+
+    def _component_record(self,i):
+        def duration(name):
+            a,b = self.parts.get((i,name),(None,None))
+            return a.elapsed_time(b) if a is not None and b is not None else None
+        return dict(attention_ms=duration("attention"),mlp_ms=duration("mlp"),
+                    mlp_kind=self.mlp_types[i],
+                    indexer_expected=i in self.indexer_layers,
+                    indexer_ms=duration("indexer"))
 
     def _event(self):
         current = torch.cuda.current_stream(self.device)
@@ -109,6 +169,7 @@ class LayerProfiler:
             return
         self.stream_id = torch.cuda.current_stream(self.device).cuda_stream
         self.active = {}
+        self.parts = {} if self.component_enabled else None
         start = self._event()
         try:
             yield
@@ -120,13 +181,18 @@ class LayerProfiler:
                         and all(v[1] is not None for v in actual.values()))
             layers = [dict(layer=i,kind=self.types[i],ms=a.elapsed_time(b))
                       for i,(a,b) in actual.items() if b is not None]
+            if self.parts is not None:
+                for entry in layers:
+                    entry["components"] = self._component_record(entry["layer"])
             self.emit(dict(schema=1,label=c["label"],step=self.step,
+                           component_profile=self.component_enabled,
                            stage=self.stage,pp=self.pp,tp_rank=self.tp_rank,tp=self.tp,
                            start_layer=self.lo,end_layer=self.hi,complete=complete,
                            stage_span_ms=start.elapsed_time(end),layers=layers,**shape))
             # Specialized decode can bypass module hooks. Explicit incomplete
             # records are not silently turned into per-layer timing estimates.
         finally:
+            self.parts = None
             self.active = None
 
     def close(self):

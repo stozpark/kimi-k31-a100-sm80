@@ -390,6 +390,26 @@
       "path": "vllm/v1/attention/ops/sm80_prefill_local_pair.py",
       "base_blob": null,
       "origin": "Local opt-in full-rank paired prefill scorer, original native selector and strict stock-only audit"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/ops/sm80_kda_prefill_plan.py",
+      "base_blob": null,
+      "origin": "Local exact C1 KDA metadata and guard"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/kda_metadata.py",
+      "base_blob": "303fabf0e9adf39b6bd9926b6871a6872175e351",
+      "origin": "Pinned KDA metadata builder with opt-in C1 CPU-derived prefill plan"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/ops/third_party/kda/chunk.py",
+      "base_blob": "cebe7a015673bf3c733a4902f3bdcad838893961",
+      "origin": "Pinned KDA chunk orchestration with exact explicit metadata"
+    },
+    {
+      "path": "vllm/models/kimi_k3/nvidia/ops/third_party/kda/chunk_intra.py",
+      "base_blob": "286d23c814d010b0a6271de6e70c1b348b167439",
+      "origin": "Pinned fused intra/solve with optional full Akk store"
     }
   ]
 }

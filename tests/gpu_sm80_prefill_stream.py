@@ -10,6 +10,10 @@ from vllm.v1.attention.ops.sm80_prefill_stream import (
     checked_top, pack_reference, stream_topk,
 )
 from vllm.v1.attention.ops.sm80_prefill_stream_kernels import pack, certify_keys
+from vllm.v1.attention.ops.sm80_prefill_compact import (
+    audit_emission, compact_status, compact_stream_topk,
+)
+from vllm.v1.attention.ops.sm80_prefill_compact_kernels import launch_compact
 
 
 def check_packing(device):
@@ -42,7 +46,7 @@ def check_packing(device):
     assert certify_keys(keys,values,indices).tolist() == [False,True,True,True]
 
 
-def check_actual(rows, width, block, repeats, direct, reuse):
+def check_actual(rows, width, block, repeats, direct, reuse, fused=False):
     device = torch.device("cuda")
     torch.manual_seed(2027)
     # Include nonzero and unequal starts, a short row, ragged long rows
@@ -78,6 +82,32 @@ def check_actual(rows, width, block, repeats, direct, reuse):
     got,bad = stream_topk(score,q,kv,weights,ks,ke,width,k,block,
                           score_kwargs=opts,observer=observer)
     assert observed == lengths, "incomplete score coverage"
+    compact_info = {}
+    if fused:
+        observed[:] = [0]*rows
+        actual,flags = compact_stream_topk(score,q,kv,weights,ks,ke,width,k,block,
+                                          score_kwargs=opts,observer=observer,
+                                          telemetry=compact_info)
+        assert observed == lengths and compact_info["audit_ok"]
+        assert compact_info["fused_blocks"] > 0
+        assert torch.equal(actual,got) and torch.equal(flags,bad)
+        # Force a real GPU buffer overflow with cutoff zero and tiny capacity.
+        live = torch.tensor(lengths,device=device,dtype=torch.int32).clamp(max=block)
+        cutoff = torch.zeros(rows,device=device,dtype=torch.int64)
+        bits = max(1,(width-1).bit_length())
+        args = (q,kv,weights,ks,ks+live,block,0,bits,cutoff,1)
+        for debug in (True,False):
+            packed,counters,counts,scores = launch_compact(*args,direct_bf16=direct,audit=debug)
+            overflow,corrupt,nan = compact_status(packed,counters,counts,live,0,bits,cutoff)
+            assert torch.equal(overflow,live>1)
+            assert not bool(corrupt.any())
+            assert bool(audit_emission(stock[:,:block].contiguous(),live,0,bits,
+                                       cutoff,packed,counters,nan).all())
+            if debug:
+                for row,n in enumerate(live.tolist()):
+                    assert torch.equal(scores[row,:n].view(torch.int32),stock[row,:n].view(torch.int32))
+            del packed,counters,counts,scores
+        del actual,flags
     tied = []
     for row,n in enumerate(lengths):
         expected = stock[row,:n].topk(min(n,k)).values
@@ -95,6 +125,10 @@ def check_actual(rows, width, block, repeats, direct, reuse):
     _,forced = stream_topk(score,q,kv,weights,ks,ke,width,k,block,
                            score_kwargs=opts)
     assert bool(forced[0]) == (lengths[0]>k)
+    if fused:
+        _,forced_compact = compact_stream_topk(score,q,kv,weights,ks,ke,width,k,block,score_kwargs=opts)
+        assert torch.equal(forced_compact,forced)
+        del forced_compact
     del stock,got,bad,forced
     # Benchmark separately: score generation only vs streamed selection.
     # The former excludes native top-k and is not a fair speedup baseline.
@@ -114,10 +148,13 @@ def check_actual(rows, width, block, repeats, direct, reuse):
     dense_ms,dense_peak=measure(lambda: score(q,kv,weights,ks,ke,width,**opts))
     stream_ms,stream_peak=measure(lambda: stream_topk(
         score,q,kv,weights,ks,ke,width,k,block,score_kwargs=opts))
+    compact_ms,compact_peak = (measure(lambda: compact_stream_topk(
+        score,q,kv,weights,ks,ke,width,k,block,score_kwargs=opts)) if fused else (None,None))
     print(dict(rows=rows,width=width,block=block,direct_bf16=direct,
                key_reuse=reuse,cutoff_ties=sum(tied),score_only_ms=dense_ms,
                streaming_selection_ms=stream_ms,score_only_peak_bytes=dense_peak,
-               streaming_peak_bytes=stream_peak,gate="PASS_FP32_AND_EXACT_SET"),flush=True)
+               streaming_peak_bytes=stream_peak,fused_ms=compact_ms,fused_peak_bytes=compact_peak,
+               compact_info=compact_info,gate="PASS_FP32_AND_EXACT_SET"),flush=True)
 
 
 def main():
@@ -128,14 +165,17 @@ def main():
     p.add_argument("--repeats",type=int,default=3)
     p.add_argument("--direct-bf16",action="store_true")
     p.add_argument("--key-reuse",action="store_true")
+    p.add_argument("--fused-score",action="store_true")
     a=p.parse_args()
+    if a.fused_score and a.key_reuse:
+        p.error("qualify fused score separately from paired key reuse")
     assert torch.cuda.get_device_capability()==(8,0)
     if min(a.rows)<1 or min(a.widths)<4*a.block or a.repeats<1:
         p.error("invalid shape: require width >= 4 blocks")
     check_packing(torch.device("cuda"))
     for width in a.widths:
         for rows in a.rows:
-            check_actual(rows,width,a.block,a.repeats,a.direct_bf16,a.key_reuse)
+            check_actual(rows,width,a.block,a.repeats,a.direct_bf16,a.key_reuse,a.fused_score)
 
 
 if __name__=="__main__":

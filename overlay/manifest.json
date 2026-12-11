@@ -209,7 +209,7 @@
     {
       "path": "vllm/model_executor/layers/fused_moe/experts/marlin_moe.py",
       "base_blob": "cb5d8d29819137e4d1d21e8b31c3fef476b98c3c",
-      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs; opt-in grouped BF16 Tensor Core dispatch; guarded input QDQ geometry and active-route alignment; optional combined input QDQ/alignment with existing GEMMs and reduction unchanged"
+      "origin": "Opt-in guarded direct MXFP4/SiTU candidate only; no change to other MoE or LoRA/hooks; optional fused SiTU+MXFP8 QDQ epilogue retaining stock Marlin tensor-core GEMMs; opt-in grouped BF16 Tensor Core dispatch; guarded input QDQ geometry and active-route alignment; optional combined input QDQ/alignment with existing GEMMs and reduction unchanged; optional eager NVTX scopes with unchanged operation order"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_kda_verify.py",
@@ -435,6 +435,11 @@
       "path": "vllm/models/kimi_k3/nvidia/latent_moe_runner.py",
       "base_blob": "724bfcbf44107204f4deb6c4b399506b9b31a5db",
       "origin": "Experimental SM80 TP8 latent output all-reduce and RMSNorm using stock IPC rank order and BF16 boundary; exact-latent-ar-norm branch restricts one-stage custom TP8 and actual vllm_c provider, physical GPU gate pending"
+    },
+    {
+      "path": "vllm/model_executor/layers/fused_moe/experts/sm80_marlin_trace.py",
+      "base_blob": null,
+      "origin": "Opt-in eager NVTX diagnostic; no arithmetic changes; default disabled"
     }
   ]
 }

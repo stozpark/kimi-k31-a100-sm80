@@ -59,6 +59,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
+from vllm.model_executor.layers.fused_moe.experts.sm80_marlin_trace import (
+    trace_range as _marlin_trace,
+)
 from vllm.scalar_type import ScalarType, scalar_types
 
 if TYPE_CHECKING:
@@ -125,81 +128,84 @@ def _fused_marlin_moe(
 
     intermediate_cache2 = _resize_cache(intermediate_cache2, (M * num_topk, N))
 
-    intermediate_cache1 = ops.moe_wna16_marlin_gemm(
-        hidden_states,
-        intermediate_cache1,
-        w1,
-        bias1,
-        w1_scale,
-        global_scale1,
-        w1_zeros,
-        workspace,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        topk_weights,
-        moe_block_size=block_size_m,
-        top_k=num_topk,
-        mul_topk_weights=apply_router_weight_on_input,
-        b_q_type=quant_type,
-        size_m=M,
-        size_n=w13_num_shards * N,
-        size_k=K,
-        use_atomic_add=False,
-        use_fp32_reduce=True,
-        is_zp_float=False,
-    )
+    with _marlin_trace("w13"):
+        intermediate_cache1 = ops.moe_wna16_marlin_gemm(
+            hidden_states,
+            intermediate_cache1,
+            w1,
+            bias1,
+            w1_scale,
+            global_scale1,
+            w1_zeros,
+            workspace,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            topk_weights,
+            moe_block_size=block_size_m,
+            top_k=num_topk,
+            mul_topk_weights=apply_router_weight_on_input,
+            b_q_type=quant_type,
+            size_m=M,
+            size_n=w13_num_shards * N,
+            size_k=K,
+            use_atomic_add=False,
+            use_fp32_reduce=True,
+            is_zp_float=False,
+        )
     activation_input = intermediate_cache1.view(-1, w13_num_shards * N)
-    if activation_func is None:
-        config = (
-            ApplyMoEActivationConfig()
-            if activation_config is None
-            else activation_config
-        )
-        apply_moe_activation(
-            activation,
-            intermediate_cache2,
-            activation_input,
-            activation_config=config,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-        )
-    else:
-        activation_func(
-            activation,
-            intermediate_cache2,
-            activation_input,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-        )
+    with _marlin_trace("activation_qdq"):
+        if activation_func is None:
+            config = (
+                ApplyMoEActivationConfig()
+                if activation_config is None
+                else activation_config
+            )
+            apply_moe_activation(
+                activation,
+                intermediate_cache2,
+                activation_input,
+                activation_config=config,
+                topk_ids=topk_ids,
+                expert_map=expert_map,
+            )
+        else:
+            activation_func(
+                activation,
+                intermediate_cache2,
+                activation_input,
+                topk_ids=topk_ids,
+                expert_map=expert_map,
+            )
 
     if output is None:
         output = intermediate_cache3
 
-    output = ops.moe_wna16_marlin_gemm(
-        intermediate_cache2,
-        output,
-        w2,
-        bias2,
-        w2_scale,
-        global_scale2,
-        w2_zeros,
-        workspace,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        topk_weights,
-        moe_block_size=block_size_m,
-        top_k=1,
-        mul_topk_weights=mul_topk_weights_in_gemm2 and not apply_router_weight_on_input,
-        b_q_type=quant_type,
-        size_m=M * num_topk,
-        size_n=K,
-        size_k=N,
-        use_atomic_add=False,
-        use_fp32_reduce=True,
-        is_zp_float=False,
-    )
+    with _marlin_trace("w2"):
+        output = ops.moe_wna16_marlin_gemm(
+            intermediate_cache2,
+            output,
+            w2,
+            bias2,
+            w2_scale,
+            global_scale2,
+            w2_zeros,
+            workspace,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            topk_weights,
+            moe_block_size=block_size_m,
+            top_k=1,
+            mul_topk_weights=mul_topk_weights_in_gemm2 and not apply_router_weight_on_input,
+            b_q_type=quant_type,
+            size_m=M * num_topk,
+            size_n=K,
+            size_k=N,
+            use_atomic_add=False,
+            use_fp32_reduce=True,
+            is_zp_float=False,
+        )
 
     return output
 
@@ -321,26 +327,27 @@ def fused_marlin_moe(
         if M * topk / E / block_size_m < 0.9:
             break
 
-    aligned = prealigned
-    if aligned is not None:
-        # The fused preparer is a narrow TP-only producer of this layout.
-        assert block_size_m == 8 and expert_map is None and global_num_experts == E
-        assert quant_type == scalar_types.float4_e2m1f and activation == MoEActivation.SITU
-    if (aligned is None and quant_type == scalar_types.float4_e2m1f
-            and activation == MoEActivation.SITU
-            and os.getenv("KIMI_SM80_MARLIN_ALIGN", "0") == "1"):
-        from vllm.model_executor.layers.fused_moe.experts.sm80_marlin_align import try_align
+    with _marlin_trace("align"):
+        aligned = prealigned
+        if aligned is not None:
+            # The fused preparer is a narrow TP-only producer of this layout.
+            assert block_size_m == 8 and expert_map is None and global_num_experts == E
+            assert quant_type == scalar_types.float4_e2m1f and activation == MoEActivation.SITU
+        if (aligned is None and quant_type == scalar_types.float4_e2m1f
+                and activation == MoEActivation.SITU
+                and os.getenv("KIMI_SM80_MARLIN_ALIGN", "0") == "1"):
+            from vllm.model_executor.layers.fused_moe.experts.sm80_marlin_align import try_align
 
-        aligned = try_align(topk_ids, block_size_m, global_num_experts, expert_map)
-    if aligned is None:
-        aligned = moe_align_block_size(
-            topk_ids,
-            block_size_m,
-            global_num_experts,
-            expert_map,
-            ignore_invalid_experts=True,
-        )
-    sorted_token_ids, expert_ids, num_tokens_post_padded = aligned
+            aligned = try_align(topk_ids, block_size_m, global_num_experts, expert_map)
+        if aligned is None:
+            aligned = moe_align_block_size(
+                topk_ids,
+                block_size_m,
+                global_num_experts,
+                expert_map,
+                ignore_invalid_experts=True,
+            )
+        sorted_token_ids, expert_ids, num_tokens_post_padded = aligned
 
     assert activation is not None
     moe_output = _fused_marlin_moe(
@@ -378,13 +385,14 @@ def fused_marlin_moe(
     if output is None:
         output = torch.empty_like(hidden_states)
 
-    if moe_sum is None:
-        if expert_map is not None:
-            ops.moe_sum(moe_output, output, topk_ids, expert_map)
-            return output
-        return torch.sum(moe_output.view(-1, topk, K), dim=1, out=output)
-    else:
-        return moe_sum(moe_output, output, topk_ids, expert_map)
+    with _marlin_trace("reduce"):
+        if moe_sum is None:
+            if expert_map is not None:
+                ops.moe_sum(moe_output, output, topk_ids, expert_map)
+                return output
+            return torch.sum(moe_output.view(-1, topk, K), dim=1, out=output)
+        else:
+            return moe_sum(moe_output, output, topk_ids, expert_map)
 
 
 def batched_fused_marlin_moe(
@@ -800,8 +808,9 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                                    global_num_experts, expert_map)
             if prepared is not None:
                 hidden_states, prealigned = prepared
-        if prealigned is None:
-            hidden_states = self._maybe_emulate_act_quant(hidden_states)
+        with _marlin_trace("input_qdq"):
+            if prealigned is None:
+                hidden_states = self._maybe_emulate_act_quant(hidden_states)
         if hooked and (apply_router_weight_on_input or ctx is not None):
             raise NotImplementedError(
                 "post_gemm2_hook needs unweighted GEMM2 rows; it supports neither "

@@ -9,6 +9,7 @@ import shutil
 import exact_decode_policy
 import latent_ar_policy
 import integrated_exact_policy
+import marlin_trace_policy
 
 LAYOUTS = {"3n-tp8-pp3": (3, 8, 3), "4n-tp8-pp4": (4, 8, 4),
            "4n-tp16-pp2": (4, 16, 2), "3n-tp24-pp1": (3, 24, 1),
@@ -19,6 +20,7 @@ def command(a):
     exact_decode_policy.validate(a, tp, pp)
     latent_ar_policy.validate(a, tp, pp)
     integrated_exact_policy.validate(a)
+    marlin_trace_policy.validate(a, tp, pp)
     if not 0 <= a.rank < nodes:
         raise ValueError("rank must be in [0, nodes)")
     if a.spec and tp not in (8, 16):
@@ -274,6 +276,8 @@ def parser():
     p.add_argument("--pp-pack-sampled", action="store_true",
                    help="opt-in packed sampled tokens/counts broadcast; drafts remain separate")
     p.add_argument("--nsys-output", help="opt-in Nsight Systems capture prefix; node rank appended")
+    p.add_argument("--marlin-trace", action="store_true",
+                   help="debug-only eager NVTX ranges for Marlin-QDQ stages")
     p.add_argument("--nsys-delay", type=int, default=8, help="skip worker steps before capture")
     p.add_argument("--nsys-steps", type=int, default=20, help="maximum captured worker steps")
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
@@ -434,6 +438,7 @@ def main():
     env['KIMI_SM80_KDA_PREP']=a.kda_prep
     exact_decode_policy.apply_env(a, env)
     latent_ar_policy.apply_env(a, env)
+    marlin_trace_policy.apply_env(a, env)
     env.pop('KIMI_SM80_FUSION_PLAN',None)
     if a.fusion_plan:
         plan=pathlib.Path(a.fusion_plan).resolve()

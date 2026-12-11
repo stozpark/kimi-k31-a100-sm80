@@ -33,3 +33,17 @@ component tests, or a single benchmark. See docs/INTEGRATED_EXACT.md.
 
 No actual A100 access or direct clone in authoring environment; GitHub
 object/diff checks are not CUDA compilation or host test execution.
+
+## Marlin diagnostic development
+
+Base `47829ae`; added default-off eager Marlin NVTX tracing for six actual
+stages, plus launch isolation and host tests. Source check: removing all
+six wrappers and one import reproduces the prior Marlin source byte for
+byte. No operands, dtype, rounding or kernels changed. The Python scope
+wrappers have small host overhead even when off; no speed equivalence
+claim. No direct clone (GitHub DNS fails in authoring container). CPU
+suite/GPU execution pending; see docs/MARLIN_COMPONENT_TRACE.md.
+Next: qualify all-off vs venv5, then collect the diagnostic traces and
+select W13/W2 kernel work using measured bottlenecks. Existing 1M and
+Decode opt-ins remain unqualified. BF16 cache precision difference is
+accepted, but do not change model equations or introduce approximation.

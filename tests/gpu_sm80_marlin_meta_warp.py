@@ -17,10 +17,12 @@ from gpu_sm80_marlin_prep import capture
 from gpu_sm80_marlin_qdq import same_bits, graph_us
 
 BF = torch.bfloat16
-ENV = "KIMI_SM80_MARLIN_META_WARP"
+MODES = {"meta-warp": "KIMI_SM80_MARLIN_META_WARP",
+         "scale-reuse": "KIMI_SM80_MARLIN_SCALE_REUSE"}
 
 
-def case(k, n, e, m):
+def case(k, n, e, m, candidate):
+    env_key = MODES[candidate]
     r = 16
     raw1 = torch.randint(0, 256, (e, 2*n, k//2), device="cuda", dtype=torch.uint8)
     raw2 = torch.randint(0, 256, (e, k, n//2), device="cuda", dtype=torch.uint8)
@@ -36,7 +38,7 @@ def case(k, n, e, m):
     ws = get_marlin_workspace(x.device)
 
     def run(mode, snapshot=False):
-        os.environ[ENV] = mode
+        os.environ[env_key] = mode
         parts = []
         def activation(act, out, inp, **kw):
             assert act == MoEActivation.SITU
@@ -88,18 +90,21 @@ def case(k, n, e, m):
     del g0, g1, a, b
     t0 = graph_us(lambda:run("off"))
     t1 = graph_us(lambda:run("require"))
-    print(dict(k=k,n=n,e=e,m=m,bitwise=True,stock_us=t0,warp_us=t1,
-               speedup=t0/t1),flush=True)
+    print(dict(k=k,n=n,e=e,m=m,candidate=candidate,bitwise=True,
+               stock_us=t0,candidate_us=t1,speedup=t0/t1),flush=True)
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--candidate", choices=tuple(MODES), default="meta-warp")
     p.add_argument("--shapes",nargs="+",default=["512x256","1536x256"])
     p.add_argument("--rows",nargs="+",type=int,default=[1,5,8])
     p.add_argument("--experts",type=int,default=160)
     args=p.parse_args()
     assert torch.cuda.get_device_capability()==(8,0)
     assert args.experts>128 and all(1<=m<=8 for m in args.rows)
+    for key in MODES.values():
+        os.environ[key]="off"
     os.environ["KIMI_SM80_MARLIN_TRACE"]="0"
     os.environ["KIMI_SM80_MARLIN_ALIGN"]="0"
     os.environ["KIMI_SM80_MARLIN_FUSED_PREP"]="0"
@@ -112,10 +117,12 @@ def main():
                 k,n=map(int,shape.split("x"))
                 assert k>0 and n>0 and k%128==n%128==0
                 for m in args.rows:
-                    case(k,n,args.experts,m)
+                    case(k,n,args.experts,m,args.candidate)
     finally:
-        os.environ[ENV]="off"
-    print("PASS_META_WARP_W13_W2_BITS; full-model qualification pending",flush=True)
+        for key in MODES.values():
+            os.environ[key]="off"
+    print(f"PASS_{args.candidate.upper().replace('-', '_')}_W13_W2_BITS; "
+          "full-model qualification pending",flush=True)
 
 
 if __name__=="__main__":

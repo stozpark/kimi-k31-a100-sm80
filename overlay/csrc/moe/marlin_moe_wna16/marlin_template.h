@@ -221,7 +221,8 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
           const int group_blocks,  // number of consecutive 16x16 blocks
                                    // with a separate quantization scale
           const bool is_zp_float,  // is zero point of float16 type?
-          const bool warp_route_meta
+          const bool warp_route_meta,
+          const bool reuse_expanded_scale
           >
 __global__ void Marlin(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -691,6 +692,14 @@ __global__ void Marlin(
   constexpr int b_sh_wr_delta = threads * b_thread_vecs;
   constexpr int b_sh_stage = b_sh_stride * thread_k_blocks;
   constexpr int b_sh_wr_iters = b_sh_stage / b_sh_wr_delta;
+  if constexpr (reuse_expanded_scale) {
+    static_assert(!warp_route_meta && m_block_size_8 && thread_m_blocks == 1);
+    static_assert(a_type == vllm::kBFloat16 && c_type == vllm::kBFloat16 &&
+                  b_type == vllm::kFE2M1f && s_type == vllm::kFE8M0fnu);
+    static_assert(!has_zp && !is_zp_float && stages == 4 &&
+                  group_blocks == 2 && b_sh_wr_iters == 2 &&
+                  group_blocks < thread_k_blocks && b_thread_vecs == 1);
+  }
 
   // Scale sizes/strides
   int s_gl_stride = prob_n / (is_8bit_scale ? 16 : 8);
@@ -1012,9 +1021,26 @@ __global__ void Marlin(
       } else {
         reinterpret_cast<int2*>(&frag_s[k % 2])[0] = reinterpret_cast<int2*>(
             sh_s_stage)[s_sh_rd + cur_group_id * (2 * s_sh_stride)];
+        if constexpr (reuse_expanded_scale) {
+          // The even sub-tile loads one group of 8 raw E8M0 bytes.
+          // Expand with precisely the same two helpers as stock matmul,
+          // before the odd sub-tile copies this register buffer.
+          int s_quant_0 = reinterpret_cast<int*>(frag_s[k % 2])[0];
+          int s_quant_1 = reinterpret_cast<int*>(frag_s[k % 2])[1];
+          dequant_fp8_scales<c_scalar_t2, s_type_id>(
+              s_quant_0, reinterpret_cast<c_scalar_t2*>(&frag_s[k % 2]));
+          dequant_fp8_scales<c_scalar_t2, s_type_id>(
+              s_quant_1, reinterpret_cast<c_scalar_t2*>(&frag_s[k % 2]) + 2);
+        }
       }
     } else if (group_blocks >= b_sh_wr_iters) {
-      if constexpr (!is_8bit_scale) {
+      if constexpr (reuse_expanded_scale) {
+        // Copy all 8 expanded BF16 values, not just the raw 8 bytes.
+        // Buffer 0 can then be overwritten by the next tile's prefetch
+        // before matmul(1), without changing buffer 1's scale bits.
+        reinterpret_cast<int4*>(&frag_s[1])[0] =
+            reinterpret_cast<int4*>(&frag_s[0])[0];
+      } else if constexpr (!is_8bit_scale) {
         reinterpret_cast<int4*>(&frag_s[1])[0] =
             reinterpret_cast<int4*>(&frag_s[0])[0];
       } else {
@@ -1137,7 +1163,8 @@ __global__ void Marlin(
       }
     }
 
-    if constexpr (s_type == vllm::kFE4M3fn || s_type == vllm::kFE8M0fnu) {
+    if constexpr (!reuse_expanded_scale &&
+                  (s_type == vllm::kFE4M3fn || s_type == vllm::kFE8M0fnu)) {
       int s_quant_0 = reinterpret_cast<int*>(frag_s[k2])[0];
       int s_quant_1 = reinterpret_cast<int*>(frag_s[k2])[1];
 

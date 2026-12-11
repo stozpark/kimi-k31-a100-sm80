@@ -116,22 +116,28 @@ class Contract(unittest.TestCase):
                              (moe/"kernel_selector.h").read_bytes())
             self.assertEqual({p.name for p in dense.iterdir()},
                              {p.name for p in moe.iterdir()})
-            count=0
+            meta_count=scale_count=0
             for p in dense.iterdir():
                 q=moe/p.name
                 lines=q.read_text().splitlines()
-                extra=[x for x in lines if ", false, true>( MARLIN_KERNEL_PARAMS );" in x]
+                meta=[x for x in lines if ", false, true>( MARLIN_KERNEL_PARAMS );" in x
+                      and ", false, false, true>( MARLIN_KERNEL_PARAMS );" not in x]
+                scale=[x for x in lines if ", false, false, true>( MARLIN_KERNEL_PARAMS );" in x]
+                extra=meta+scale
                 if extra:
                     self.assertEqual(p.name,"sm80_kernel_bfloat16_fe2m1f_bfloat16.cu")
-                    self.assertEqual(len(extra),3)
-                    count+=len(extra)
+                    self.assertEqual((len(meta),len(scale)),(3,3))
+                    meta_count+=len(meta)
+                    scale_count+=len(scale)
                     for x in extra:
                         self.assertIn("vllm::kFE8M0fnu.id()",x)
+                    self.assertEqual([x.replace(", false, true>",">") for x in meta],
+                                     [x.replace(", false, false, true>",">") for x in scale])
                     self.assertEqual([x for x in lines if x.strip() and x not in extra],
                                      [x for x in p.read_text().splitlines() if x.strip()])
                 else:
                     self.assertEqual(p.read_bytes(),q.read_bytes())
-            self.assertEqual(count,3)
+            self.assertEqual((meta_count,scale_count),(3,3))
 
 
 if __name__=="__main__":

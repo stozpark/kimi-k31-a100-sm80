@@ -20,9 +20,9 @@ def command(a):
     exact_decode_policy.validate(a, tp, pp)
     latent_ar_policy.validate(a, tp, pp)
     integrated_exact_policy.validate(a)
-    if a.marlin_meta_warp and (tp != 8 or pp not in (3, 4)
+    if (a.marlin_meta_warp or a.marlin_scale_reuse) and (tp != 8 or pp not in (3, 4)
             or not a.pack_dsa or not a.fused_markov):
-        raise ValueError("Marlin warp metadata requires matched TP8 PP3/4 Spec4 packed DSA and Markov control")
+        raise ValueError("Marlin kernel candidates require matched TP8 PP3/4 Spec4 packed DSA and Markov control")
     marlin_trace_policy.validate(a, tp, pp)
     if not 0 <= a.rank < nodes:
         raise ValueError("rank must be in [0, nodes)")
@@ -281,6 +281,8 @@ def parser():
     p.add_argument("--nsys-output", help="opt-in Nsight Systems capture prefix; node rank appended")
     p.add_argument("--marlin-meta-warp", action="store_true",
                    help="experimental same-geometry SM80 M8 route warp metadata")
+    p.add_argument("--marlin-scale-reuse", action="store_true",
+                   help="experimental same-geometry SM80 M8 expanded E8M0 scale reuse")
     p.add_argument("--marlin-trace", action="store_true",
                    help="debug-only eager NVTX ranges for Marlin-QDQ stages")
     p.add_argument("--nsys-delay", type=int, default=8, help="skip worker steps before capture")
@@ -445,7 +447,8 @@ def main():
     latent_ar_policy.apply_env(a, env)
     marlin_trace_policy.apply_env(a, env)
     env['KIMI_SM80_MARLIN_META_WARP']='on' if a.marlin_meta_warp else 'off'
-    if a.marlin_meta_warp:
+    env['KIMI_SM80_MARLIN_SCALE_REUSE']='on' if a.marlin_scale_reuse else 'off'
+    if a.marlin_meta_warp or a.marlin_scale_reuse:
         env['VLLM_ENABLE_STARTUP_PLAN']='0'
         env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
     env.pop('KIMI_SM80_FUSION_PLAN',None)

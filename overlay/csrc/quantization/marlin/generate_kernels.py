@@ -197,7 +197,7 @@ def generate_new_kernels():
                 )
                 all_template_str_list.append(template_str)
 
-                # Only three stock M8 MXFP4 BF16 geometries in the routed
+                # Only three stock M8 MXFP4 BF16 geometries per candidate in the routed
                 # MoE translation unit. Dense Marlin's ABI is unchanged.
                 if (
                     os.path.basename(os.path.normpath(OUTPUT_DIR))
@@ -215,6 +215,14 @@ def generate_new_kernels():
                         template_str.replace(
                             ">( MARLIN_KERNEL_PARAMS );",
                             ", true>( MARLIN_KERNEL_PARAMS );",
+                        )
+                    )
+                    # Independent same-geometry scale candidate. No combined
+                    # metadata + scale instantiation or stock selector change.
+                    all_template_str_list.append(
+                        template_str.replace(
+                            ">( MARLIN_KERNEL_PARAMS );",
+                            ", false, true>( MARLIN_KERNEL_PARAMS );",
                         )
                     )
 

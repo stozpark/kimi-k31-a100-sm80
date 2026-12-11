@@ -39,7 +39,8 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
           const int group_blocks,  // number of consecutive 16x16 blocks
                                    // with a separate quantization scale
           const bool is_zp_float,  // is zero point of float16 type?
-          const bool warp_route_meta = false
+          const bool warp_route_meta = false,
+          const bool reuse_expanded_scale = false
           >
 __global__ void Marlin(MARLIN_KERNEL_PARAMS);
 

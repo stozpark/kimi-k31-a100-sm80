@@ -12,6 +12,7 @@ def validate(a):
         a.marlin_fused_prep,
         a.latent_ar_norm,
         a.marlin_meta_warp,
+        a.marlin_scale_reuse,
     )
     if not any(decode):
         return

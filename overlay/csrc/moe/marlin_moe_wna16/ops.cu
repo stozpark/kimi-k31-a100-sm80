@@ -267,12 +267,28 @@ MarlinFuncPtr get_sm80_meta_warp_kernel(int tk, int tn, int threads) {
   return MarlinDefault;
 }
 
+MarlinFuncPtr get_sm80_scale_reuse_kernel(int tk, int tn, int threads) {
+  if (tk == 128 && tn == 128 && threads == 256)
+    return Marlin<vllm::kBFloat16.id(), vllm::kFE2M1f.id(),
+                  vllm::kBFloat16.id(), vllm::kFE8M0fnu.id(),
+                  256, 1, 8, 8, true, 4, 2, false, false, true>;
+  if (tk == 64 && tn == 128 && threads == 128)
+    return Marlin<vllm::kBFloat16.id(), vllm::kFE2M1f.id(),
+                  vllm::kBFloat16.id(), vllm::kFE8M0fnu.id(),
+                  128, 1, 8, 4, true, 4, 2, false, false, true>;
+  if (tk == 128 && tn == 64 && threads == 128)
+    return Marlin<vllm::kBFloat16.id(), vllm::kFE2M1f.id(),
+                  vllm::kBFloat16.id(), vllm::kFE8M0fnu.id(),
+                  128, 1, 4, 8, true, 4, 2, false, false, true>;
+  return MarlinDefault;
+}
+
 bool sm80_meta_resources_ok(MarlinFuncPtr stock, MarlinFuncPtr candidate,
                             int threads, int shared, int blocks_per_sm) {
   cudaFuncAttributes old_attr{}, new_attr{};
   STD_TORCH_CHECK(cudaFuncGetAttributes(&old_attr, stock) == cudaSuccess &&
                   cudaFuncGetAttributes(&new_attr, candidate) == cudaSuccess,
-                  "Marlin meta-warp attribute query failed");
+                  "Marlin candidate attribute query failed");
   if (new_attr.numRegs > old_attr.numRegs ||
       new_attr.localSizeBytes > old_attr.localSizeBytes ||
       new_attr.sharedSizeBytes > old_attr.sharedSizeBytes ||
@@ -281,14 +297,14 @@ bool sm80_meta_resources_ok(MarlinFuncPtr stock, MarlinFuncPtr candidate,
   STD_TORCH_CHECK(cudaFuncSetAttribute(
                       candidate, cudaFuncAttributeMaxDynamicSharedMemorySize,
                       shared) == cudaSuccess,
-                  "Marlin meta-warp dynamic shared memory setup failed");
+                  "Marlin candidate dynamic shared memory setup failed");
   int old_active = 0, new_active = 0;
   STD_TORCH_CHECK(
       cudaOccupancyMaxActiveBlocksPerMultiprocessor(
           &old_active, stock, threads, shared) == cudaSuccess &&
       cudaOccupancyMaxActiveBlocksPerMultiprocessor(
           &new_active, candidate, threads, shared) == cudaSuccess,
-      "Marlin meta-warp occupancy query failed");
+      "Marlin candidate occupancy query failed");
   return old_active > 0 && new_active >= old_active &&
          new_active >= blocks_per_sm;
 }
@@ -420,10 +436,16 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
   // Off by default. 'require' is for a component gate: no silent fallback.
   // Serving 'on' falls back on ineligible shapes/resource mismatch.
   const char* meta_mode = std::getenv("KIMI_SM80_MARLIN_META_WARP");
-  if (meta_mode && std::strcmp(meta_mode, "off") != 0) {
-    const bool require = std::strcmp(meta_mode, "require") == 0;
-    STD_TORCH_CHECK(require || std::strcmp(meta_mode, "on") == 0,
-                    "Invalid KIMI_SM80_MARLIN_META_WARP");
+  const char* scale_mode = std::getenv("KIMI_SM80_MARLIN_SCALE_REUSE");
+  const bool meta_enabled = meta_mode && std::strcmp(meta_mode, "off") != 0;
+  const bool scale_enabled = scale_mode && std::strcmp(scale_mode, "off") != 0;
+  STD_TORCH_CHECK(!(meta_enabled && scale_enabled),
+                  "Qualify SM80 Marlin metadata and scale candidates separately");
+  if (meta_enabled || scale_enabled) {
+    const char* mode = scale_enabled ? scale_mode : meta_mode;
+    const bool require = std::strcmp(mode, "require") == 0;
+    STD_TORCH_CHECK(require || std::strcmp(mode, "on") == 0,
+                    "Invalid SM80 Marlin experimental mode");
     bool selected = false;
     const bool eligible =
         major_capability == 8 && minor_capability == 0 &&
@@ -434,23 +456,31 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
         !use_atomic_add && use_fp32_reduce &&
         ((top_k == 16 && prob_m <= 8) || (top_k == 1 && prob_m <= 128));
     if (eligible) {
-      auto candidate = get_sm80_meta_warp_kernel(thread_k, thread_n, num_threads);
+      auto candidate = scale_enabled
+          ? get_sm80_scale_reuse_kernel(thread_k, thread_n, num_threads)
+          : get_sm80_meta_warp_kernel(thread_k, thread_n, num_threads);
       if (candidate != MarlinDefault &&
           sm80_meta_resources_ok(kernel, candidate, num_threads,
                                  max_shared_mem, exec_cfg.blocks_per_sm)) {
         kernel = candidate;
         selected = true;
-        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        static std::atomic_flag meta_logged = ATOMIC_FLAG_INIT;
+        static std::atomic_flag scale_logged = ATOMIC_FLAG_INIT;
+        auto& logged = scale_enabled ? scale_logged : meta_logged;
         if (!logged.test_and_set(std::memory_order_relaxed))
-          std::fprintf(stderr, "SM80 Marlin route warp metadata selected.\n");
+          std::fprintf(stderr, "SM80 Marlin %s selected.\n",
+                       scale_enabled ? "expanded scale reuse" : "route warp metadata");
       } else {
-        static std::atomic_flag fallback_logged = ATOMIC_FLAG_INIT;
+        static std::atomic_flag meta_fallback = ATOMIC_FLAG_INIT;
+        static std::atomic_flag scale_fallback = ATOMIC_FLAG_INIT;
+        auto& fallback_logged = scale_enabled ? scale_fallback : meta_fallback;
         if (!fallback_logged.test_and_set(std::memory_order_relaxed))
-          std::fprintf(stderr, "SM80 Marlin warp metadata resource gate: stock fallback.\n");
+          std::fprintf(stderr, "SM80 Marlin %s resource gate: stock fallback.\n",
+                       scale_enabled ? "expanded scale reuse" : "warp metadata");
       }
     }
     STD_TORCH_CHECK(!require || selected,
-                    "Required SM80 Marlin warp metadata was not selected");
+                    "Required SM80 Marlin candidate was not selected");
   }
 
   // avoid ">>>" being formatted to "> > >"

@@ -80,3 +80,16 @@ bitwise intermediate GPU gate and real inference performance pending.
 See docs/MARLIN_META_WARP.md. Next: test integrated all-off vs venv5,
 then candidate resource/bitwise gate and real-model A/B; do not relax
 resource checks or activate other experiments to manufacture gain.
+
+## Marlin expanded scale reuse candidate
+
+Base `5d2f6c0`. Three independent M8 BF16/MXFP4 specializations
+expand each shared E8M0 group once instead of twice in the consumed
+subtile pair; use the original helper and copy all expanded bits to the
+odd buffer before lookahead overwrites the even buffer. No change to
+MMA, multiplication, reduction, global weight reads or tile selection.
+Default-off `--marlin-scale-reuse`, isolated from `--marlin-meta-warp`.
+Host JS dataflow model 1320/1320 cases passed; 25200 subtile
+comparisons. Added Python tests and GPU require-mode gate; neither
+executed here. CUDA compilation and device equivalence/performance
+pending. No speed claim. See docs/MARLIN_SCALE_REUSE.md.

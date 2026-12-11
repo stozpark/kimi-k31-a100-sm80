@@ -350,6 +350,16 @@
       "path": "vllm/v1/attention/ops/sm80_prefill_stream_kernels.py",
       "base_blob": null,
       "origin": "Local opt-in bounded FP32 score streaming, exact K+1 frontier and Triton packing/certificate; GPU qualification pending"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_prefill_compact.py",
+      "base_blob": null,
+      "origin": "Local experimental exact score/threshold compaction and bounded overflow recovery; GPU qualification pending"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_prefill_compact_kernels.py",
+      "base_blob": null,
+      "origin": "Local experimental exact score/threshold compaction and bounded overflow recovery; GPU qualification pending"
     }
   ]
 }

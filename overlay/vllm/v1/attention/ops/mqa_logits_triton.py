@@ -86,6 +86,7 @@ def _fp8_mqa_logits_kernel(
     BLOCK_D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EMULATE_FP8: tl.constexpr,
+    DIRECT_BF16: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
@@ -107,7 +108,10 @@ def _fp8_mqa_logits_kernel(
     )
     if EMULATE_FP8:
         q_raw = tl.load(q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0)
-        q_bf16 = e4m3_uint8_to_f32(q_raw).to(tl.bfloat16)
+        if DIRECT_BF16:
+            q_bf16 = _e4m3_to_bf16_exact(q_raw)
+        else:
+            q_bf16 = e4m3_uint8_to_f32(q_raw).to(tl.bfloat16)
     else:
         q_raw = tl.load(
             q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0.0
@@ -132,7 +136,10 @@ def _fp8_mqa_logits_kernel(
             k_raw = tl.load(
                 k_ptr + k_offs, mask=valid_k[:, None] & mask_d[None, :], other=0
             )
-            k_bf16 = e4m3_uint8_to_f32(k_raw).to(tl.bfloat16)
+            if DIRECT_BF16:
+                k_bf16 = _e4m3_to_bf16_exact(k_raw)
+            else:
+                k_bf16 = e4m3_uint8_to_f32(k_raw).to(tl.bfloat16)
         else:
             k_raw = tl.load(
                 k_ptr + k_offs, mask=valid_k[:, None] & mask_d[None, :], other=0.0
@@ -163,6 +170,8 @@ def fp8_mqa_logits_triton(
     cu_seqlen_ks: torch.Tensor,
     cu_seqlen_ke: torch.Tensor,
     max_seqlen_k: int,
+    *,
+    direct_bf16: bool = False,
 ) -> torch.Tensor:
     """Compute compressed prefill FP8 MQA logits `[M, max_seqlen_k]` in FP32.
 
@@ -194,6 +203,10 @@ def fp8_mqa_logits_triton(
     q_contig = q if q.stride(-1) == 1 else q.contiguous()
     k_contig = k_quant if k_quant.stride(-1) == 1 else k_quant.contiguous()
     emulate_fp8 = _should_emulate_fp8()
+    if direct_bf16 and (not emulate_fp8 or not current_platform.is_device_capability(80)
+                        or q.dtype != torch.float8_e4m3fn
+                        or k_quant.dtype != torch.float8_e4m3fn):
+        raise ValueError("prefill direct BF16 requires SM80 E4M3FN inputs")
     q_arg = q_contig.view(torch.uint8) if emulate_fp8 else q_contig
     k_arg = k_contig.view(torch.uint8) if emulate_fp8 else k_contig
 
@@ -227,6 +240,7 @@ def fp8_mqa_logits_triton(
         BLOCK_D=block_d,
         BLOCK_N=block_n,
         EMULATE_FP8=emulate_fp8,
+        DIRECT_BF16=direct_bf16,
         num_warps=4,
     )
     return out

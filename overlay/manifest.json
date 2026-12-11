@@ -365,6 +365,11 @@
       "path": "vllm/v1/attention/ops/sm80_prefill_paged.py",
       "base_blob": null,
       "origin": "Local opt-in rank-local direct-page FP8 prefill with full-chunk stock fallback and shadow; GPU qualification pending"
+    },
+    {
+      "path": "vllm/distributed/pp_transport/sm80_pp_overlap.py",
+      "base_blob": null,
+      "origin": "Local experimental eager large-row PP double-buffered raw NCCL side-stream transport; GPU qualification pending"
     }
   ]
 }

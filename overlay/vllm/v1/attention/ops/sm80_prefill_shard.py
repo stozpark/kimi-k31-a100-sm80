@@ -57,6 +57,8 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
             or weights.shape != (rows, 32) or weights.dtype != torch.float32
             or ks.shape != (rows,) or ke.shape != (rows,)
             or ks.dtype != torch.int32 or ke.dtype != torch.int32
+            or kv[0].dtype != torch.float8_e4m3fn or kv[1].dtype != torch.float32
+            or ((rows + 7) // 8) * width >= 2**31
             or k != 2048 or out.shape != (rows, k)
             or out.dtype != torch.int32 or not out.is_contiguous()
             or backend not in ("auto", "persistent", "per_row")):
@@ -82,11 +84,15 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    for s,e in zip(meta[4],meta[5])):
             raise RuntimeError("SM80 prefill audit: invalid causal ranges")
     first, last, per = row_partition(rows, tp.rank_in_group, tp.world_size)
-    local = score(q[first:last], kv, weights[first:last],
-                  ks[first:last], ke[first:last], width)
     ids = torch.full((last-first, k), -1, dtype=torch.int32, device=q.device)
-    selector.forward_prefill(local, None, ends[first:last], ids, k)
-    flags = certify(local, ends[first:last], ids)
+    if first < last:
+        local = score(q[first:last], kv, weights[first:last],
+                      ks[first:last], ke[first:last], width)
+        selector.forward_prefill(local, None, ends[first:last], ids, k)
+        flags = certify(local, ends[first:last], ids)
+    else:
+        local = torch.empty((0, width), dtype=torch.float32, device=q.device)
+        flags = torch.empty(0, dtype=torch.bool, device=q.device)
     packet = torch.full((per, k+4), -1, dtype=torch.int32, device=q.device)
     packet[:last-first, :k].copy_(ids)
     packet[:last-first, k].copy_(flags.to(torch.int32))

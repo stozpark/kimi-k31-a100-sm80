@@ -1338,3 +1338,74 @@ workspace growth or OOM. Compare unprofiled TTFT and tok/s as a
 separate experiment. Keep the option off on any mismatch, memory
 regression or unsupported metadata. GPU runtime integration,
 actual memory savings and full-model gates are not yet executed.
+
+### Operator real-model TTFT A/B: paired prefill NOT ADOPTED (2026-12-11)
+
+This supersedes the earlier PENDING_REAL_MODEL *performance* status
+for the tested guarded-rows + key-reuse configuration. Operator-reported
+results (actual token counts, seconds):
+
+| Requested context parameter | Actual tokens | Stock | Guarded rows + key reuse |
+|---:|---:|---:|---:|
+| 131072 | 75481 | 14.2 | 69.6 |
+| 262144 | 150953 | 35.6 | 106.3 |
+| 1700000 | 978841 | 905.0 | 889.7 |
+
+The operator reports successful needle retrieval (7QK-4821) in
+all three cases. Needle retrieval is not bitwise score/logit/KDA/cache
+state qualification. The component gates remain passed as reported,
+but the deployment performance gate is FAIL_REGRESSION / NOT_ADOPTED:
+4.90x and 2.99x slower on the two shorter prompts, and a 1.69% TTFT
+reduction on the longest prompt with no repeat distribution provided.
+Do not infer a statistically significant gain or equivalence from the
+single reported long-context comparison. Keep --prefill-shard off
+for serving; experimental code remains opt-in for diagnosis.
+
+A separate concluding baseline series of 28.8s (128K), 84.4s (256K),
+and 905s (979K) was also reported. The first two numbers differ from
+the paired A/B baseline above. Keep those series separate until their
+actual token counts, command/config, cache state, repeat/warmup and
+timing definitions are established. No raw logs, image/source digest,
+or invocation flags were supplied with this report.
+
+Do not attribute the full regression to MoE/KDA dominance or TP
+traffic alone. A smaller indexer share limits speedup but cannot
+by itself explain a multi-fold slowdown. Source audit identifies
+additional hypotheses to test:
+- The component benchmark times repeated full indexer paths on a
+  fixed synthetic shape, including top-k/certificate/collective/repair;
+  not just an isolated scorer. Actual windows can have far more rows,
+  varying causal lengths and data-dependent cutoff ties.
+- Every guarded-rows window gathers candidates and executes a
+  device-to-host .tolist() on rejection flags, introducing a host
+  synchronization on the pipeline critical path. Fragmented rejection
+  runs can cause full-window repair, with scorer and selector
+  recomputation after candidate work is already paid.
+- The prefill threshold kernel uses WIDTH as tl.constexpr; the shared
+  certificate scan uses WIDTH and TILES as tl.constexpr and its final
+  reduction specializes on TILES. Changing widths/tile counts during
+  a real prefill can trigger additional compilation/cache misses not
+  represented by repeated fixed-shape timing. This is a code-supported
+  hypothesis, not a confirmed cause. Measure cold versus warm repeated
+  prompts with prefix caching disabled or otherwise controlled and
+  record JIT/compile events.
+- The optional long-context-only policy only admits width >=262144
+  and 16..128 rows. In a valid isolated C1 prefill the metadata width
+  is the maximum actual key sequence length, not the requested prompt
+  parameter. If that policy was actually enabled and no other flags
+  differed, the two shorter reported prompts should take the stock
+  scorer. Confirm the exact effective launch config and window
+  coverage before attributing those regressions to sharding.
+- A prior example audit scope starts at width 983040; an actual
+  978841-token prompt does not reach that scope. Use observed actual
+  lengths when setting audit bounds; a zero-coverage audit is not PASS.
+
+Next: establish matched stock A/A repeatability and collect window
+coverage/rejected/recomputed rows in a separate diagnostic run, plus
+bounded Nsight traces of score, selector, certificate, collectives,
+D2H synchronization, repair and JIT host stalls. Keep cold/warm JIT
+and prefix reuse separate. Do not widen the shape policy, deploy
+combined experimental paths or assume an arbitrary TTFT speedup.
+Prioritize the isolated C1 workspace memory experiment and measured
+PP/layer and prefill bottlenecks. The negative result does not qualify
+or invalidate independent paged/streaming/PP experiments.

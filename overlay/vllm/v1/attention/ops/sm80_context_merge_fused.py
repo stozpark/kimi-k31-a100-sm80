@@ -27,18 +27,24 @@ def _is_nan(bits):
 
 
 @triton.jit
-def _pack(Score, Ends, Indices, Packet, WIDTH: tl.constexpr,
-          START: tl.constexpr, K: tl.constexpr):
+def _pack(Score, Ends, Indices, Packet, StartPtr, LocalEnds,
+          WIDTH: tl.constexpr, START: tl.constexpr, K: tl.constexpr,
+          DYNAMIC_START: tl.constexpr):
     row = tl.program_id(0)
     i = tl.arange(0, K)
-    n = tl.minimum(tl.maximum(tl.load(Ends + row) - START, 0), WIDTH)
+    if DYNAMIC_START:
+        start = tl.load(StartPtr)
+        n = tl.minimum(tl.maximum(tl.load(LocalEnds + row), 0), WIDTH)
+    else:
+        start = START
+        n = tl.minimum(tl.maximum(tl.load(Ends + row) - START, 0), WIDTH)
     idx = tl.where(n <= K, i, tl.load(Indices + row * K + i))
     valid = (idx >= 0) & (idx < n)
     # Read the original bits, not a converted or recomputed value.
     raw = tl.load(Score.to(tl.pointer_type(tl.int32)) + row * WIDTH + idx,
                   mask=valid, other=-8388608)
     pos = (row * K + i) * 2
-    tl.store(Packet + pos, tl.where(valid, idx + START, -1))
+    tl.store(Packet + pos, tl.where(valid, idx + start, -1))
     tl.store(Packet + pos + 1, raw)
 
 
@@ -83,10 +89,16 @@ def _finish_keys(Packet, Ends, TopKeys, Selected, Pivot, Bad,
 
 
 @triton.jit
-def _scan(Score, Ends, Pivot, Selected, Partial, WIDTH: tl.constexpr,
-          START: tl.constexpr, K: tl.constexpr, TILES: tl.constexpr, BLOCK: tl.constexpr):
+def _scan(Score, Ends, Pivot, Selected, Partial, StartPtr, LocalEnds,
+          WIDTH: tl.constexpr, START: tl.constexpr, K: tl.constexpr,
+          TILES: tl.constexpr, BLOCK: tl.constexpr, DYNAMIC_START: tl.constexpr):
     row, tile = tl.program_id(0), tl.program_id(1)
-    n = tl.minimum(tl.maximum(tl.load(Ends + row) - START, 0), WIDTH)
+    if DYNAMIC_START:
+        start = tl.load(StartPtr)
+        n = tl.minimum(tl.maximum(tl.load(LocalEnds + row), 0), WIDTH)
+    else:
+        start = START
+        n = tl.minimum(tl.maximum(tl.load(Ends + row) - START, 0), WIDTH)
     pivot = tl.load(Pivot.to(tl.pointer_type(tl.int32)) + row)
     scores = Score.to(tl.pointer_type(tl.int32)) + row * WIDTH
     ge = tl.full((), 0, tl.int32)
@@ -102,7 +114,7 @@ def _scan(Score, Ends, Pivot, Selected, Partial, WIDTH: tl.constexpr,
         nan = tl.sum((valid & is_nan).to(tl.int32), 0)
     if tile == 0:
         j = tl.arange(0, K)
-        offsets = tl.load(Selected + row * K + j) - START
+        offsets = tl.load(Selected + row * K + j) - start
         owned = (offsets >= 0) & (offsets < n)
         actual = tl.load(scores + offsets, owned, other=0)
         selected_ge = tl.sum((owned & ~_is_nan(actual) & ~_is_nan(pivot) & (_order(actual) >= _order(pivot))).to(tl.int32), 0)
@@ -154,14 +166,28 @@ def _consensus(Counts, Ends, Bad, Out, ROWS: tl.constexpr, WORLD: tl.constexpr,
     tl.store(Out, tl.sum((valid & reject).to(tl.int32), 0) != 0)
 
 
-def pack_indices(scores, ends, start, indices):
+def _start_args(ends, start, local_ends):
+    """Use device offset/local lengths together, or the legacy static offset."""
+    if local_ends is None:
+        assert isinstance(start, int) and start >= 0
+        return ends, ends, start, False
+    assert isinstance(start, torch.Tensor) and start.ndim == 0
+    assert start.device == local_ends.device == ends.device
+    assert start.dtype == local_ends.dtype == torch.int32
+    assert local_ends.shape == ends.shape and local_ends.is_contiguous()
+    return start, local_ends, 0, True
+
+
+def pack_indices(scores, ends, start, indices, *, local_ends=None):
     rows, width = scores.shape
     k = indices.shape[1]
     assert scores.is_contiguous() and ends.is_contiguous() and indices.is_contiguous()
     assert scores.dtype == torch.float32 and ends.dtype == indices.dtype == torch.int32
     assert indices.shape == (rows, k) and ends.shape == (rows,) and k == 2048
     packet = torch.empty((rows, k, 2), dtype=torch.int32, device=scores.device)
-    _pack[(rows,)](scores, ends, indices, packet, width, start, k, num_warps=4)
+    start_ptr, lengths, static_start, dynamic = _start_args(ends, start, local_ends)
+    _pack[(rows,)](scores, ends, indices, packet, start_ptr, lengths,
+                   width, static_start, k, dynamic, num_warps=4)
     return packet
 
 
@@ -181,7 +207,7 @@ def merge_packets(gathered, ends, world, k):
     return ids, pivot, bad
 
 
-def local_certificate(scores, ends, start, pivot, selected, bad):
+def local_certificate(scores, ends, start, pivot, selected, bad, *, local_ends=None):
     rows, width = scores.shape
     k = selected.shape[1]
     assert scores.is_contiguous() and ends.is_contiguous() and selected.is_contiguous()
@@ -192,7 +218,10 @@ def local_certificate(scores, ends, start, pivot, selected, bad):
     tiles = triton.cdiv(width, _SCAN)
     partial = torch.empty((rows, tiles, 3), dtype=torch.int32, device=scores.device)
     counts = torch.empty((rows, 8), dtype=torch.int32, device=scores.device)
-    _scan[(rows, tiles)](scores, ends, pivot, selected, partial, width, start, k, tiles, _SCAN, num_warps=4)
+    start_ptr, lengths, static_start, dynamic = _start_args(ends, start, local_ends)
+    _scan[(rows, tiles)](scores, ends, pivot, selected, partial, start_ptr,
+                         lengths, width, static_start, k, tiles, _SCAN, dynamic,
+                         num_warps=4)
     _finish_certificate[(rows,)](partial, ends, pivot, bad, counts, tiles, triton.next_power_of_2(tiles), num_warps=4)
     return counts
 

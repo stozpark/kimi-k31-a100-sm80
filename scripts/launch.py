@@ -110,6 +110,7 @@ def command(a):
         if (a.graph != "eager" or a.seqs != 1 or not a.text_only
                 or tp != 8 or pp not in (3,4) or a.ep or a.pp_static != "off"
                 or a.prefill_window_profile != "off" or a.prefill_shard.startswith("shadow")
+                or a.prefill_paged_kv == "shadow" or a.tp_indexer_audit or a.nsys_output
                 or not 1 <= a.pp_profile_every <= 1000000
                 or not 1 <= a.pp_profile_limit <= 1000000
                 or not 0 <= low <= high <= 2**30 or len(a.pp_layer_profile)>128):
@@ -120,7 +121,7 @@ def command(a):
                 or not 1 <= low <= high <= 2**30):
             raise ValueError("audit scope requires shadow and valid LIMIT MIN_WIDTH MAX_WIDTH")
     if a.prefill_window_profile != "off" and (a.graph != "eager" or not a.text_only
-            or a.seqs != 1 or tp != 8 or pp not in (3,4) or a.prefill_paged_kv != "off"):
+            or a.seqs != 1 or tp != 8 or pp not in (3,4) or a.ep or a.prefill_paged_kv != "off"):
         raise ValueError("window profiling requires eager C1 text TP8 PP3/4 dense prefill")
     if a.prefill_paged_kv != "off" and (tp != 8 or pp not in (3,4)
             or a.seqs != 1 or not a.text_only or a.ep or a.pp_static != "off"

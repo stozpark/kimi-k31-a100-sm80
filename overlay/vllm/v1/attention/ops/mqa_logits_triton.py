@@ -172,6 +172,7 @@ def fp8_mqa_logits_triton(
     max_seqlen_k: int,
     *,
     direct_bf16: bool = False,
+    key_reuse: bool = False,
 ) -> torch.Tensor:
     """Compute compressed prefill FP8 MQA logits `[M, max_seqlen_k]` in FP32.
 
@@ -209,6 +210,16 @@ def fp8_mqa_logits_triton(
         raise ValueError("prefill direct BF16 requires SM80 E4M3FN inputs")
     q_arg = q_contig.view(torch.uint8) if emulate_fp8 else q_contig
     k_arg = k_contig.view(torch.uint8) if emulate_fp8 else k_contig
+
+    if key_reuse and num_rows >= 2:
+        if (not emulate_fp8 or not current_platform.is_device_capability(80)
+                or q.dtype != torch.float8_e4m3fn or k_quant.dtype != torch.float8_e4m3fn
+                or (num_heads, head_dim) != (32, 128)):
+            raise ValueError("prefill key reuse requires SM80 E4M3FN 32x128")
+        from vllm.v1.attention.ops.sm80_prefill_key_reuse import launch_pair
+        launch_pair(q_arg, k_arg, k_scale, weights, cu_seqlen_ks,
+                    cu_seqlen_ke, out, direct_bf16=direct_bf16)
+        return out
 
     block_h = max(16, triton.next_power_of_2(num_heads))
     block_d = max(16, triton.next_power_of_2(head_dim))

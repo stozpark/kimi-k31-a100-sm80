@@ -5,7 +5,7 @@ import json
 import torch
 
 AUDIT_MODES = ("rows-guarded", "context-merge", "context-merge-fused",
-               "context-merge-balanced")
+               "context-merge-balanced", "context-merge-balanced-offset")
 _CHUNK_BYTES = 1 << 20
 
 

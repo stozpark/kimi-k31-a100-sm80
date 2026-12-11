@@ -1573,6 +1573,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         out=non_spec_out,
                         checkpoint_state=checkpoint_state,
                         checkpoint_offsets=checkpoint_offsets,
+                        prefill_plan=m.sm80_prefill_plan,
                     )
                     if checkpoint is not None:
                         assert self._checkpoint_exporter is not None

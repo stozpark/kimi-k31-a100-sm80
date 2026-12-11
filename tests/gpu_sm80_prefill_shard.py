@@ -33,7 +33,7 @@ def check_certificate(device):
     assert torch.equal(certify(s,ends,ids),expected)
 
 
-def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct=False):
+def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct=False, reuse=False):
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(2027)
     q = torch.randn(rows,32,128,device=device).to(torch.float8_e4m3fn)
@@ -57,7 +57,7 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
 
     def candidate(mode):
         assert run_window(mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp,
-                          direct_bf16=direct)
+                          direct_bf16=direct,key_reuse=reuse)
 
     def gate(ok, label):
         status = torch.tensor(int(ok), device=device)
@@ -69,10 +69,10 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
     lengths = ends.tolist()
     valid, boundary_ties = row_selection(full,lengths,ids)
     gate(all(valid) and (not ties or boundary_ties[0]), "stock oracle")
-    if direct:
-        actual = score(q,(key,scales),weights,ks,ke,width,direct_bf16=True)
+    if direct or reuse:
+        actual = score(q,(key,scales),weights,ks,ke,width,direct_bf16=direct,key_reuse=reuse)
         gate(all(torch.equal(full[i,:n].view(torch.int32),actual[i,:n].view(torch.int32))
-                 for i,n in enumerate(lengths)), "direct codec live FP32 bits")
+                 for i,n in enumerate(lengths)), "candidate scorer live FP32 bits")
         del actual
     if selective:
         # Stock A/A must itself have an identical selected set. A different
@@ -111,7 +111,7 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
     new = timed(lambda: candidate(guarded_mode))
     if tp.rank_in_group == 0:
         print(dict(rows=rows,width=width,forced_tie=ties,cutoff_ties=sum(boundary_ties),
-                   mode=guarded_mode,direct_bf16=direct,
+                   mode=guarded_mode,direct_bf16=direct,key_reuse=reuse,
                    stock_ms=base,guarded_ms=new,speedup=base/new,
                    component_gate="PASS_STRICT_SET" if selective else "PASS_EXACT_SET",
                    deployment_gate="PENDING_REAL_MODEL"),flush=True)
@@ -127,6 +127,7 @@ def main():
     p.add_argument("--ties",action="store_true")
     p.add_argument("--selective",action="store_true",help="strict tied-set parity; stock A/A must pass")
     p.add_argument("--direct-bf16",action="store_true")
+    p.add_argument("--key-reuse",action="store_true")
     a = p.parse_args()
     if min(a.rows)<(8 if a.selective else 32) or max(a.rows)>12288 or min(a.widths)<4096 or a.repeats<1:
         p.error("unsupported prefill shape or repeat count")
@@ -145,10 +146,10 @@ def main():
             check_certificate(device)
             for width in a.widths:
                 for rows in a.rows:
-                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16)
+                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse)
                     if a.ties:
                         run(tp,rows,width,a.repeats,a.shadow,ties=True,
-                            selective=a.selective,direct=a.direct_bf16)
+                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse)
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()

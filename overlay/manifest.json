@@ -310,6 +310,11 @@
       "path": "vllm/v1/attention/ops/sm80_context_merge_fused.py",
       "base_blob": null,
       "origin": "Local experimental SM80 exact score-bit keys and fused pack/certificate; CUDA compilation and latency pending"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_context_balance.py",
+      "base_blob": null,
+      "origin": "Local opt-in live-length page/tile-aligned context partition; static graph buffers, exact global ID translation; GPU qualification pending"
     }
   ]
 }

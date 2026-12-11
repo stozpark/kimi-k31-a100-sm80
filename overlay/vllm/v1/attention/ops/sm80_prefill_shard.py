@@ -5,6 +5,8 @@ Only replicated-key, uncompressed FP8, pure eager prefill is supported.
 Shadow always returns the original rank-local stock output. Guarded mode
 requires prior checkpoint-level replica/score and end-to-end qualification.
 """
+from contextlib import nullcontext
+
 import torch
 
 PREFILL_MODES = ("shadow", "guarded", "shadow-rows", "guarded-rows")
@@ -68,7 +70,8 @@ def certify(scores, ends, ids):
 def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                *, layer_name="", direct_bf16=False, key_reuse=False,
                score_block=0, fused_score=False, long_context_only=False,
-               audit_scope=None, window_stats=None):
+               audit_scope=None, window_stats=None,
+               dynamic_certificate=False, trace=False):
     """Return whether a supported window was handled.
 
     Each owner scores its rows against the complete gathered keys. Legacy
@@ -121,6 +124,8 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
         if not selected:
             status("stock", "audit_"+reason)
             return False
+    if dynamic_certificate and (mode not in ROW_MODES or score_block or fused_score):
+        raise ValueError("dynamic certificate requires dense row sharding")
     if score_block not in (0, 8192, 16384, 32768, 65536, 131072):
         raise ValueError("unsupported prefill score block size")
     if score_block and mode not in ROW_MODES:
@@ -138,18 +143,23 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     shadow = mode in SHADOW_MODES
     row_mode = mode in ROW_MODES
 
+    def span(phase):
+        return torch.cuda.nvtx.range("SM80_PREFILL/" + phase) if trace else nullcontext()
+
     def stock(first=0, last=rows):
-        full = score(q[first:last], kv, weights[first:last], ks[first:last],
-                     ke[first:last], width)
+        with span("stock_score"):
+            full = score(q[first:last], kv, weights[first:last], ks[first:last],
+                         ke[first:last], width)
         result = torch.full((last-first, k), -1, device=q.device, dtype=torch.int32)
-        selector.forward_prefill(full, None, ends[first:last], result, k)
+        with span("stock_topk"):
+            selector.forward_prefill(full, None, ends[first:last], result, k)
         return full, result
 
     if shadow:
         # Verify shared logical row metadata before the score-byte collectives.
         meta = (str(layer_name), rows, width, backend, ks.tolist(), ke.tolist(),
                 mode, bool(direct_bf16), bool(key_reuse), score_block, streaming, compact,
-                bool(long_context_only),
+                bool(long_context_only), bool(dynamic_certificate), bool(trace),
                 tuple(q.shape), tuple(weights.shape), tuple(kv[0].shape),
                 tuple(kv[1].shape))
         metas = _gather_objects(meta, tp)
@@ -193,37 +203,49 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                                      ks[first:last], ke[first:last], width, k,
                                      score_block, score_kwargs=codec, observer=observer)
         else:
-            local = score(q[first:last], kv, weights[first:last],
-                          ks[first:last], ke[first:last], width, **codec)
-            selector.forward_prefill(local, None, ends[first:last], ids, k)
-            flags = certify(local, ends[first:last], ids)
+            with span("owner_score"):
+                local = score(q[first:last], kv, weights[first:last],
+                              ks[first:last], ke[first:last], width, **codec)
+            with span("owner_topk"):
+                selector.forward_prefill(local, None, ends[first:last], ids, k)
+            with span("certificate_dynamic" if dynamic_certificate else "certificate_static"):
+                if dynamic_certificate:
+                    from vllm.v1.attention.ops.sm80_prefill_shard_kernels import dynamic_certificate as check
+                    flags = check(local, ends[first:last], ids)
+                else:
+                    flags = certify(local, ends[first:last], ids)
     else:
         flags = torch.empty(0, dtype=torch.bool, device=q.device)
     if shadow and streaming:
         owner_ok = owner_ok and observed == lengths[first:last]
         if compact:
             owner_ok = owner_ok and compact_info["audit_ok"]
-    packet = torch.full((per, k+4), -1, dtype=torch.int32, device=q.device)
-    packet[:last-first, :k].copy_(ids)
-    packet[:last-first, k].copy_(flags.to(torch.int32))
+    with span("candidate_packet"):
+        packet = torch.full((per, k+4), -1, dtype=torch.int32, device=q.device)
+        packet[:last-first, :k].copy_(ids)
+        packet[:last-first, k].copy_(flags.to(torch.int32))
     if streaming:
         # A malformed range must not reach a native selector or repair.
         # Exchange one status per rank, even when that rank has no owner rows.
         delta = ke.to(torch.int64) - ks.to(torch.int64)
         invalid = ((ks < 0) | (ke > kv[0].shape[0]) | (delta < 0) | (delta > width)).any()
         packet[0,k+1].copy_(invalid.to(torch.int32))
-    gathered_all = tp.all_gather(packet, dim=0)
+    with span("tp_allgather"):
+        gathered_all = tp.all_gather(packet, dim=0)
     if streaming and bool((gathered_all[::per,k+1] != 0).any()):
         raise RuntimeError("SM80 streaming prefill: invalid causal range")
     gathered = gathered_all[:rows]
-    if row_mode:
-        rejected = (gathered[:, k] != 0).tolist()
-        runs = fallback_runs(rejected)
-        fallback = bool(runs)
-    else:
-        fallback = bool((gathered[:, k] != 0).any())
-        rejected = None
-        runs = [(0, rows)] if fallback else []
+    # The host must know whether native rank-local repair is needed.
+    # Do not remove this synchronization by accepting uncertified IDs.
+    with span("flag_d2h_and_plan"):
+        if row_mode:
+            rejected = (gathered[:, k] != 0).tolist()
+            runs = fallback_runs(rejected)
+            fallback = bool(runs)
+        else:
+            fallback = bool((gathered[:, k] != 0).any())
+            rejected = None
+            runs = [(0, rows)] if fallback else []
 
     def repair(target, reference=None):
         # Preserve the rank-local native selection rule on rejected rows.
@@ -242,8 +264,10 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
 
     if not shadow:
         del local
-        out.copy_(gathered[:, :k])
-        repair(out)
+        with span("publish"):
+            out.copy_(gathered[:, :k])
+        with span("repair"):
+            repair(out)
         if window_stats is not None:
             nbad = sum(rejected) if rejected is not None else int((gathered[:,k]!=0).sum().item())
             status("guarded", "repaired" if fallback else "accepted",
@@ -307,6 +331,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    recomputed_rows=sum(hi-lo for lo,hi in runs),
                    fallback_runs=len(runs), direct_bf16=direct_bf16,
                    key_reuse=key_reuse, long_context_only=long_context_only,
+                   dynamic_certificate=dynamic_certificate,
                    reused_pairs=reused_pairs,
                    shared_live_keys=shared_live_keys,
                    score_block=score_block, streaming=streaming,

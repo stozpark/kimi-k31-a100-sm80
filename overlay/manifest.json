@@ -315,6 +315,11 @@
       "path": "vllm/v1/attention/ops/sm80_context_balance.py",
       "base_blob": null,
       "origin": "Local opt-in live-length page/tile-aligned context partition; static graph buffers, exact global ID translation; GPU qualification pending"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_indexer_audit.py",
+      "base_blob": null,
+      "origin": "Local eager-only shadow audit of TP replicated FP32 scores and actual candidate shards; always returns stock on success"
     }
   ]
 }

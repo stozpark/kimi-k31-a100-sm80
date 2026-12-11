@@ -67,6 +67,13 @@ def command(a):
             raise ValueError("PP layer partition must contain PP positive counts summing to 93")
     if a.pp_fused_pack and a.pp_static not in ("packed", "graph"):
         raise ValueError("fused packing requires --pp-static packed/graph")
+    if a.pp_static == "overlap":
+        if (tp != 8 or pp not in (3,4) or a.graph != "eager"
+                or not 9 <= a.pp_static_rows <= 16384
+                or a.ep or a.pp_pack_sampled or a.pp_fused_pack):
+            raise ValueError("PP overlap requires eager TP8 PP3/4, 9..16384 rows, no EP/sample/fused pack")
+    elif not 1 <= a.pp_static_rows <= 8:
+        raise ValueError("non-overlap static PP supports only 1..8 rows")
     if a.pp_static != "off":
         if pp <= 1 or tp not in (8, 16) or a.seqs != 1 or not a.text_only:
             raise ValueError("static PP requires PP>1, TP8/16, C1 and --text-only")
@@ -184,9 +191,10 @@ def parser():
                  "native-kda","fused-markov","pack-dsa","fused-moe","fused-kda-verify","marlin-situ-qdq"):
         p.add_argument("--"+flag, action="store_true")
     p.add_argument("--iface", help="verified private network interface")
-    p.add_argument("--pp-static", choices=["off","direct","packed","graph"], default="off",
+    p.add_argument("--pp-static", choices=["off","direct","packed","graph","overlap"], default="off",
                    help="experimental metadata-free C1 NCCL PP; GPU parity required")
-    p.add_argument("--pp-static-rows", type=int, choices=range(1,9), default=8)
+    p.add_argument("--pp-static-rows", type=int, default=8,
+                   help="1..8 for small static modes; 9..16384 for eager overlap, <= batch tokens")
     p.add_argument("--pp-fused-pack", action="store_true",
                    help="one-launch Triton packing/unpacking; compare against copies")
     p.add_argument("--pp-pack-sampled", action="store_true",
@@ -319,6 +327,10 @@ def main():
     env['VLLM_PP_TRANSPORT']='nccl'
     env['KIMI_SM80_STATIC_PP']=a.pp_static
     env['KIMI_SM80_STATIC_PP_ROWS']=str(a.pp_static_rows)
+    if a.pp_static == 'overlap':
+        # Set before any NCCL communicator is initialized.
+        env['NCCL_LAUNCH_ORDER_IMPLICIT']='1'
+        env['NCCL_LAUNCH_RACE_FATAL']='1'
     env['KIMI_SM80_PP_FUSED_PACK']='1' if a.pp_fused_pack else '0'
     if a.pp_static != 'off':
         # Re-profile memory: raw comms and graph pools change the budget.

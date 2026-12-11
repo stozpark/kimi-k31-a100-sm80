@@ -295,6 +295,7 @@ class Worker(WorkerBase):
         self._pp_transport: PPTransport | None = None
         # Local SM80 candidate, enabled only via the guarded launcher.
         self._sm80_static_pp: Any | None = None
+        self._sm80_pp_layer_profiler: Any | None = None
         # What a non-first PP rank receives into; checked on the NCCL path.
         self._pp_recv_specs: dict[str, RowSpec] = {}
         # NCCL slices a tensor across TP ranks and all-gathers it on receive.
@@ -717,6 +718,14 @@ class Worker(WorkerBase):
                 os.environ.get("KIMI_SM80_PP_PACK_SAMPLED", "0") == "1",
                 os.environ.get("KIMI_SM80_PP_FUSED_PACK", "0") == "1",
             )
+
+        profile_config = os.environ.get("KIMI_SM80_PP_LAYER_PROFILE", "off")
+        if profile_config != "off":
+            from vllm.v1.worker.sm80_pp_layer_profile import LayerProfiler, parse_config
+            if self._sm80_pp_layer_profiler is not None:
+                raise RuntimeError("PP layer profiler does not support repeated model load")
+            self._sm80_pp_layer_profiler = LayerProfiler(
+                self.get_model(), parse_config(profile_config), self.device)
 
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
@@ -1611,7 +1620,9 @@ class Worker(WorkerBase):
                 comm_postprocess=comm_postprocess,
             )
 
-        with self.annotate_profile(scheduler_output):
+        layer_profiler = self._sm80_pp_layer_profiler
+        with (self.annotate_profile(scheduler_output),
+              layer_profiler.observe(scheduler_output) if layer_profiler is not None else nullcontext()):
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
             )
@@ -1973,6 +1984,12 @@ class Worker(WorkerBase):
             self.model_runner.on_target_weights_replaced()
 
     def shutdown(self) -> None:
+        if getattr(self, "_sm80_pp_layer_profiler", None) is not None:
+            self._sm80_pp_layer_profiler.close()
+            self._sm80_pp_layer_profiler = None
+        if os.environ.get("KIMI_SM80_PREFILL_WINDOW_PROFILE", "off") != "off":
+            from vllm.v1.attention.ops.sm80_prefill_telemetry import flush_window_stats
+            flush_window_stats()
         if (model_runner := getattr(self, "model_runner", None)) is not None and (
             eplb_state := getattr(model_runner, "eplb_state", None)
         ) is not None:

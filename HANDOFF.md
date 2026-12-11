@@ -47,3 +47,12 @@ Next: qualify all-off vs venv5, then collect the diagnostic traces and
 select W13/W2 kernel work using measured bottlenecks. Existing 1M and
 Decode opt-ins remain unqualified. BF16 cache precision difference is
 accepted, but do not change model equations or introduce approximation.
+
+CPU evidence (this development session): 164/164 source-matched policy and
+NVTX scope contract cases passed in local Python using mock NVTX. Exact
+Git blobs: trace helper d10915b9097bda117f4c303cf205efa634ee3dd0;
+launcher policy 99dc7a12f154075e3591c7928dd8cafa6c146f86. The sweep
+checked accepted/rejected settings, TP/PP guards, disabled-policy
+noninterference, exception-safe balanced scopes and env flag reset.
+This was a standalone test of those two exact blobs, not execution of
+full launch.py or GPU NVTX, full host suite, CUDA build or inference.

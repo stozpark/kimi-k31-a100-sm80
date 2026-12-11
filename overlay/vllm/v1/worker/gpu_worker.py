@@ -1583,6 +1583,10 @@ class Worker(WorkerBase):
         static_pp = self._sm80_static_pp
         use_static_pp = (forward_pass and static_pp is not None
                          and static_pp.eligible(scheduler_output))
+        if static_pp is not None and not use_static_pp:
+            # Before a transition to stock transport (including decode), order
+            # every outstanding independent PP snapshot send on the main stream.
+            static_pp.flush_pending()
         if use_static_pp and not get_pp_group().is_first_rank:
             intermediate_tensors = static_pp.recv(
                 scheduler_output.total_num_scheduled_tokens

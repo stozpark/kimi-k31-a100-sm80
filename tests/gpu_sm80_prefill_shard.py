@@ -34,7 +34,7 @@ def check_certificate(device):
 
 
 def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct=False, reuse=False,
-        score_block=0, fused_score=False, long_context_only=False):
+        score_block=0, fused_score=False, long_context_only=False, dynamic_certificate=False):
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(2027)
     q = torch.randn(rows,32,128,device=device).to(torch.float8_e4m3fn)
@@ -61,7 +61,8 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
     def candidate(mode):
         handled = run_window(mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp,
                              direct_bf16=direct,key_reuse=reuse,score_block=score_block,
-                             fused_score=fused_score,long_context_only=long_context_only)
+                             fused_score=fused_score,long_context_only=long_context_only,
+                             dynamic_certificate=dynamic_certificate)
         assert handled == expected_dispatch, "shape-policy dispatch mismatch"
         if not handled:
             _, native = stock()
@@ -129,6 +130,7 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
                    mode=guarded_mode,direct_bf16=direct,key_reuse=reuse,
                    score_block=score_block,streaming=bool(score_block),fused_score=fused_score,
                    long_context_only=long_context_only,policy_eligible=expected_dispatch,
+                   dynamic_certificate=dynamic_certificate,
                    streaming_shard_ms=stream,fusion_speedup=stream/new if stream is not None else None,
                    stock_ms=base,dense_shard_ms=dense,guarded_ms=new,speedup=base/new,
                    incremental_speedup=dense/new,
@@ -151,7 +153,10 @@ def main():
     p.add_argument("--score-block",type=int,choices=[0,8192,16384,32768,65536,131072],default=0)
     p.add_argument("--fused-score",action="store_true")
     p.add_argument("--long-context-only",action="store_true")
+    p.add_argument("--dynamic-certificate",action="store_true")
     a = p.parse_args()
+    if a.dynamic_certificate and (not a.selective or a.score_block or a.fused_score):
+        p.error("dynamic certificate requires dense --selective")
     if a.long_context_only and (not a.selective or not a.key_reuse or a.direct_bf16
                                 or a.score_block or a.fused_score):
         p.error("long-context policy requires isolated --selective --key-reuse")
@@ -176,10 +181,10 @@ def main():
             check_certificate(device)
             for width in a.widths:
                 for rows in a.rows:
-                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only)
+                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate)
                     if a.ties:
                         run(tp,rows,width,a.repeats,a.shadow,ties=True,
-                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only)
+                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate)
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()

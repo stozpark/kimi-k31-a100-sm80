@@ -811,13 +811,14 @@ def fp8_paged_mqa_logits_triton(
     if direct_bf16 and (pair or not emulate_fp8):
         raise ValueError("direct BF16 codec requires the unpaired software FP8 path")
     if context_start is not None:
-        if (pair or context_start.dtype != torch.int32 or context_start.ndim != 0
-                or context_start.device != q.device):
-            raise ValueError("context_start requires unpaired scorer and device int32 scalar")
+        if (pair or not ctx_2d or context_start.dtype != torch.int32
+                or context_start.ndim != 0 or context_start.device != q.device):
+            raise ValueError("context_start requires unpaired scorer, local 2D lengths and device int32 scalar")
         # Caller guarantees a nonnegative page-aligned token start. Context
         # lengths are LOCAL effective lengths; block table stays GLOBAL.
     extra = (dict(NUM_ROWS=num_rows, PAIR=True) if pair else
-             dict(DIRECT_BF16=direct_bf16, context_start_ptr=context_start,
+             dict(DIRECT_BF16=direct_bf16,
+                  context_start_ptr=context_lens if context_start is None else context_start,
                   HAS_CONTEXT_START=context_start is not None))
     kernel[(num_groups, num_splits)](
         q_arg,

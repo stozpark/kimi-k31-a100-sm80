@@ -33,7 +33,7 @@ def check_certificate(device):
     assert torch.equal(certify(s,ends,ids),expected)
 
 
-def run(tp, rows, width, repeats, shadow, ties=False):
+def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct=False):
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(2027)
     q = torch.randn(rows,32,128,device=device).to(torch.float8_e4m3fn)
@@ -56,20 +56,44 @@ def run(tp, rows, width, repeats, shadow, ties=False):
         return full,ids
 
     def candidate(mode):
-        assert run_window(mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp)
+        assert run_window(mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp,
+                          direct_bf16=direct)
+
+    def gate(ok, label):
+        status = torch.tensor(int(ok), device=device)
+        dist.all_reduce(status, op=dist.ReduceOp.MIN)
+        if not bool(status):
+            raise AssertionError(label + "; DO NOT DEPLOY")
 
     full,ids = stock()
-    valid, boundary_ties = row_selection(full,ends.tolist(),ids)
-    assert all(valid)
-    if ties:
-        assert boundary_ties[0]
+    lengths = ends.tolist()
+    valid, boundary_ties = row_selection(full,lengths,ids)
+    gate(all(valid) and (not ties or boundary_ties[0]), "stock oracle")
+    if direct:
+        actual = score(q,(key,scales),weights,ks,ke,width,direct_bf16=True)
+        gate(all(torch.equal(full[i,:n].view(torch.int32),actual[i,:n].view(torch.int32))
+                 for i,n in enumerate(lengths)), "direct codec live FP32 bits")
+        del actual
+    if selective:
+        # Stock A/A must itself have an identical selected set. A different
+        # valid tied set is not acceptable evidence of mathematical parity.
+        for _ in range(2):
+            full_aa,ids_aa = stock()
+            gate(all(torch.equal(full[i,:n].view(torch.int32),full_aa[i,:n].view(torch.int32))
+                     for i,n in enumerate(lengths)), "stock A/A score bits")
+            gate(unique_sets_equal(ids,ids_aa,[False]*rows), "stock A/A tied set")
+            del full_aa,ids_aa
+    compare_ties = [False]*rows if selective else boundary_ties
+    guarded_mode = "guarded-rows" if selective else "guarded"
     if shadow:
-        candidate("shadow")
-        good, t = row_selection(full,ends.tolist(),out)
-        assert all(good) and t == boundary_ties and unique_sets_equal(ids,out,t)
-    candidate("guarded")
-    good, t = row_selection(full,ends.tolist(),out)
-    assert all(good) and t == boundary_ties and unique_sets_equal(ids,out,t)
+        candidate("shadow-rows" if selective else "shadow")
+        good, t = row_selection(full,lengths,out)
+        gate(all(good) and t == boundary_ties and unique_sets_equal(ids,out,compare_ties),
+             "shadow selection")
+    candidate(guarded_mode)
+    good, t = row_selection(full,lengths,out)
+    gate(all(good) and t == boundary_ties and unique_sets_equal(ids,out,compare_ties),
+         "guarded selection")
     del full, ids
 
     def timed(fn):
@@ -84,11 +108,12 @@ def run(tp, rows, width, repeats, shadow, ties=False):
         return float(elapsed)
 
     base = timed(stock)
-    new = timed(lambda: candidate("guarded"))
+    new = timed(lambda: candidate(guarded_mode))
     if tp.rank_in_group == 0:
         print(dict(rows=rows,width=width,forced_tie=ties,cutoff_ties=sum(boundary_ties),
+                   mode=guarded_mode,direct_bf16=direct,
                    stock_ms=base,guarded_ms=new,speedup=base/new,
-                   component_gate="PASS_EXACT_SET",
+                   component_gate="PASS_STRICT_SET" if selective else "PASS_EXACT_SET",
                    deployment_gate="PENDING_REAL_MODEL"),flush=True)
 
 
@@ -100,8 +125,10 @@ def main():
     p.add_argument("--repeats",type=int,default=3)
     p.add_argument("--shadow",action="store_true")
     p.add_argument("--ties",action="store_true")
+    p.add_argument("--selective",action="store_true",help="strict tied-set parity; stock A/A must pass")
+    p.add_argument("--direct-bf16",action="store_true")
     a = p.parse_args()
-    if min(a.rows)<32 or max(a.rows)>12288 or min(a.widths)<4096 or a.repeats<1:
+    if min(a.rows)<(8 if a.selective else 32) or max(a.rows)>12288 or min(a.widths)<4096 or a.repeats<1:
         p.error("unsupported prefill shape or repeat count")
     rank = int(os.environ["LOCAL_RANK"])
     assert int(os.environ["WORLD_SIZE"]) == 8
@@ -118,9 +145,10 @@ def main():
             check_certificate(device)
             for width in a.widths:
                 for rows in a.rows:
-                    run(tp,rows,width,a.repeats,a.shadow)
+                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16)
                     if a.ties:
-                        run(tp,rows,width,a.repeats,a.shadow,ties=True)
+                        run(tp,rows,width,a.repeats,a.shadow,ties=True,
+                            selective=a.selective,direct=a.direct_bf16)
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()

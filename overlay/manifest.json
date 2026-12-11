@@ -385,6 +385,11 @@
       "path": "vllm/v1/worker/sm80_memory.py",
       "base_blob": null,
       "origin": "Local opt-in C1 gather capacity guard and CUDA memory accounting diagnostics"
+    },
+    {
+      "path": "vllm/v1/attention/ops/sm80_prefill_local_pair.py",
+      "base_blob": null,
+      "origin": "Local opt-in full-rank paired prefill scorer, original native selector and strict stock-only audit"
     }
   ]
 }

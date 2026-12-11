@@ -42,22 +42,39 @@ def validate_startup(config) -> None:
     pair = os.environ.get("KIMI_SM80_MQA_PAIR", "0")
     direct = os.environ.get("KIMI_SM80_MQA_DIRECT_BF16", "0")
     audit = os.environ.get("KIMI_SM80_TP_INDEXER_AUDIT", "0")
+    prefill = os.environ.get("KIMI_SM80_PREFILL_SHARD", "off")
     tp = get_tp_group()
     if tp.world_size > 1:
         flags = [None] * tp.world_size
-        dist.all_gather_object(flags, (mode, pair, direct, audit), group=tp.cpu_group)
-        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" for x in flags):
+        dist.all_gather_object(flags, (mode, pair, direct, audit, prefill), group=tp.cpu_group)
+        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" or x[4] != "off" for x in flags):
             if any(x != flags[0] for x in flags):
-                raise RuntimeError("TP indexer mode/pair/codec/audit differs across TP ranks")
+                raise RuntimeError("TP indexer mode/pair/codec/audit/prefill differs across TP ranks")
     if audit not in ("0", "1"):
         raise RuntimeError("KIMI_SM80_TP_INDEXER_AUDIT must be 0 or 1")
     if audit == "1":
         from vllm.v1.attention.ops.sm80_indexer_audit import AUDIT_MODES
         if mode not in AUDIT_MODES or not config.model_config.enforce_eager:
             raise RuntimeError("TP indexer audit requires guarded mode and enforce_eager")
+    if prefill not in ("off", "shadow", "guarded"):
+        raise RuntimeError("invalid KIMI_SM80_PREFILL_SHARD")
+    pc = config.parallel_config
+    if prefill != "off":
+        if (not current_platform.is_cuda()
+                or not current_platform.is_device_capability(80)
+                or tp.world_size != 8 or pc.tensor_parallel_size != 8
+                or pc.pipeline_parallel_size not in (3, 4)
+                or pc.data_parallel_size != 1 or pc.enable_expert_parallel
+                or pc.prefill_context_parallel_size != 1
+                or pc.decode_context_parallel_size != 1
+                or config.scheduler_config.max_num_seqs != 1
+                or (prefill == "shadow" and not config.model_config.enforce_eager)):
+            raise RuntimeError("Prefill sharding requires SM80 C1 TP8 PP3/4, PCP=DCP=1, no EP; shadow requires eager")
+        if not all(in_the_same_node_as(tp.cpu_group, source_rank=0)):
+            raise RuntimeError("Prefill sharding requires node-local TP8")
+        init_logger(__name__).info("Experimental SM80 prefill query sharding: %s", prefill)
     if mode == "off":
         return
-    pc = config.parallel_config
     if (mode not in ("rows", "rows-compact", "rows-guarded", "context", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset") or pair != "0"
             or not current_platform.is_cuda()
             or not current_platform.is_device_capability(80)

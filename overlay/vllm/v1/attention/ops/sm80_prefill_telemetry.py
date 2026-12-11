@@ -7,6 +7,18 @@ import time
 from collections import defaultdict
 
 
+def parse_scope(raw):
+    if raw == "off":
+        return None
+    try:
+        limit, low, high = map(int, raw.split(":"))
+    except (TypeError, ValueError):
+        raise ValueError("audit scope must be LIMIT:MIN_WIDTH:MAX_WIDTH") from None
+    if not 1 <= limit <= 1000000 or not 1 <= low <= high <= 2**30:
+        raise ValueError("invalid audit scope bounds")
+    return limit, low, high
+
+
 def audit_decision(counts, layer, rows, width, limit, low, high):
     """Pure decision, per-layer budget over this worker lifetime."""
     n = counts.get(layer, 0)
@@ -105,8 +117,10 @@ def record_window(layer, rows, width, ks, ke, outcome, mode):
         atexit.register(flush_window_stats)
     # The optional live mode deliberately synchronizes a scalar. Shape mode
     # performs no device reads; it is still debug-only due to Python logging.
-    live = int((ke.to(dtype=__import__("torch").int64) -
-                ks.to(dtype=__import__("torch").int64)).clamp(0,width).sum().item()) if mode == "live" else None
+    live = None
+    if mode == "live":
+        import torch
+        live = int((ke.to(torch.int64)-ks.to(torch.int64)).clamp(0,width).sum().item())
     _stats.add(layer,rows,width,outcome.get("route","stock"),
                outcome.get("reason","unspecified"),live=live,
                rejected=outcome.get("rejected_rows",0),

@@ -870,3 +870,105 @@ FP32 score bits, integrity counts, repaired exact sets, and
 end-to-end model outputs. Only after those gates pass, compare
 guarded TTFT, peak memory, fallback rate and 1M startup against
 both dense sharding and unfused streaming. Reject slower variants.
+
+### Rank-local Paged KV prefill (2026-12-11)
+
+Independent, default-off option: `--prefill-paged-kv {off,shadow,guarded}`.
+Launcher requires C1 text TP8 PP3/4, no EP/static PP and
+`--prefill-shard off`; shadow requires `--graph eager`. The initial
+experiment deliberately excludes combining direct-page prefill with TP
+query sharding, paired key reuse, streaming or score compaction. The
+existing decode configuration may be retained. Startup validates TP
+option consensus.
+
+The actual pinned native CUDA gather in
+`csrc/cache_kernels.cu` at vLLM commit
+a6e87997b5ae45214ec82fc8809ea1ed859579a3 reads key bytes at
+physical_page*page_stride + in_page*head_dim and FP32 scale bytes at
+physical_page*page_stride + page_size*head_dim + in_page*4 for the
+128-dimensional, single-scale FP8 layout. These addresses match the
+existing unpaired paged MQA scorer. The new wrapper uses Q shaped
+[rows,1,32,128], explicit per-row causal lengths and request index zero.
+It forces the original 64-key unpaired kernel even if decode pairing
+is enabled; no decode default is changed.
+
+The integration intercepts a chunk BEFORE the native gather. It is
+limited to one request, pure eager SM80 prefill, PCP=DCP=1, E4M3FN
+keys/queries, FP32 per-token scale and logits, 128-dimensional head
+and quant block, 32 query heads, Top-2048, no candidate filter, no
+fused native selector, and supported cache/table layout and backend.
+All other shapes use the original path. For eligible single-request
+metadata, require zero-based cumulative and per-query starts,
+valid causal ends, adequate table length and valid physical page IDs
+for every live page. Invalid supported metadata raises rather than
+passing unsafe page IDs to native gather. Padding outside the live
+extent is ignored. No search range, score expression, precision or
+native selector algorithm is changed.
+
+Guarded mode stages the candidate IDs for the whole original chunk,
+using the existing dense window geometry and per-row certificate.
+If any window rejects (ties, malformed IDs, or NaN), return False
+without publishing even earlier successful windows. The caller then
+executes the original full chunk native gather/scorer/selector path.
+This avoids changing the native tie selection geometry. A successful
+direct chunk marks the gather scratch stale; a later stock chunk
+with skip_kv_gather set must gather again before using scratch.
+The existing gather workspace is still allocated/reserved. No KV
+capacity increase is claimed.
+
+Shadow obtains the actual native gathered FP8/FP32 buffers and compares
+every live paged score bit to the dense scorer. Independently verify
+the stock selection and candidate rows accepted by the guard; an
+unprotected boundary tie fails shadow. Rejected rows are never deployed
+in guarded mode. Shadow publishes only native stock IDs and reports
+rows, width, rejected_rows and guarded_chunk_fallback per observing
+worker. A different native tie set on repeated stock calls is not
+evidence of parity; full model output/attention/KDA-state tests are
+still required. Successful shadow observations do not prove universal
+GPU score equivalence or replica equality on unseen requests.
+
+At 1,048,576 live tokens, native gather logically copies 132 MiB of
+Key+scale payload per call (264 MiB read+write). The direct path
+can skip that copy on a successful chunk, but direct addressing in
+every query may worsen cache locality, and prior gather buffers can
+be reused across query slices. Metadata synchronizations, cutoff
+certification and full-chunk fallback add cost. Benchmark actual
+native gather plus scoring/selection, not just the gather kernel.
+No measured HBM reduction, TTFT gain or improved 1M startup is claimed.
+
+Executed CPU tests: 12/12 with PyTorch 2.10.0+cpu. Exact source/test
+Git blobs af4d5956dd078eeaa47e84e68d1d0da161f6dfa3 and
+091fcc670510e891fabdafebb5dd05f6b4c11f41. Tests cover padded physical
+page strides, permuted addresses and scale bytes, valid/invalid live
+page mappings, gather staleness, no-gather guarded dispatch, late
+rejection without partial publication, and stock-only shadow including
+one-bit mismatch and unprotected ties. GPU scorer, native selector
+and certificate are mocked in dispatch tests; address comparison uses
+CPU tensors. CUDA is unavailable in the development environment.
+
+Single-A100 component gate in patched runtime:
+
+```sh
+python -m unittest discover -s tests -p test_sm80_prefill_paged.py -v
+torchrun --standalone --nproc-per-node=1 tests/gpu_sm80_prefill_paged.py \
+  --rows 1 5 16 --widths 32768 262144 1048576 --pages 32 64 128
+torchrun --standalone --nproc-per-node=1 tests/gpu_sm80_prefill_paged.py \
+  --rows 5 16 --widths 32768 262144 --pages 64 --ties
+```
+
+The GPU gate uses actual native gather, nonmonotonic physical pages,
+padded page strides, partial final pages and invalid padding page IDs.
+It checks gathered bytes, live FP32 bits, exact unique selected sets,
+forced tie rejection without output publication, and latency with
+fallback. This test is implemented but unexecuted here.
+
+Real-model gate: same pinned checkpoint and stable serving parameters,
+add `--graph eager --prefill-shard off --prefill-paged-kv shadow`.
+Observe actual eligible coverage at all DSA layers, including growing
+prefill chunks, skip-gather slices, prefix-cache hits and unsupported
+windows. Compare greedy output, final logits, sparse MLA outputs,
+KDA/cache states and stock A/A. Only after GPU and real-model quality
+gates, compare guarded TTFT, memory and 1M startup with stock. Reject
+any regression. The next extension is an independent combined paged
+scorer + query sharding/compaction path; avoid doing so before this
+component gate passes.

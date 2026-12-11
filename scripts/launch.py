@@ -38,6 +38,11 @@ def command(a):
         raise ValueError("Markov tile tuning needs C1 fused Markov speculation")
     if a.moe_mma and tp not in (8,16):
         raise ValueError("SM80 MMA MoE is qualified for testing on TP8/16 only")
+    if a.kda_prefill_plan != "off" and (a.graph != "eager" or tp != 8
+            or pp not in (3,4) or a.seqs != 1 or not a.text_only or a.ep
+            or a.pp_static != "off" or a.prefill_shard != "off"
+            or a.prefill_local_pair != "off" or a.prefill_paged_kv != "off"):
+        raise ValueError("KDA prefill plan requires isolated eager C1 TP8 PP3/4 text")
     if a.native_kda and a.spec:
         raise ValueError("native fused KDA is non-speculative only")
     if a.draft_head != "none" and not a.spec:
@@ -308,6 +313,8 @@ def parser():
     p.add_argument("--moe-tile-n",type=int,choices=[16,32,64],default=32)
     p.add_argument("--moe-tile-k",type=int,choices=[32,64,128],default=64)
     p.add_argument("--moe-route-group",type=int,choices=[1,2,4,8,16,32],default=2)
+    p.add_argument("--kda-prefill-plan", choices=["off","metadata","metadata-store"], default="off",
+                   help="experimental C1 KDA exact scheduler chunk metadata; metadata-store also eliminates Akk pre-zero")
     p.add_argument("--kda-prep",choices=["vector","serial"],default="vector")
     p.add_argument("--kda-v-tile",type=int,choices=[4,8,16,32],default=8)
     p.add_argument("--mla-vector-reduce",action="store_true",help="opt-in vectorized split merge after parity")
@@ -391,6 +398,9 @@ def main():
     env['KIMI_SM80_MOE_TILE_K']=str(a.moe_tile_k)
     env['KIMI_SM80_MOE_ROUTE_GROUP']=str(a.moe_route_group)
     env['KIMI_SM80_KDA_V_TILE']=str(a.kda_v_tile)
+    env['KIMI_SM80_KDA_PREFILL_PLAN']=a.kda_prefill_plan
+    if a.kda_prefill_plan != 'off':
+        env['VLLM_ENABLE_STARTUP_PLAN']='0'
     env['KIMI_SM80_KDA_PREP']=a.kda_prep
     env.pop('KIMI_SM80_FUSION_PLAN',None)
     if a.fusion_plan:

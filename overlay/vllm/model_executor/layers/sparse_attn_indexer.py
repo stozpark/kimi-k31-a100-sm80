@@ -940,6 +940,13 @@ def sparse_attn_indexer(
         # MXFP4 (head_dim/2 bytes packed + head_dim/MXFP4_BLOCK_SIZE ue8m0
         # scales) based on use_fp4_cache.
         workspace_manager = current_workspace_manager()
+        if os.environ.get("KIMI_SM80_C1_INDEXER_WORKSPACE", "0") == "1":
+            from vllm.v1.worker.sm80_memory import check_chunk_extent
+            for c in prefill_chunks:
+                check_chunk_extent(c.max_local_total_seq_lens, total_seq_lens, c.num_reqs)
+                if (c.local_total_seq_lens > c.max_local_total_seq_lens
+                        or c.local_total_seq_lens < 0 or use_pcp or dcp_world_size != 1):
+                    raise RuntimeError("invalid C1 indexer gather chunk")
         values_spec, scales_spec = _gather_workspace_shapes(
             max(c.max_local_total_seq_lens for c in prefill_chunks),
             head_dim,

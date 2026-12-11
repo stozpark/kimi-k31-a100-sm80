@@ -792,7 +792,7 @@ def sparse_attn_indexer(
                               if cfg is not None else 12288)
             packet_bound = 3 * window_rows * (topk_tokens + 4) * 4
             prefill_extra = packet_bound + 32 * 1024 * 1024
-            if prefill_shard == "shadow":
+            if prefill_shard.startswith("shadow"):
                 prefill_extra += max(prefill_budget, 4 * max_model_len)
             max_logits_bytes += prefill_extra
         _ = torch.empty(
@@ -1084,6 +1084,7 @@ def sparse_attn_indexer(
                                 cu_seqlen_ks[rows], cu_seqlen_ke[rows],
                                 chunk.max_seqlen_k, topk_indices[rows], topk_backend,
                                 get_tp_group(), layer_name=k_cache_prefix,
+                                direct_bf16=os.environ.get("KIMI_SM80_PREFILL_DIRECT_BF16", "0") == "1",
                             ):
                                 # DCP=1: no later consumer of these logits.
                                 logits = q_slice.new_empty((0, 0), dtype=torch.float32)

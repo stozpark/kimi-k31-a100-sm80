@@ -12,6 +12,16 @@ SHADOW_MODES = ("shadow", "shadow-rows")
 ROW_MODES = ("shadow-rows", "guarded-rows")
 
 
+def long_context_shape(rows, width):
+    """Conservative initial policy from paired TP8 component timings.
+
+    Only shape metadata; no rank-local device read or extra collective.
+    Width is the allocated score width, not a measured live-length statistic.
+    The rectangle interpolates observed shapes; model validation is pending.
+    """
+    return 16 <= rows <= 128 and 262144 <= width <= 1048576
+
+
 def fallback_runs(flags, *, max_runs=8):
     """Return contiguous rejected-row ranges, or a full window when fragmented.
 
@@ -57,7 +67,7 @@ def certify(scores, ends, ids):
 
 def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                *, layer_name="", direct_bf16=False, key_reuse=False,
-               score_block=0, fused_score=False):
+               score_block=0, fused_score=False, long_context_only=False):
     """Return whether a supported window was handled.
 
     Each owner scores its rows against the complete gathered keys. Legacy
@@ -73,6 +83,15 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     )
     rows = q.shape[0]
     k = out.shape[1]
+    if long_context_only:
+        if (mode not in ROW_MODES or not key_reuse or direct_bf16
+                or score_block or fused_score):
+            raise ValueError("long-context policy is qualified only for the paired row-shard experiment")
+        if not long_context_shape(rows, width):
+            if mode in SHADOW_MODES:
+                _emit(tp, dict(kind="prefill", layer=str(layer_name), mode=mode,
+                               status="SKIP_SHAPE_POLICY", rows=rows, width=width))
+            return False
     if (mode not in PREFILL_MODES or tp.world_size != 8
             or torch.cuda.is_current_stream_capturing()
             or not (8 if mode in ROW_MODES else 32) <= rows <= 12288 or width < 4096
@@ -115,6 +134,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
         # Verify shared logical row metadata before the score-byte collectives.
         meta = (str(layer_name), rows, width, backend, ks.tolist(), ke.tolist(),
                 mode, bool(direct_bf16), bool(key_reuse), score_block, streaming, compact,
+                bool(long_context_only),
                 tuple(q.shape), tuple(weights.shape), tuple(kv[0].shape),
                 tuple(kv[1].shape))
         metas = _gather_objects(meta, tp)
@@ -267,7 +287,8 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    rejected_rows=sum(rejected) if rejected is not None else None,
                    recomputed_rows=sum(hi-lo for lo,hi in runs),
                    fallback_runs=len(runs), direct_bf16=direct_bf16,
-                   key_reuse=key_reuse, reused_pairs=reused_pairs,
+                   key_reuse=key_reuse, long_context_only=long_context_only,
+                   reused_pairs=reused_pairs,
                    shared_live_keys=shared_live_keys,
                    score_block=score_block, streaming=streaming,
                    fused_score=compact, compact_per_rank=compact_reports,

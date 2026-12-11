@@ -12,7 +12,7 @@ from vllm.distributed import (
 )
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 from vllm.v1.attention.ops.mqa_logits_triton import fp8_mqa_logits_triton as score
-from vllm.v1.attention.ops.sm80_prefill_shard import run_window, certify
+from vllm.v1.attention.ops.sm80_prefill_shard import run_window, certify, long_context_shape
 from vllm.v1.attention.ops.sm80_indexer_audit import row_selection, unique_sets_equal
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -34,7 +34,7 @@ def check_certificate(device):
 
 
 def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct=False, reuse=False,
-        score_block=0, fused_score=False):
+        score_block=0, fused_score=False, long_context_only=False):
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(2027)
     q = torch.randn(rows,32,128,device=device).to(torch.float8_e4m3fn)
@@ -56,10 +56,16 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
         topk.forward_prefill(full,None,ends,ids,k)
         return full,ids
 
+    expected_dispatch = not long_context_only or long_context_shape(rows,width)
+
     def candidate(mode):
-        assert run_window(mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp,
-                          direct_bf16=direct,key_reuse=reuse,score_block=score_block,
-                          fused_score=fused_score)
+        handled = run_window(mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp,
+                             direct_bf16=direct,key_reuse=reuse,score_block=score_block,
+                             fused_score=fused_score,long_context_only=long_context_only)
+        assert handled == expected_dispatch, "shape-policy dispatch mismatch"
+        if not handled:
+            _, native = stock()
+            out.copy_(native)
 
     def gate(ok, label):
         status = torch.tensor(int(ok), device=device)
@@ -122,10 +128,12 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
         print(dict(rows=rows,width=width,forced_tie=ties,cutoff_ties=sum(boundary_ties),
                    mode=guarded_mode,direct_bf16=direct,key_reuse=reuse,
                    score_block=score_block,streaming=bool(score_block),fused_score=fused_score,
+                   long_context_only=long_context_only,policy_eligible=expected_dispatch,
                    streaming_shard_ms=stream,fusion_speedup=stream/new if stream is not None else None,
                    stock_ms=base,dense_shard_ms=dense,guarded_ms=new,speedup=base/new,
                    incremental_speedup=dense/new,
-                   component_gate="PASS_STRICT_SET" if selective else "PASS_EXACT_SET",
+                   component_gate=("PASS_STOCK_BYPASS" if not expected_dispatch else
+                                   ("PASS_STRICT_SET" if selective else "PASS_EXACT_SET")),
                    deployment_gate="PENDING_REAL_MODEL"),flush=True)
 
 
@@ -142,7 +150,11 @@ def main():
     p.add_argument("--key-reuse",action="store_true")
     p.add_argument("--score-block",type=int,choices=[0,8192,16384,32768,65536,131072],default=0)
     p.add_argument("--fused-score",action="store_true")
+    p.add_argument("--long-context-only",action="store_true")
     a = p.parse_args()
+    if a.long_context_only and (not a.selective or not a.key_reuse or a.direct_bf16
+                                or a.score_block or a.fused_score):
+        p.error("long-context policy requires isolated --selective --key-reuse")
     if a.fused_score and (not a.score_block or a.key_reuse):
         p.error("fused score requires score block and excludes paired key reuse")
     if a.score_block and (not a.selective or not a.shadow or min(a.widths)<4*a.score_block):
@@ -164,10 +176,10 @@ def main():
             check_certificate(device)
             for width in a.widths:
                 for rows in a.rows:
-                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score)
+                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only)
                     if a.ties:
                         run(tp,rows,width,a.repeats,a.shadow,ties=True,
-                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score)
+                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only)
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()

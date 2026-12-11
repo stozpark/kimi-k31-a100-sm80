@@ -41,13 +41,20 @@ def validate_startup(config) -> None:
     mode = os.environ.get("KIMI_SM80_TP_INDEXER_SHARD", "off")
     pair = os.environ.get("KIMI_SM80_MQA_PAIR", "0")
     direct = os.environ.get("KIMI_SM80_MQA_DIRECT_BF16", "0")
+    audit = os.environ.get("KIMI_SM80_TP_INDEXER_AUDIT", "0")
     tp = get_tp_group()
     if tp.world_size > 1:
         flags = [None] * tp.world_size
-        dist.all_gather_object(flags, (mode, pair, direct), group=tp.cpu_group)
-        if any(x[0] != "off" or x[2] == "1" for x in flags):
+        dist.all_gather_object(flags, (mode, pair, direct, audit), group=tp.cpu_group)
+        if any(x[0] != "off" or x[2] == "1" or x[3] != "0" for x in flags):
             if any(x != flags[0] for x in flags):
-                raise RuntimeError("TP indexer mode/pair/codec differs across TP ranks")
+                raise RuntimeError("TP indexer mode/pair/codec/audit differs across TP ranks")
+    if audit not in ("0", "1"):
+        raise RuntimeError("KIMI_SM80_TP_INDEXER_AUDIT must be 0 or 1")
+    if audit == "1":
+        from vllm.v1.attention.ops.sm80_indexer_audit import AUDIT_MODES
+        if mode not in AUDIT_MODES or not config.model_config.enforce_eager:
+            raise RuntimeError("TP indexer audit requires guarded mode and enforce_eager")
     if mode == "off":
         return
     pc = config.parallel_config
@@ -153,7 +160,8 @@ def score_row(q, cache, weights, lens, table, max_len, indices, row: int,
 
 
 def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
-                 out, topk_backend, max_seq_len, tp, *, guard_status=None):
+                 out, topk_backend, max_seq_len, tp, *, guard_status=None,
+                 audit_layer=None, _observer=None):
     """Write the exact full-row stock top-k result into the existing buffer.
 
     Returns False for shapes outside the explicitly supported contract.
@@ -186,6 +194,14 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
         return False
     if mode in ("rows", "rows-compact", "rows-guarded") and rows == 1:
         return False
+    if (mode in ("context-merge", "context-merge-fused", "context-merge-balanced")
+            and shard_width(max_len, cache.shape[1], tp.world_size) < k):
+        return False
+    if _observer is None and os.environ.get("KIMI_SM80_TP_INDEXER_AUDIT", "0") == "1":
+        from vllm.v1.attention.ops.sm80_indexer_audit import shadow_topk
+        return shadow_topk(mode, q, cache, weights, lens, table, max_len, indices,
+                           out, topk_backend, max_seq_len, tp, layer_name=audit_layer,
+                           guard_status=guard_status)
     rank = tp.rank_in_group
     topk = get_indexer_topk(topk_backend)
     if mode == "rows-guarded":
@@ -204,6 +220,8 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
                                rank, out=matrix[rank:rank+1], end=end,
                                direct_bf16=os.environ.get(
                                    "KIMI_SM80_MQA_DIRECT_BF16", "0") == "1")
+            if _observer is not None:
+                _observer.record(scores, 0, end, first_row=rank)
             ids = torch.empty((1, k), dtype=torch.int32, device=q.device)
             topk(scores, end, 1, ids, k, max_seq_len)
             packet = certify_and_pack(scores, ids, end, max_seq_len)
@@ -248,6 +266,8 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
             local_ends = (ends - start).clamp(0, width).contiguous()
             local = context_score(q, cache, weights, lens, table, max_len,
                                   indices, rank, tp.world_size)
+        if _observer is not None:
+            _observer.record(local, start, local_ends)
         local_ids = torch.full((rows, k), -1, dtype=torch.int32, device=q.device)
         # Native persistent selector with a per-row effective local length.
         # Never read unwritten padded score columns as live candidates.

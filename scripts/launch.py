@@ -97,6 +97,14 @@ def command(a):
         raise ValueError("Prefill sharding requires text C1 TP8 PP3/4, no EP/static PP; shadow requires eager")
     if (a.prefill_direct_bf16 or a.prefill_key_reuse) and a.prefill_shard == "off":
         raise ValueError("prefill codec/key reuse requires an explicit prefill sharding mode")
+    if a.prefill_dynamic_certificate and (a.prefill_shard not in ("shadow-rows", "guarded-rows")
+            or a.prefill_score_block or a.prefill_fused_score):
+        raise ValueError("dynamic certificate requires dense row sharding")
+    if a.prefill_regression_trace and (a.graph != "eager" or not a.nsys_output
+            or tp != 8 or pp not in (3,4) or a.seqs != 1 or not a.text_only or a.ep
+            or a.prefill_shard.startswith("shadow") or a.prefill_window_profile != "off"
+            or a.pp_layer_profile or a.prefill_paged_kv != "off"):
+        raise ValueError("prefill regression trace requires isolated eager C1 TP8 PP3/4 Nsight run")
     if a.prefill_score_block and a.prefill_shard not in ("shadow-rows", "guarded-rows"):
         raise ValueError("streaming prefill selection requires strict row fallback mode")
     if a.prefill_fused_score and (not a.prefill_score_block or a.prefill_key_reuse):
@@ -245,6 +253,10 @@ def parser():
                    help="experimental exact E4M3FN bit conversion for sharded prefill candidate only")
     p.add_argument("--prefill-key-reuse", action="store_true",
                    help="experimental paired query key tile reuse in sharded prefill candidate")
+    p.add_argument("--prefill-dynamic-certificate", action="store_true",
+                   help="experimental dense prefill certificate with runtime width/tile count")
+    p.add_argument("--prefill-regression-trace", action="store_true",
+                   help="Nsight-only NVTX ranges for stock/guarded dense prefill; no extra sync")
     p.add_argument("--prefill-long-context-only", action="store_true",
                    help="initial measured-shape policy: paired TP8 row shard only, width 256K..1M, 16..128 rows")
     p.add_argument("--prefill-audit-scope", type=int, nargs=3, metavar=("LIMIT","MIN_WIDTH","MAX_WIDTH"),
@@ -322,6 +334,8 @@ def main():
     env['KIMI_SM80_PREFILL_DIRECT_BF16']='1' if a.prefill_direct_bf16 else '0'
     env['KIMI_SM80_PREFILL_KEY_REUSE']='1' if a.prefill_key_reuse else '0'
     env['KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY']='1' if a.prefill_long_context_only else '0'
+    env['KIMI_SM80_PREFILL_DYNAMIC_CERTIFICATE']='1' if a.prefill_dynamic_certificate else '0'
+    env['KIMI_SM80_PREFILL_REGRESSION_TRACE']='1' if a.prefill_regression_trace else '0'
     env['KIMI_SM80_PREFILL_AUDIT_SCOPE']=':'.join(map(str,a.prefill_audit_scope)) if a.prefill_audit_scope is not None else 'off'
     env['KIMI_SM80_PREFILL_WINDOW_PROFILE']=a.prefill_window_profile
     env['KIMI_SM80_PP_LAYER_PROFILE']=json.dumps(dict(label=a.pp_layer_profile,phase=a.pp_profile_phase,every=a.pp_profile_every,limit=a.pp_profile_limit,low=a.pp_profile_context[0],high=a.pp_profile_context[1]),sort_keys=True) if a.pp_layer_profile else 'off'

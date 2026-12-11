@@ -808,6 +808,12 @@ def sparse_attn_indexer(
                     # have additional transient buffers; retain dense reserve.
                     prefill_extra += owners * (16*score_block + 64*(topk_tokens+1))
             max_logits_bytes += prefill_extra
+        if os.environ.get("KIMI_SM80_PREFILL_LOCAL_PAIR", "off") == "shadow":
+            window_rows = min(12288, cfg.scheduler_config.max_num_batched_tokens
+                              if cfg is not None else 12288)
+            # Full paired and stock score windows, native ID/sort and oracle scratch.
+            max_logits_bytes += 3 * max(prefill_budget, 4 * max_model_len)
+            max_logits_bytes += window_rows * topk_tokens * 24
         paged_prefill = os.environ.get("KIMI_SM80_PREFILL_PAGED_KV", "off")
         if paged_prefill != "off":
             window_rows = min(12288, cfg.scheduler_config.max_num_batched_tokens
@@ -1137,15 +1143,44 @@ def sparse_attn_indexer(
                             )
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
                         prefill_shard = os.environ.get("KIMI_SM80_PREFILL_SHARD", "off")
+                        local_pair = os.environ.get("KIMI_SM80_PREFILL_LOCAL_PAIR", "off")
+                        trace_prefill = (os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0") == "1"
+                                         and not has_decode
+                                         and forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE)
                         profile_mode = os.environ.get("KIMI_SM80_PREFILL_WINDOW_PROFILE", "off")
                         profile_active = (profile_mode != "off" and not has_decode
                                           and current_platform.is_device_capability(80)
                                           and logits_dtype == torch.float32
                                           and forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE)
-                        outcome = (dict(route="stock", reason="mode_off" if prefill_shard == "off"
+                        outcome = (dict(route="stock", reason="mode_off"
+                                        if prefill_shard == local_pair == "off"
                                         else "outer_gate") if profile_active else None)
                         if profile_active:
                             from vllm.v1.attention.ops.sm80_prefill_telemetry import record_window
+                        if (local_pair != "off" and not has_decode
+                                and not use_pcp and prefill_dcp_world_size == 1
+                                and dcp_world_size == 1 and indices is None
+                                and deinterleave_idx is None and candidate_blocks is None
+                                and chunk.num_reqs == 1 and logits_dtype == torch.float32
+                                and forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE
+                                and current_platform.is_device_capability(80)):
+                            from vllm.distributed import get_tp_group
+                            from vllm.v1.attention.ops.sm80_prefill_local_pair import run_local_pair
+                            from vllm.v1.attention.ops.sm80_prefill_telemetry import parse_scope
+                            if run_local_pair(
+                                local_pair, q_slice_cast[rows],
+                                (k_quant_cast, k_scale_cast), prefill_weights[tokens],
+                                cu_seqlen_ks[rows], cu_seqlen_ke[rows],
+                                chunk.max_seqlen_k, topk_indices[rows], topk_backend,
+                                get_tp_group(), layer_name=k_cache_prefix,
+                                audit_scope=parse_scope(os.environ.get("KIMI_SM80_PREFILL_AUDIT_SCOPE", "off")),
+                                window_stats=outcome, trace=trace_prefill,
+                            ):
+                                if profile_active:
+                                    record_window(k_cache_prefix, rows.stop-rows.start, chunk.max_seqlen_k,
+                                                  cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
+                                logits = q_slice.new_empty((0, 0), dtype=torch.float32)
+                                continue
                         if (prefill_shard != "off" and not has_decode
                                 and not use_pcp and prefill_dcp_world_size == 1
                                 and dcp_world_size == 1 and indices is None
@@ -1181,9 +1216,6 @@ def sparse_attn_indexer(
                         if profile_active:
                             record_window(k_cache_prefix, rows.stop-rows.start, chunk.max_seqlen_k,
                                           cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
-                        trace_prefill = (os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0") == "1"
-                                         and not has_decode
-                                         and forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE)
                         with (torch.cuda.nvtx.range("SM80_PREFILL/stock_score")
                               if trace_prefill else nullcontext()):
                             logits = fp8_mqa_logits_triton(

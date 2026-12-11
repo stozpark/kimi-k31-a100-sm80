@@ -33,7 +33,8 @@ def check_certificate(device):
     assert torch.equal(certify(s,ends,ids),expected)
 
 
-def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct=False, reuse=False):
+def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct=False, reuse=False,
+        score_block=0):
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(2027)
     q = torch.randn(rows,32,128,device=device).to(torch.float8_e4m3fn)
@@ -57,7 +58,7 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
 
     def candidate(mode):
         assert run_window(mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp,
-                          direct_bf16=direct,key_reuse=reuse)
+                          direct_bf16=direct,key_reuse=reuse,score_block=score_block)
 
     def gate(ok, label):
         status = torch.tensor(int(ok), device=device)
@@ -107,12 +108,18 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
         dist.all_reduce(elapsed,op=dist.ReduceOp.MAX)
         return float(elapsed)
 
+    # Measure the previous sharded candidate as well as the full stock
+    # baseline so the incremental streaming cost is not hidden by TP8.
     base = timed(stock)
+    dense = timed(lambda: run_window(guarded_mode,q,(key,scales),weights,ks,ke,
+                                     width,out,"auto",tp,direct_bf16=direct,key_reuse=reuse))
     new = timed(lambda: candidate(guarded_mode))
     if tp.rank_in_group == 0:
         print(dict(rows=rows,width=width,forced_tie=ties,cutoff_ties=sum(boundary_ties),
                    mode=guarded_mode,direct_bf16=direct,key_reuse=reuse,
-                   stock_ms=base,guarded_ms=new,speedup=base/new,
+                   score_block=score_block,streaming=bool(score_block),
+                   stock_ms=base,dense_shard_ms=dense,guarded_ms=new,speedup=base/new,
+                   incremental_speedup=dense/new,
                    component_gate="PASS_STRICT_SET" if selective else "PASS_EXACT_SET",
                    deployment_gate="PENDING_REAL_MODEL"),flush=True)
 
@@ -128,7 +135,10 @@ def main():
     p.add_argument("--selective",action="store_true",help="strict tied-set parity; stock A/A must pass")
     p.add_argument("--direct-bf16",action="store_true")
     p.add_argument("--key-reuse",action="store_true")
+    p.add_argument("--score-block",type=int,choices=[0,8192,16384,32768,65536,131072],default=0)
     a = p.parse_args()
+    if a.score_block and (not a.selective or not a.shadow or min(a.widths)<4*a.score_block):
+        p.error("streaming qualification requires --selective --shadow and every width >= 4 blocks")
     if min(a.rows)<(8 if a.selective else 32) or max(a.rows)>12288 or min(a.widths)<4096 or a.repeats<1:
         p.error("unsupported prefill shape or repeat count")
     rank = int(os.environ["LOCAL_RANK"])
@@ -146,10 +156,10 @@ def main():
             check_certificate(device)
             for width in a.widths:
                 for rows in a.rows:
-                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse)
+                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block)
                     if a.ties:
                         run(tp,rows,width,a.repeats,a.shadow,ties=True,
-                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse)
+                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block)
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()

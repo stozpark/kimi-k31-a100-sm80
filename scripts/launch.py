@@ -105,6 +105,15 @@ def command(a):
             or not a.prefill_key_reuse or a.prefill_direct_bf16
             or a.prefill_score_block or a.prefill_fused_score):
         raise ValueError("long-context policy requires isolated paired row sharding")
+    if a.pp_layer_profile:
+        low, high = a.pp_profile_context
+        if (a.graph != "eager" or a.seqs != 1 or not a.text_only
+                or tp != 8 or pp not in (3,4) or a.ep or a.pp_static != "off"
+                or a.prefill_window_profile != "off" or a.prefill_shard.startswith("shadow")
+                or not 1 <= a.pp_profile_every <= 1000000
+                or not 1 <= a.pp_profile_limit <= 1000000
+                or not 0 <= low <= high <= 2**30 or len(a.pp_layer_profile)>128):
+            raise ValueError("PP layer profiling requires separate eager C1 TP8 PP3/4 text run with valid sampling settings")
     if a.prefill_audit_scope is not None:
         limit, low, high = a.prefill_audit_scope
         if (not a.prefill_shard.startswith("shadow") or not 1 <= limit <= 1000000
@@ -187,6 +196,11 @@ def parser():
     p.add_argument("--draft-local-greedy",action="store_true",help="C1 TP8 vocab-sharded greedy Markov candidate")
     p.add_argument("--draft-head",choices=["none","fp8"],default="none",help="opt-in FP8 W8A16 drafter LM head; target unchanged")
     p.add_argument("--draft-attention",choices=["auto","FLASH_ATTN","TRITON_MLA"],default="auto")
+    p.add_argument("--pp-layer-profile", metavar="LABEL", help="debug-only layer event profile; unique label per run")
+    p.add_argument("--pp-profile-phase", choices=["prefill","decode"], default="prefill")
+    p.add_argument("--pp-profile-every", type=int, default=1)
+    p.add_argument("--pp-profile-limit", type=int, default=16)
+    p.add_argument("--pp-profile-context", type=int, nargs=2, default=[0,1048576], metavar=("MIN","MAX"))
     p.add_argument("--pp-layers",help="comma-separated explicit layer counts, sum=93")
     p.add_argument("--bind", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
@@ -297,6 +311,7 @@ def main():
     env['KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY']='1' if a.prefill_long_context_only else '0'
     env['KIMI_SM80_PREFILL_AUDIT_SCOPE']=':'.join(map(str,a.prefill_audit_scope)) if a.prefill_audit_scope is not None else 'off'
     env['KIMI_SM80_PREFILL_WINDOW_PROFILE']=a.prefill_window_profile
+    env['KIMI_SM80_PP_LAYER_PROFILE']=json.dumps(dict(label=a.pp_layer_profile,phase=a.pp_profile_phase,every=a.pp_profile_every,limit=a.pp_profile_limit,low=a.pp_profile_context[0],high=a.pp_profile_context[1]),sort_keys=True) if a.pp_layer_profile else 'off'
     env['KIMI_SM80_PREFILL_SCORE_BLOCK']=str(a.prefill_score_block)
     env['KIMI_SM80_PREFILL_FUSED_SCORE']='1' if a.prefill_fused_score else '0'
     env['KIMI_SM80_PREFILL_PAGED_KV']=a.prefill_paged_kv

@@ -375,6 +375,11 @@
       "path": "vllm/v1/attention/ops/sm80_prefill_telemetry.py",
       "base_blob": null,
       "origin": "Local opt-in bounded shadow and cumulative dense prefill diagnostics"
+    },
+    {
+      "path": "vllm/v1/worker/sm80_pp_layer_profile.py",
+      "base_blob": null,
+      "origin": "Local debug-only sampled Kimi target layer CUDA event profile"
     }
   ]
 }

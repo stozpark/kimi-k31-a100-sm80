@@ -807,6 +807,15 @@ def sparse_attn_indexer(
                     # have additional transient buffers; retain dense reserve.
                     prefill_extra += owners * (16*score_block + 64*(topk_tokens+1))
             max_logits_bytes += prefill_extra
+        paged_prefill = os.environ.get("KIMI_SM80_PREFILL_PAGED_KV", "off")
+        if paged_prefill != "off":
+            window_rows = min(12288, cfg.scheduler_config.max_num_batched_tokens
+                              if cfg is not None else 12288)
+            # Full chunk staging and native selector/certificate scratch.
+            # Do not reclaim the existing gather workspace reservation.
+            max_logits_bytes += window_rows * topk_tokens * 8 + 32 * 1024 * 1024
+            if paged_prefill == "shadow":
+                max_logits_bytes += 3 * max(prefill_budget, 4 * max_model_len)
         _ = torch.empty(
             max_logits_bytes, dtype=torch.uint8, device=hidden_states.device
         )
@@ -967,13 +976,52 @@ def sparse_attn_indexer(
             prefill_q, prefill_weights = q_quant[indices], weights[indices]
             if q_scale is not None:
                 prefill_q_scale = q_scale[indices]
+        paged_prefill = os.environ.get("KIMI_SM80_PREFILL_PAGED_KV", "off")
+        gather_stale = False
+        if paged_prefill != "off":
+            from vllm.v1.attention.ops.sm80_prefill_paged import needs_gather, run_chunk
         for chunk in prefill_chunks:
             cu_seqlen_ks = chunk.cu_seqlen_ks
             cu_seqlen_ke = chunk.cu_seqlen_ke
             assert chunk.local_cu_seq_lens is not None
             k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
-            if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
+            row_start, row_end = chunk.token_start, chunk.token_end
+            if (paged_prefill != "off" and not has_decode and not use_pcp
+                    and dcp_world_size == prefill_dcp_world_size == 1
+                    and indices is None and chunk.pcp_deinterleave_idx is None
+                    and chunk.num_reqs == 1 and chunk.local_total_seq_lens > 0
+                    and candidate_blocks is None and not fused_mqa_topk
+                    and not use_fp4_cache and q_scale is None
+                    and head_dim == quant_block_size == 128 and topk_tokens == 2048
+                    and fp8_dtype == torch.float8_e4m3fn
+                    and logits_dtype == torch.float32 and not mqa_logits_use_mx_scales()
+                    and current_platform.is_device_capability(80)
+                    and not is_deep_gemm_supported()
+                    and forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE):
+                def gather_reference():
+                    # Force the real gather even for a skip-marked query slice.
+                    ops.cp_gather_indexer_k_quant_cache(
+                        prefill_kv_cache, k_quant, k_scale, chunk.block_table,
+                        chunk.local_cu_seq_lens)
+                    return k_quant, k_scale.view(torch.float32).squeeze(-1)
+
+                if run_chunk(
+                    paged_prefill, prefill_q[row_start:row_end], prefill_kv_cache,
+                    prefill_weights[row_start:row_end], chunk.block_table,
+                    chunk.local_cu_seq_lens, cu_seqlen_ks, cu_seqlen_ke,
+                    chunk.max_seqlen_k, chunk.max_local_total_seq_lens,
+                    dense_logits_rows(chunk.max_seqlen_k),
+                    topk_indices_buffer[row_start:row_end, :topk_tokens],
+                    topk_backend, gather_reference, layer_name=k_cache_prefix,
+                ):
+                    # A later stock chunk may be marked skip_kv_gather.
+                    # Conservatively invalidate the scratch even after shadow.
+                    gather_stale = True
+                    continue
+            gather_needed = (not chunk.skip_kv_gather if paged_prefill == "off"
+                             else needs_gather(chunk.skip_kv_gather, gather_stale))
+            if gather_needed and chunk.local_total_seq_lens > 0:
                 ops.cp_gather_indexer_k_quant_cache(
                     prefill_kv_cache,
                     k_quant,
@@ -981,8 +1029,7 @@ def sparse_attn_indexer(
                     chunk.block_table,
                     chunk.local_cu_seq_lens,
                 )
-
-            row_start, row_end = chunk.token_start, chunk.token_end
+                gather_stale = False
 
             # PCP + DCP KV all-gather.
             deinterleave_idx = chunk.pcp_deinterleave_idx

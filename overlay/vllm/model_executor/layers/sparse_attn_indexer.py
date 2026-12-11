@@ -784,6 +784,17 @@ def sparse_attn_indexer(
                 # Conservative temporary allowance for selection oracle and comparisons.
                 extra_bound += 16 * max_decode_tokens * max_model_len + 8 * 1024 * 1024
             max_logits_bytes = max(max_logits_bytes, extra_bound)
+        prefill_shard = os.environ.get("KIMI_SM80_PREFILL_SHARD", "off")
+        if prefill_shard != "off":
+            # Reserve the gathered ID/flag packets and certificate scratch.
+            # Shadow keeps the full reference and local scores simultaneously.
+            window_rows = min(12288, cfg.scheduler_config.max_num_batched_tokens
+                              if cfg is not None else 12288)
+            packet_bound = 3 * window_rows * (topk_tokens + 4) * 4
+            prefill_extra = packet_bound + 32 * 1024 * 1024
+            if prefill_shard == "shadow":
+                prefill_extra += max(prefill_budget, 4 * max_model_len)
+            max_logits_bytes += prefill_extra
         _ = torch.empty(
             max_logits_bytes, dtype=torch.uint8, device=hidden_states.device
         )
@@ -1057,6 +1068,26 @@ def sparse_attn_indexer(
                                 "FP4 indexer caches; DeepGEMM is required."
                             )
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
+                        prefill_shard = os.environ.get("KIMI_SM80_PREFILL_SHARD", "off")
+                        if (prefill_shard != "off" and not has_decode
+                                and not use_pcp and prefill_dcp_world_size == 1
+                                and dcp_world_size == 1 and indices is None
+                                and deinterleave_idx is None and candidate_blocks is None
+                                and logits_dtype == torch.float32
+                                and forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE
+                                and current_platform.is_device_capability(80)):
+                            from vllm.distributed import get_tp_group
+                            from vllm.v1.attention.ops.sm80_prefill_shard import run_window
+                            if run_window(
+                                prefill_shard, q_slice_cast[rows],
+                                (k_quant_cast, k_scale_cast), prefill_weights[tokens],
+                                cu_seqlen_ks[rows], cu_seqlen_ke[rows],
+                                chunk.max_seqlen_k, topk_indices[rows], topk_backend,
+                                get_tp_group(), layer_name=k_cache_prefix,
+                            ):
+                                # DCP=1: no later consumer of these logits.
+                                logits = q_slice.new_empty((0, 0), dtype=torch.float32)
+                                continue
                         logits = fp8_mqa_logits_triton(
                             q_slice_cast[rows],
                             (k_quant_cast, k_scale_cast),

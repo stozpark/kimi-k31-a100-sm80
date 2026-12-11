@@ -380,6 +380,11 @@
       "path": "vllm/v1/worker/sm80_pp_layer_profile.py",
       "base_blob": null,
       "origin": "Local debug-only sampled Kimi target layer CUDA event profile"
+    },
+    {
+      "path": "vllm/v1/worker/sm80_memory.py",
+      "base_blob": null,
+      "origin": "Local opt-in C1 gather capacity guard and CUDA memory accounting diagnostics"
     }
   ]
 }

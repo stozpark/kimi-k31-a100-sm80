@@ -176,3 +176,126 @@ environment; no CUDA build, distributed parity test, full-model run, or
 speedup has been measured.
 This is a source-integrated candidate, not a production-qualified release.
 Fallback to `--pp-static off` (and the known working image if needed).
+
+## Eager large-row PP overlap (2026-12-11)
+
+New independent, default-off experiment:
+
+```sh
+--graph eager --seqs 1 --text-only --pp-static overlap --pp-static-rows 4096
+```
+
+Keep the same model, TP8/PP3 or PP4, batch-token limit, precision, and
+all other qualified serving parameters. The overlap row limit must be
+9..16384 and <= max_num_batched_tokens. This first experiment excludes
+static sampled packing, fused packing, EP, adaptive verification,
+DP/PCP/DCP, sequence-sharded tensors, position relay, connector modes
+and graph execution. Existing launcher restrictions on combining static
+PP with experimental indexer sharding/paged prefill remain. Do not
+interpret this as a combined fast-path qualification.
+
+The pinned engine already has a batch queue of at least PP size; it
+already schedules forward work in order. Its GPU worker waits device
+send handles before the next forward to protect model-owned output
+storage. This change targets that barrier, not the scheduler or KDA
+state update order. For C1 batches of 9..limit rows and no speculative
+tokens in the current SchedulerOutput, all stages select the same
+metadata-free variable-width transport. Smaller and unsupported
+batches use stock transport. Startup checks the mode/rows/pack options
+across the SM80 world, including disabled peers, and exchanges each
+stage's exact receiver field schema.
+
+A sender packs exactly the same flattened TP shard (or unsplit field)
+bytes into one of two independent uint8 slots on the model stream.
+The dedicated send stream waits for the pack and sends on an independent
+two-rank raw NCCL edge communicator. Record the completion event on
+the send stream; wait on that slot's event before its next reuse, not
+at the beginning of the next forward. The receiver posts P2P on a side
+stream after prior model-stream work, then waits on the receive event
+at the existing lazy tensor access boundary. TP all-gather and unpack
+run on the model stream. The model reads persistent inputs only after
+reconstruction. On a stock transition, the worker orders pending
+snapshot sends on the main stream before using stock transport.
+Shutdown drains and synchronizes before destroying the communicators.
+The stock sampling/broadcast protocol, forward order, KDA recurrent
+updates, tensor dtypes, TP partitioning and model arithmetic remain.
+
+Buffer capacity is the maximum packed wire size over all allowed
+row counts, not merely the packet at max_rows. A tensor whose element
+count is divisible by TP is split; other tensors are sent whole.
+The divisibility pattern repeats modulo TP and size grows monotonically
+within a residue class, so evaluating the last TP row counts suffices.
+For a wire capacity C, a sending edge reserves 2*C bytes; a receiving
+edge reserves C + TP*C bytes, excluding existing persistent model
+buffers and communicator allocations. A middle stage may own both.
+This is a conservative bound, not a measured model memory cost.
+The buffers are allocated at model load and startup memory-plan reuse
+is disabled. Recheck 1M context capacity; do not reclaim existing
+KV/cache allocations to make this experiment appear successful.
+
+Concurrency safety: NVIDIA's NCCL 2.26+ implicit launch ordering still
+requires consistent host-side ordering across devices; CUDA runtime
+and driver >=12.3 are needed for overlapping communicator kernels.
+See the official [communicator guide](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2276/user-guide/docs/usage/communicators.html)
+and [environment variable reference](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html).
+The launcher explicitly sets NCCL_LAUNCH_ORDER_IMPLICIT=1 and
+NCCL_LAUNCH_RACE_FATAL=1 before communicator initialization. The new
+transport checks CUDA build version, matching raw/PyTorch NCCL >=2.26,
+and a single mapped shared libnccl instance; startup runs a raw wire
+check at 9 and max_rows. These are necessary gates, NOT a proof that
+all real-model NCCL launches are deadlock-free. The actual CUDA runtime,
+driver and NCCL implementation, host ordering, model auxiliary
+streams, mixed stock transitions, sample broadcasts and cancellations
+must be qualified on target. Do not simply delete the original send
+wait while sending directly from model-owned tensors.
+
+CPU evidence: 9/9 actual tests passed on PyTorch 2.10.0+cpu. Source
+blob a8de3b90f5e3356c2de233ec4565ee1817f3b9e5, inherited layout blob
+9971e1e6679f2f5eda9ad458086ea6691a68e44a, and test blob
+389824109765816341c8f658f7f586d445989eb9 match executed files.
+The tests exercise the actual host ring and pack/unpack helpers,
+capacity vs exhaustive rows across 60 random schemas, mixed dtypes
+and signed-zero/NaN payloads, source overwrite, event ordering,
+late consumption and stock transitions. CUDA events/streams and
+NCCL are mocked in dispatch tests. No GPU or full model was available.
+
+GPU qualification, patched runtime, with an external timeout:
+
+```sh
+PYTHONPATH=overlay python -m unittest discover -s tests -p test_sm80_pp_overlap.py -v
+NCCL_LAUNCH_ORDER_IMPLICIT=1 NCCL_LAUNCH_RACE_FATAL=1 \
+  timeout 600 torchrun --standalone --nproc-per-node=6 \
+  tests/gpu_sm80_pp_overlap.py --tp 2 --pp 3 --max-rows 4096
+```
+
+The single-node 6-GPU test is only a component test. Repeat using
+actual TP8/PP3 and TP8/PP4 multi-node torchrun on the target network.
+It stresses ring wrap, odd and maximum row counts, arbitrary BF16/FP32
+bit patterns, immediate source overwrite, intermediate-stage relay,
+and transitions to 1..8-row stock P2P. It compares three modes:
+stock, the same packed protocol with serialized sends, and overlap.
+All ranks must pass exact wire bytes, not just a throughput test.
+The GPU test is implemented but has not been executed here.
+
+Real-model qualification: first verify stock A/A in eager mode,
+then compare stock and overlap on identical prompts/checkpoint/image
+with identical NCCL launch-order environment for an isolated transport
+comparison. Keep separate results for the original known-working
+baseline with its original NCCL settings. Check all PP stage
+intermediate tensor bytes (where deterministic), final logits, greedy
+tokens, KDA/cache state, prefix reuse, short final chunks, speculative
+decode transitions, repeated requests and abort/reuse. Run bounded
+Nsight Systems captures to measure real compute/send overlap and
+critical-path idle time, including sampling broadcasts. Measure
+unprofiled cold-prefill TTFT/prefill tokens per second at 32K, 128K,
+256K and 1M-context-compatible prompts, with the same output budget,
+then measure decode and 1M startup memory. The synthetic compute
+benchmark is not a model speedup prediction.
+
+Ideal per-stage time changes from C_compute + T_send to roughly
+max(C_compute + T_pack, T_send), only if scheduling and resources
+permit overlap. Packing, TP reconstruction, extra buffers, network
+contention and existing sampled-token synchronization can erase the
+gain. If NCCL initialization/ordering, exact outputs, capacity, or
+latency regress, keep --pp-static off. No measured TTFT or decode
+improvement and no production qualification is claimed.

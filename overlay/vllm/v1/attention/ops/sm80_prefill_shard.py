@@ -56,7 +56,8 @@ def certify(scores, ends, ids):
 
 
 def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
-               *, layer_name="", direct_bf16=False, key_reuse=False):
+               *, layer_name="", direct_bf16=False, key_reuse=False,
+               score_block=0):
     """Return whether a supported window was handled.
 
     Each owner scores its rows against the complete gathered keys. Legacy
@@ -86,6 +87,12 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
             or out.dtype != torch.int32 or not out.is_contiguous()
             or backend not in ("auto", "persistent", "per_row")):
         return False
+    if score_block not in (0, 8192, 16384, 32768, 65536, 131072):
+        raise ValueError("unsupported prefill score block size")
+    if score_block and mode not in ROW_MODES:
+        raise ValueError("streaming selection requires strict row fallback mode")
+    streaming = (score_block > 0 and width >= 4*score_block
+                 and width < 2**30 and kv[0].shape[0]+width < 2**31)
     ends = (ke - ks).contiguous()
     selector = get_indexer_topk(backend)
 
@@ -102,7 +109,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     if shadow:
         # Verify shared logical row metadata before the score-byte collectives.
         meta = (str(layer_name), rows, width, backend, ks.tolist(), ke.tolist(),
-                mode, bool(direct_bf16), bool(key_reuse),
+                mode, bool(direct_bf16), bool(key_reuse), score_block, streaming,
                 tuple(q.shape), tuple(weights.shape), tuple(kv[0].shape),
                 tuple(kv[1].shape))
         metas = _gather_objects(meta, tp)
@@ -112,22 +119,55 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    for s,e in zip(meta[4],meta[5])):
             raise RuntimeError("SM80 prefill audit: invalid causal ranges")
     first, last, per = row_partition(rows, tp.rank_in_group, tp.world_size)
+    full = result = local = None
+    owner_ok = True
+    observer = None
+    if shadow and streaming:
+        # Compare actual streamed score blocks before they are released.
+        full, result = stock()
+        lengths = ends.tolist()
+        observed = [0] * (last-first)
+
+        def observer(scores, offset, live):
+            nonlocal owner_ok
+            for i, n in enumerate(live.tolist()):
+                if n:
+                    match = (offset == observed[i] and offset+n <= lengths[first+i]
+                             and same_bits(scores[i,:n], full[first+i,offset:offset+n]))
+                    owner_ok = owner_ok and match
+                    observed[i] += n
     ids = torch.full((last-first, k), -1, dtype=torch.int32, device=q.device)
     if first < last:
         codec = {"direct_bf16": True} if direct_bf16 else {}
         if key_reuse:
             codec["key_reuse"] = True
-        local = score(q[first:last], kv, weights[first:last],
-                      ks[first:last], ke[first:last], width, **codec)
-        selector.forward_prefill(local, None, ends[first:last], ids, k)
-        flags = certify(local, ends[first:last], ids)
+        if streaming:
+            from vllm.v1.attention.ops.sm80_prefill_stream import stream_topk
+            ids, flags = stream_topk(score, q[first:last], kv, weights[first:last],
+                                     ks[first:last], ke[first:last], width, k,
+                                     score_block, score_kwargs=codec, observer=observer)
+        else:
+            local = score(q[first:last], kv, weights[first:last],
+                          ks[first:last], ke[first:last], width, **codec)
+            selector.forward_prefill(local, None, ends[first:last], ids, k)
+            flags = certify(local, ends[first:last], ids)
     else:
-        local = torch.empty((0, width), dtype=torch.float32, device=q.device)
         flags = torch.empty(0, dtype=torch.bool, device=q.device)
+    if shadow and streaming:
+        owner_ok = owner_ok and observed == lengths[first:last]
     packet = torch.full((per, k+4), -1, dtype=torch.int32, device=q.device)
     packet[:last-first, :k].copy_(ids)
     packet[:last-first, k].copy_(flags.to(torch.int32))
-    gathered = tp.all_gather(packet, dim=0)[:rows]
+    if streaming:
+        # A malformed range must not reach a native selector or repair.
+        # Exchange one status per rank, even when that rank has no owner rows.
+        delta = ke.to(torch.int64) - ks.to(torch.int64)
+        invalid = ((ks < 0) | (ke > kv[0].shape[0]) | (delta < 0) | (delta > width)).any()
+        packet[0,k+1].copy_(invalid.to(torch.int32))
+    gathered_all = tp.all_gather(packet, dim=0)
+    if streaming and bool((gathered_all[::per,k+1] != 0).any()):
+        raise RuntimeError("SM80 streaming prefill: invalid causal range")
+    gathered = gathered_all[:rows]
     if row_mode:
         rejected = (gathered[:, k] != 0).tolist()
         runs = fallback_runs(rejected)
@@ -161,7 +201,8 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     # Debug-only: full reference on every rank, plus exact comparisons of
     # replicated live score bits and the ACTUAL owner scores. Avoid comparing
     # uninitialized padding outside the causal row.
-    full, result = stock()
+    if full is None:
+        full, result = stock()
     lengths = ends.tolist()
     replica_ok = replica_equal(q, tp)
     weight_ok = replica_equal(weights, tp)
@@ -169,9 +210,10 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     for row, n in enumerate(lengths):
         match = replica_equal(full[row, :n], tp)
         score_ok = score_ok and match
-    owner_ok = all(same_bits(local[row-first, :lengths[row]],
-                             full[row, :lengths[row]])
-                   for row in range(first,last))
+    if not streaming:
+        owner_ok = all(same_bits(local[row-first, :lengths[row]],
+                                 full[row, :lengths[row]])
+                       for row in range(first,last))
     # Do not hold owner scores during subsequent full-window repair.
     del local
     valid, ties = row_selection(full, lengths, result)
@@ -213,6 +255,8 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    fallback_runs=len(runs), direct_bf16=direct_bf16,
                    key_reuse=key_reuse, reused_pairs=reused_pairs,
                    shared_live_keys=shared_live_keys,
+                   score_block=score_block, streaming=streaming,
+                   streamed_owner_score_bits=owner_ok if streaming else None,
                    repair_score_bits=repair_bits_ok, repair_exact_set=repaired_ok,
                    stock_returned=ok, checks=reports))
     if not ok:

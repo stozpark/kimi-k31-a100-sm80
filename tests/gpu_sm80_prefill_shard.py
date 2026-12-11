@@ -13,6 +13,7 @@ from vllm.distributed import (
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 from vllm.v1.attention.ops.mqa_logits_triton import fp8_mqa_logits_triton as score
 from vllm.v1.attention.ops.sm80_prefill_shard import run_window, certify, long_context_shape
+from vllm.v1.attention.ops.sm80_prefill_local_pair import run_local_pair, eligible_shape
 from vllm.v1.attention.ops.sm80_indexer_audit import row_selection, unique_sets_equal
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -34,7 +35,8 @@ def check_certificate(device):
 
 
 def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct=False, reuse=False,
-        score_block=0, fused_score=False, long_context_only=False, dynamic_certificate=False):
+        score_block=0, fused_score=False, long_context_only=False, dynamic_certificate=False,
+        local_pair=False):
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(2027)
     q = torch.randn(rows,32,128,device=device).to(torch.float8_e4m3fn)
@@ -56,13 +58,18 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
         topk.forward_prefill(full,None,ends,ids,k)
         return full,ids
 
-    expected_dispatch = not long_context_only or long_context_shape(rows,width)
+    expected_dispatch = (eligible_shape(rows,width) if local_pair else
+                         not long_context_only or long_context_shape(rows,width))
 
     def candidate(mode):
-        handled = run_window(mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp,
-                             direct_bf16=direct,key_reuse=reuse,score_block=score_block,
-                             fused_score=fused_score,long_context_only=long_context_only,
-                             dynamic_certificate=dynamic_certificate)
+        if local_pair:
+            handled = run_local_pair("shadow" if mode.startswith("shadow") else "active",
+                                     q,(key,scales),weights,ks,ke,width,out,"auto",tp)
+        else:
+            handled = run_window(mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp,
+                                 direct_bf16=direct,key_reuse=reuse,score_block=score_block,
+                                 fused_score=fused_score,long_context_only=long_context_only,
+                                 dynamic_certificate=dynamic_certificate)
         assert handled == expected_dispatch, "shape-policy dispatch mismatch"
         if not handled:
             _, native = stock()
@@ -119,20 +126,24 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
     # Measure the previous sharded candidate as well as the full stock
     # baseline so the incremental streaming cost is not hidden by TP8.
     base = timed(stock)
-    dense = timed(lambda: run_window(guarded_mode,q,(key,scales),weights,ks,ke,
-                                     width,out,"auto",tp,direct_bf16=direct,key_reuse=reuse))
+    dense = base if local_pair else timed(lambda: run_window(
+        guarded_mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp,
+        direct_bf16=direct,key_reuse=reuse))
     stream = timed(lambda: run_window(guarded_mode,q,(key,scales),weights,ks,ke,
                                       width,out,"auto",tp,direct_bf16=direct,key_reuse=reuse,
                                       score_block=score_block)) if fused_score else None
     new = timed(lambda: candidate(guarded_mode))
     if tp.rank_in_group == 0:
         print(dict(rows=rows,width=width,forced_tie=ties,cutoff_ties=sum(boundary_ties),
-                   mode=guarded_mode,direct_bf16=direct,key_reuse=reuse,
+                   mode="local-pair" if local_pair else guarded_mode,direct_bf16=direct,key_reuse=reuse,
+                   local_pair=local_pair,
                    score_block=score_block,streaming=bool(score_block),fused_score=fused_score,
                    long_context_only=long_context_only,policy_eligible=expected_dispatch,
                    dynamic_certificate=dynamic_certificate,
                    streaming_shard_ms=stream,fusion_speedup=stream/new if stream is not None else None,
-                   stock_ms=base,dense_shard_ms=dense,guarded_ms=new,speedup=base/new,
+                   stock_ms=base,dense_shard_ms=None if local_pair else dense,
+                   guarded_ms=None if local_pair else new,local_pair_ms=new if local_pair else None,
+                   speedup=base/new,
                    incremental_speedup=dense/new,
                    component_gate=("PASS_STOCK_BYPASS" if not expected_dispatch else
                                    ("PASS_STRICT_SET" if selective else "PASS_EXACT_SET")),
@@ -154,7 +165,11 @@ def main():
     p.add_argument("--fused-score",action="store_true")
     p.add_argument("--long-context-only",action="store_true")
     p.add_argument("--dynamic-certificate",action="store_true")
+    p.add_argument("--local-pair",action="store_true")
     a = p.parse_args()
+    if a.local_pair and (not a.selective or not a.shadow or not a.key_reuse or a.direct_bf16
+                         or a.score_block or a.fused_score or a.long_context_only or a.dynamic_certificate):
+        p.error("local pair requires isolated --shadow --selective --key-reuse")
     if a.dynamic_certificate and (not a.selective or a.score_block or a.fused_score):
         p.error("dynamic certificate requires dense --selective")
     if a.long_context_only and (not a.selective or not a.key_reuse or a.direct_bf16
@@ -181,10 +196,10 @@ def main():
             check_certificate(device)
             for width in a.widths:
                 for rows in a.rows:
-                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate)
+                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate,local_pair=a.local_pair)
                     if a.ties:
                         run(tp,rows,width,a.repeats,a.shadow,ties=True,
-                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate)
+                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate,local_pair=a.local_pair)
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()

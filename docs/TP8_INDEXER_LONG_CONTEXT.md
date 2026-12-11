@@ -681,3 +681,91 @@ shadow-rows --prefill-key-reuse`, then separately combine the codec.
 Observe actual pair coverage, full-score bits and repaired sets.
 Guarded deployment requires those gates and end-to-end TTFT,
 full-model quality, memory and 1M-context startup tests.
+
+### Bounded-score exact streaming prefill selection (2026-12-11)
+
+New default-off option: `--prefill-score-block {0,8192,16384,32768,65536,131072}`.
+A positive value requires `--prefill-shard shadow-rows` or
+`guarded-rows`. Only eligible pure eager SM80 prefill windows use this
+path. Streaming is active for width >= 4 * block; narrower windows
+retain the prior dense owner scorer. The initial 4-block threshold is
+a memory heuristic, not a measured crossover. Existing direct BF16
+and paired key reuse are independently selectable. The original stock
+scorer/selector remains the reference and repair implementation.
+
+This is a staged implementation toward full score/Top-k fusion, not
+a single fused scorer-selector kernel. The existing FP32 scorer
+evaluates contiguous, 64-token-aligned key intervals with the same
+per-tile dot, head reduction, weights and scales. Every live position
+is evaluated, with its original causal length and row-local ID.
+A Triton pack kernel converts each score's IEEE ordering into an
+int64 key containing the exact ordered FP32 bits and the row-local
+token ID. Signed zeros compare equal; padding is zero, live NaNs
+trigger repair. No score quantization or approximate candidate pruning.
+
+Let m=K+1. Each segment retains its exact top-m distinct positive keys,
+then merges them with the running top-m. If a key was discarded in a
+segment, at least m keys from that segment outrank it in the same
+total order, so it cannot be needed by the final top-m. Induction gives
+exact global top-m. The extra element detects ties across the original
+numerical K/K+1 cutoff, ignoring the temporary ID tie breaker.
+Only a unique cutoff (or a short complete row) is accepted.
+Each segment selection AND running merge has an independent full-key
+scan and chosen-key certificate: source correspondence, positive count,
+number at/above cutoff, ordering and no duplicate positive keys.
+Invalid metadata is rejected across the TP group before repair.
+Rejected rows follow the pre-existing native rank-local repair path.
+This proof assumes the packed scores are the original FP32 scores;
+actual GPU score-bit equivalence must be qualified. Stock ties remain
+subject to the strict A/A and exact repaired-set shadow gates.
+
+Example: 128 query rows, TP8, width=1,048,576, block=32,768,
+16 owner rows per GPU, no fallback. Dense owner FP32 score storage is
+64 MiB. One streaming block has 2 MiB FP32 scores and 4 MiB packed
+int64 keys (6 MiB combined), plus running frontiers, selector/certificate
+temporaries and normal KV/workspace. That is 90.625% less storage for
+these two materialized score/key arrays, NOT measured total peak memory
+or HBM traffic. Aggregate FP32 score writes remain; packing, per-block
+launches, certificates, integer top-k and repeated merges can increase
+latency. The current dense window planner and stock fallback memory
+reserve remain unchanged; additional provisional packed-key scratch
+is reserved. No increased KV capacity or throughput is claimed yet.
+
+CPU tests: 8/8 executed successfully with PyTorch 2.10.0+cpu.
+Source/test Git blobs match executed copies
+6a9885168f4993fe53a515b186fb4e435c073a44 and
+dffa30f0f540bc0b6d607eb22849a323b7c72324. The tests exercise the
+actual Python streaming selection and independent CPU certificate with
+an injected FP32 score source, cross-block ties, harmless local ties,
+signed zeros, subnormals, infinities, NaNs, ragged lengths and invalid
+frontiers. CUDA kernels, CUDA int64 top-k, integrated TP and the actual
+model are NOT tested here.
+
+Component gates in the patched A100 runtime:
+
+```sh
+python -m unittest discover -s tests -p test_sm80_prefill_stream.py -v
+python tests/gpu_sm80_prefill_stream.py --block 8192
+python tests/gpu_sm80_prefill_stream.py --widths 262144 1048576 --block 32768
+# Repeat separately with --direct-bf16 and --key-reuse, then combined.
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_prefill_shard.py \
+  --rows 8 16 32 --widths 32768 262144 1048576 --shadow --selective --score-block 8192
+```
+
+Repeat TP8 tests with --ties; forced ties must not be accepted as a new
+selection rule. The standalone GPU gate compares actual block score
+bits to stock, checks live coverage, packing/corruption rejection,
+and reports component allocations. Its score-only latency is not a
+fair speedup baseline for selection. The TP8 benchmark includes dense
+sharding with the same codec/reuse options as the incremental baseline.
+Do not enable guarded deployment unless strict shadow, actual model
+quality, TTFT and memory gates pass. Real-model qualification uses
+`--graph eager --prefill-shard shadow-rows --prefill-score-block 32768`;
+inspect streaming=true and streamed_owner_score_bits in logs, not just
+the presence of a flag. Shadow retains full stock scores by design
+and always returns stock output if the audit succeeds.
+
+Next development target: combine score generation and candidate
+extraction in a tile-local kernel without materializing intermediate
+FP32/int64 blocks. Keep this bounded exact reference for validation
+and do not trade precision or search coverage for memory reduction.

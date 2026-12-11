@@ -82,8 +82,15 @@ def report_worker(worker, phase, **extra):
     # Persistent resources are not enumerated (may alias or be non-tensors).
     scratch = [manager._workspace_size_bytes(t) for t in manager._current_workspaces]
     free,total = torch.cuda.mem_get_info(worker.device)
+    cfg = worker.vllm_config
     report = dict(schema=1,phase=phase,rank=worker.rank,
                   stage=get_pp_group().rank_in_group,tp_rank=get_tp_group().rank_in_group,
+                  tp=get_tp_group().world_size,pp=get_pp_group().world_size,
+                  max_model_len=int(cfg.model_config.max_model_len),
+                  batch_tokens=int(cfg.scheduler_config.max_num_batched_tokens),
+                  max_num_seqs=int(cfg.scheduler_config.max_num_seqs),
+                  spec_tokens=int(cfg.num_speculative_tokens),
+                  enforce_eager=bool(cfg.model_config.enforce_eager),
                   free_bytes=int(free),total_bytes=int(total),
                   allocated_bytes=torch.cuda.memory_allocated(worker.device),
                   reserved_bytes=torch.cuda.memory_reserved(worker.device),

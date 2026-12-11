@@ -34,7 +34,9 @@ from .chunk_intra_token_parallel import chunk_kda_fwd_intra_token_parallel
         for BK in [32, 64]
         for num_warps in [1, 2, 4]
     ],
-    key=["H", "HV", "K", "BC", "COMPLETE_AKK_STORE"],
+    # Share the pinned autotune key so same-process stock/candidate use
+    # the same BK and warp configuration; do not change reduction geometry.
+    key=["H", "HV", "K", "BC"],
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_kda_fwd_kernel_inter_solve_fused(

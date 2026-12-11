@@ -19,6 +19,7 @@ import target_profiles
 STABLE = "71e97577c2d822fe0a1f2a3aede91a4b8ac03f73"
 PREFILL = "c902dcab777a932481a6c070405a22ca5c680d0d"
 NEW_ENV = {
+    "KIMI_SM80_MARLIN_META_WARP": "off",
     "KIMI_SM80_MARLIN_TRACE": "0",
     "KIMI_SM80_MARLIN_FUSED_PREP": "0",
     "KIMI_SM80_KDA_STATE_CACHE": "stock",
@@ -30,6 +31,7 @@ DECODE = [
     ["--pack-dsa", "--dsa-prep-overlap"],
     ["--marlin-route-align", "--marlin-fused-prep"],
     ["--tp-ar", "custom", "--ar-algo", "1stage", "--latent-ar-norm"],
+    ["--marlin-meta-warp"],
 ]
 
 
@@ -74,6 +76,7 @@ class Integration(unittest.TestCase):
         a = launch.parser().parse_args(self.argv())
         self.assertEqual(a.kda_state_cache, "stock")
         self.assertFalse(a.dsa_prep_overlap or a.marlin_fused_prep or a.latent_ar_norm)
+        self.assertFalse(a.marlin_meta_warp)
         self.assertEqual(a.prefill_shard, "off")
         self.assertEqual(a.prefill_local_pair, "off")
         self.assertEqual(a.kda_prefill_plan, "off")

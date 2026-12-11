@@ -220,7 +220,8 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
                              // fetch pipeline
           const int group_blocks,  // number of consecutive 16x16 blocks
                                    // with a separate quantization scale
-          const bool is_zp_float   // is zero point of float16 type?
+          const bool is_zp_float,  // is zero point of float16 type?
+          const bool warp_route_meta
           >
 __global__ void Marlin(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -422,6 +423,56 @@ __global__ void Marlin(
   // read moe block data given block_id
   // block_sorted_ids / block_num_valid_tokens / block_topk_weights
   auto read_moe_block_data = [&](int block_id) {
+    if constexpr (warp_route_meta) {
+      static_assert(m_block_size_8 && group_blocks == 2);
+      static_assert(a_type_id == vllm::kBFloat16.id() &&
+                    c_type_id == vllm::kBFloat16.id() &&
+                    b_type_id == vllm::kFE2M1f.id() &&
+                    s_type_id == vllm::kFE8M0fnu.id());
+      static_assert(sizeof(c_scalar_t2) == sizeof(int32_t));
+      // Eight lanes load the exact route IDs into registers. Keep the
+      // stock async drain and a CTA barrier for prior scratch/metadata
+      // consumers before modifying the shared prefix.
+      int idx = 0;
+      bool valid = false;
+      if (threadIdx.x < moe_block_size) {
+        idx = sorted_token_ids_ptr[
+            int64_t(block_id) * moe_block_size + threadIdx.x];
+        valid = idx < prob_m_top_k;
+      }
+      cp_async_fence();
+      cp_async_wait<0>();
+      __syncthreads();
+
+      // M8: sorted IDs [0,32), derived row IDs [32,64),
+      // router BF16x2 [64,96), padding [96,128). Reserve one int
+      // of the existing padding for the count; sh_new starts at 128.
+      // Unlike stock's scratch count, this slot cannot be overwritten
+      // by GEMM/reduction, so the post-read barrier is unnecessary.
+      int32_t* valid_slot =
+          reinterpret_cast<int32_t*>(sh_block_topk_weights_int4) +
+          moe_block_size;
+      if (threadIdx.x < 32) {
+        const unsigned mask = __ballot_sync(0xffffffffu, valid);
+        if (threadIdx.x < moe_block_size) {
+          sh_block_sorted_ids[threadIdx.x] = idx;
+          sh_rd_block_sorted_ids[threadIdx.x] = idx / top_k;
+          if (mul_topk_weights) {
+            int weight_idx = valid ? idx : 0;
+            float topk_weight_tmp = topk_weights_ptr[weight_idx];
+            // This specialization is E8M0 (not NVFP4); the stock
+            // conditional global-scale multiplication is absent.
+            c_scalar_t2 topk_weight_val =
+                Cdtype::num2num2(Cdtype::float2num(topk_weight_tmp));
+            sh_block_topk_weights[threadIdx.x] = topk_weight_val;
+          }
+        }
+        if (threadIdx.x == 0) *valid_slot = __popc(mask);
+      }
+      __syncthreads();
+      block_num_valid_tokens = *valid_slot;
+      return;
+    }
     block_num_valid_tokens = moe_block_size;
 
     cp_async4_pred(sh_block_sorted_ids_int4 + threadIdx.x,

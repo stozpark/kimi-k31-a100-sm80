@@ -56,3 +56,27 @@ checked accepted/rejected settings, TP/PP guards, disabled-policy
 noninterference, exception-safe balanced scopes and env flag reset.
 This was a standalone test of those two exact blobs, not execution of
 full launch.py or GPU NVTX, full host suite, CUDA build or inference.
+
+## Marlin kernel development: warp route metadata
+
+Base `32578579204f6b11c3a37b05e6bc998d8dc1c396`. Rejected same-block metadata reuse after an actual
+CPU schedule test failed its positive-reuse assertion: 1,512 modeled
+shapes, 944,802 metadata updates, zero repeated adjacent block visits.
+Replaced with separate SM80 M8 warp metadata preparation: exact IDs,
+BF16 router conversion, ballot/popcount, valid count in unused shared
+prefix padding. Preserve async drain, two CTA barriers instead of three,
+original GEMM arithmetic/grid/Split-K/FP32 reduction. No speed claim.
+Default-off `--marlin-meta-warp`; actual stock selector determines geometry,
+resource/occupancy gate before candidate dispatch, strict GPU require mode.
+Three extra MoE specializations; dense generator/stock selector unchanged.
+
+Local execution: 3/3 new CPU tests PASS (7,168 metadata cases, 1,512
+schedule cases, actual generator). Executed files matched Git blob SHAs
+36ea4936e3b254c4d107599bf5c5d0e115c94403 (test) and
+ae8357551f8d5be8be2b376c04df884b78d1ea9c (generator). Direct git remote
+access failed DNS; files transferred from connector output and hash checked.
+Template restoration check passed. Full host suite, GPU compilation,
+bitwise intermediate GPU gate and real inference performance pending.
+See docs/MARLIN_META_WARP.md. Next: test integrated all-off vs venv5,
+then candidate resource/bitwise gate and real-model A/B; do not relax
+resource checks or activate other experiments to manufacture gain.

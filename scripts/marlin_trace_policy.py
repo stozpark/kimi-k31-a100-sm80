@@ -21,6 +21,7 @@ def validate(a, tp, pp):
         and a.qdq_input_config == a.qdq_epilogue_config == a.qdq_round == "stock"
         and a.fusion_plan is None and not a.dsa_prep_overlap
         and not a.latent_ar_norm and a.kda_state_cache == "stock"
+        and not a.marlin_meta_warp
         and a.markov_block == 2048 and a.draft_mode == "probabilistic-block"
         and not a.draft_local_greedy
     ):

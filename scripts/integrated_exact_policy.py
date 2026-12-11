@@ -11,6 +11,7 @@ def validate(a):
         a.dsa_prep_overlap,
         a.marlin_fused_prep,
         a.latent_ar_norm,
+        a.marlin_meta_warp,
     )
     if not any(decode):
         return
@@ -24,6 +25,7 @@ def validate(a):
         or a.pp_layer_profile or a.tp_indexer_audit or a.nsys_output
         or a.tp_indexer_shard != "off" or a.mqa_direct_bf16
         or a.mqa_pair or a.pp_static != "off" or a.fusion_plan is not None
+        or a.marlin_trace
     ):
         raise ValueError("qualify integrated decode separately from prefill, "
                          "indexer, PP, profiling and fusion-plan experiments")

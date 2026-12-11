@@ -139,7 +139,7 @@
     {
       "path": "csrc/moe/marlin_moe_wna16/marlin_template.h",
       "base_blob": "47ed8e755add57bf6d40e3c12ddefa7dbdc44181",
-      "origin": "PR #71489 exact hunk backport to pinned source; closed unmerged; GPU-scope memory ordering candidate, not a reproduced local error; GPU/host regression pending"
+      "origin": "PR #71489 exact hunk backport to pinned source; closed unmerged; GPU-scope memory ordering candidate, not a reproduced local error; GPU/host regression pending; separate opt-in SM80 M8 warp route metadata preparation, unchanged MMA and Split-K math"
     },
     {
       "path": "csrc/quantization/marlin/marlin_template.h",
@@ -440,6 +440,21 @@
       "path": "vllm/model_executor/layers/fused_moe/experts/sm80_marlin_trace.py",
       "base_blob": null,
       "origin": "Opt-in eager NVTX diagnostic; no arithmetic changes; default disabled"
+    },
+    {
+      "path": "csrc/moe/marlin_moe_wna16/kernel.h",
+      "base_blob": "baf1a364e465e818a078ddc40082a05eee765702",
+      "origin": "Separate MoE template instantiation for SM80 warp metadata preparation; stock defaults false"
+    },
+    {
+      "path": "csrc/moe/marlin_moe_wna16/ops.cu",
+      "base_blob": "6b6d5c02c738ac6e256662f4db7fce04554d1034",
+      "origin": "Optional same-geometry warp metadata kernel, gated by stock resource/occupancy"
+    },
+    {
+      "path": "csrc/quantization/marlin/generate_kernels.py",
+      "base_blob": "b60129cde8fa1e654a5139d3ce26774eb1afb4e0",
+      "origin": "Emit three M8 BF16/MXFP4 extra MoE instantiations; dense output unchanged"
     }
   ]
 }

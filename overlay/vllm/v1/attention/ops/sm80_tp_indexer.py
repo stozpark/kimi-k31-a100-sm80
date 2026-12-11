@@ -59,10 +59,11 @@ def validate_startup(config) -> None:
         pp_flags = tuple(os.environ.get(k, default) for k,default in (
             ("KIMI_SM80_STATIC_PP","off"), ("KIMI_SM80_STATIC_PP_ROWS","8"),
             ("KIMI_SM80_PP_PACK_SAMPLED","0"), ("KIMI_SM80_PP_FUSED_PACK","0"),
+            ("KIMI_SM80_PP_LAYER_PROFILE","off"),
         ))
         specs = [None]*world.world_size
         dist.all_gather_object(specs, pp_flags, group=world.cpu_group)
-        if any(x[0] != "off" for x in specs) and any(x != specs[0] for x in specs):
+        if any(x[0] != "off" or x[4] != "off" for x in specs) and any(x != specs[0] for x in specs):
             raise RuntimeError("static PP mode/rows/pack differs across world ranks")
     if tp.world_size > 1:
         flags = [None] * tp.world_size
@@ -98,6 +99,18 @@ def validate_startup(config) -> None:
     if prefill not in ("off", "shadow", "guarded", "shadow-rows", "guarded-rows"):
         raise RuntimeError("invalid KIMI_SM80_PREFILL_SHARD")
     pc = config.parallel_config
+    pp_profile = os.environ.get("KIMI_SM80_PP_LAYER_PROFILE", "off")
+    if pp_profile != "off":
+        from vllm.v1.worker.sm80_pp_layer_profile import parse_config
+        parse_config(pp_profile)
+        if (not current_platform.is_cuda() or not current_platform.is_device_capability(80)
+                or not config.model_config.enforce_eager or tp.world_size != 8
+                or pc.pipeline_parallel_size not in (3,4) or pc.data_parallel_size != 1
+                or pc.prefill_context_parallel_size != 1 or pc.decode_context_parallel_size != 1
+                or pc.enable_expert_parallel or config.scheduler_config.max_num_seqs != 1
+                or os.environ.get("KIMI_SM80_STATIC_PP", "off") != "off"
+                or profile_mode != "off" or prefill.startswith("shadow")):
+            raise RuntimeError("invalid eager PP layer profiling configuration")
     if paged_prefill not in ("off", "shadow", "guarded") or (paged_prefill != "off" and prefill != "off"):
         raise RuntimeError("invalid paged prefill configuration")
     if prefill != "off" or paged_prefill != "off":

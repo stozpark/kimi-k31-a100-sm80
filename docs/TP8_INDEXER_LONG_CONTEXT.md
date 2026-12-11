@@ -1409,3 +1409,181 @@ combined experimental paths or assume an arbitrary TTFT speedup.
 Prioritize the isolated C1 workspace memory experiment and measured
 PP/layer and prefill bottlenecks. The negative result does not qualify
 or invalidate independent paged/streaming/PP experiments.
+
+### Post-regression experiments: dynamic certificate and rank-local pair (2026-12-11)
+
+The reported paired TP8 row-sharding TTFT gate remains
+FAIL_REGRESSION / NOT_ADOPTED. None of the changes below reverse that
+decision or claim a real-model speedup. All options default off.
+Keep the existing stable serving branch and baseline options.
+
+#### Dynamic dense row-shard certificate
+
+New opt-in `--prefill-dynamic-certificate`, only with shadow-rows or
+guarded-rows and the dense scorer (no score-block/fused-score). The
+prefill-specific threshold, scan and final reduction accept runtime
+width and tile count with do_not_specialize, rather than compile-time
+WIDTH/TILES. The final reduction still specializes on the next power
+of two of ceil(width/4096), at most nine such reduction sizes for
+widths through 1,048,576. Other Triton cache-key differences, compiler
+behavior, pointer/argument properties and version may still produce
+additional variants. This is not a measured compilation count.
+
+The threshold body is unchanged except for the runtime width. The
+scan uses the same integer ordering of original FP32 bits, live mask,
+NaN and selected-at/above-cutoff counts, with 64-bit row/tile addresses.
+The final reduction emits the original strict rejection predicate
+directly, avoiding the intermediate eight-column counts and separate
+Torch flag expressions. No width rounding or score padding is added.
+The existing static certificate and shared decode implementation
+remain untouched. Short rows, signed zeros, subnormals, infinities,
+NaNs, bad IDs, duplicate IDs, wrong cutoffs and ties keep the same
+accept/reject contract. The TP packet, all-gather, host repair decision
+and native rank-local repair are unchanged. In particular, do NOT
+delete the .tolist() merely to avoid synchronization; the sharded
+path needs the rejection flags before it can safely publish results.
+
+New component gate with actual kernels (unexecuted in this session):
+
+```sh
+TRITON_CACHE_DIR="$(mktemp -d)" python tests/gpu_sm80_prefill_certificate.py
+TRITON_CACHE_DIR="$(mktemp -d)" python tests/gpu_sm80_prefill_certificate.py \
+  --step 4096 --max-width 262144 --dynamic-first
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_prefill_shard.py \
+  --rows 16 128 256 --widths 32768 262144 524288 1048576 \
+  --shadow --selective --key-reuse --dynamic-certificate
+```
+
+The certificate test checks static/dynamic flags against explicitly
+expected flags at varying widths, including the reported actual
+75,481/150,953/978,841 token lengths. It reports first-call and warm
+times and sums of first-call latency. Fresh caches and alternating
+order help diagnose compilation; first-call differences can include
+other initialization costs and are not all attributable to JIT.
+The TP8 test preserves the static dense certificate comparison,
+stock A/A and strict selected-set gate. Repeat with tied fixtures;
+an ambiguous native stock A/A mismatch is not a qualification pass.
+Do not assume that a dynamic certificate fixes the reported regression.
+
+#### Nsight critical-path diagnostic
+
+Add `--prefill-regression-trace` to an isolated eager C1 TP8 PP3/4
+stock or guarded run using the existing `--nsys-output`,
+`--nsys-delay`, and `--nsys-steps` capture mechanism. Do not use
+shadow, the window/layer profiler, or paged prefill simultaneously.
+The explicit NVTX ranges include SM80_PREFILL/stock_score,
+stock_topk, owner_score, owner_topk, certificate_static/dynamic,
+candidate_packet, tp_allgather, flag_d2h_and_plan, publish, and repair.
+Rank-local pair uses local_pair_score and local_pair_topk.
+The annotations themselves do not add device synchronization.
+The flag range includes the wait on preceding GPU work, so its host
+duration is not exclusively D2H transfer time. Inspect CUDA kernels,
+stream dependencies, CPU gaps and collective activity on all ranks;
+do not add overlapping CPU/GPU range durations as if independent.
+
+Run matched cold and warm A/A and A/B with identical prompts,
+actual token counts, no uncontrolled prefix reuse, graph/spec/image,
+batch-token/logits budget and configuration. Keep trace and ordinary
+TTFT runs separate. Use a fresh process and controlled Triton cache
+for cold comparisons, then repeat prompts with prefix caching off for
+warm-kernel measurements. If the short prompts bypass the shape
+policy, examine actual dispatch and configuration differences first.
+Collect rejected/recomputed rows using the separate window profiler.
+
+#### Rank-local paired scorer: avoid sharding's communication barrier
+
+New independent `--prefill-local-pair {off,shadow,active}`.
+Requires prefill-shard off, paged prefill off, C1 TP8 PP3/4 text-only,
+node-local TP and no EP/PCP/DCP/static PP. Only pure eager SM80
+FP32 prefill windows with one request, E4M3FN 32x128 Q, FP8 K,
+FP32 weights/scales, contiguous causal metadata, supported native
+Top-2048 backend and output layout are eligible. The conservative
+shape policy admits width 262144..1048576, rows 2..12288 and
+rows*width < 2**31. Other windows use the original caller path.
+This is not a measured crossover; it intentionally avoids shorter
+prompts and does not cap the actual search context.
+
+Every TP rank computes ALL its original score rows using the existing
+paired scorer (not the sharded scorer) and the exact same native
+selector, with the original row geometry and original caller output
+buffer. It therefore eliminates the EXTRA TP candidate all-gather,
+certificate and host flag/repair decision of row sharding, rather
+than accepting uncertified sharded IDs. No new score kernel or
+floating-point arithmetic is introduced. The active path trusts the
+original metadata/scorer contract, does not audit each window and
+is still an unqualified experiment, not a guarded production mode.
+Native selector/internal framework synchronization may still exist.
+
+Shadow compares actual paired vs stock live FP32 bits on every
+participating rank, independently validates both native selected sets,
+and requires strict selected-ID set equality even at a cutoff tie.
+It returns the original native stock indices in the caller buffer.
+A score/set mismatch raises. Bounded shadow scopes may be used:
+unselected windows return to stock and are not audited passes.
+Shadow reserves extra full-score/oracle workspace, even with a
+bounded scope, so it can reduce available KV capacity. The active
+path retains the original score-buffer memory geometry. Shape/live
+window statistics now distinguish local_pair:active and
+shadow:local_pair_audited, and the offline summary includes the
+former in candidate coverage.
+
+Independent component gate:
+
+```sh
+torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_prefill_shard.py \
+  --rows 16 128 256 --widths 32768 262144 524288 1048576 \
+  --shadow --selective --key-reuse --local-pair
+```
+
+The test does not execute the sharded candidate when --local-pair
+is selected. It reports local_pair_ms vs stock_ms and strict set
+or stock-bypass gates. Repeat with --ties separately. GPU tests
+are implemented but unexecuted here.
+
+Real-model audit, appended to identical known-working launch options:
+
+```sh
+--graph eager --prefill-shard off --prefill-local-pair shadow \
+--prefill-audit-scope 4 262144 1048576 --prefill-window-profile shape
+```
+
+Choose the actual context range using observed widths; do not infer
+coverage from the requested context label. Sample multiple ranges
+with fresh servers and inspect PASS versus skips. Verify stock A/A,
+actual selected sets, logits, greedy tokens, MLA and KDA/cache state;
+needle retrieval alone is insufficient. Only after correctness
+qualification run unprofiled `--prefill-shard off --prefill-local-pair
+active` versus stock. Do not pass --prefill-key-reuse, dynamic certificate
+or --prefill-long-context-only in this isolated local-pair mode.
+The previous reported 1.5-1.6x scorer-only improvement at 1M is an
+operator component observation, not a predicted end-to-end gain.
+
+CPU results: 12/12 tests executed (4 dynamic certificate, 8 local
+pair) with NumPy and PyTorch 2.10.0+cpu. The certificate tests execute
+AST-extracted actual kernel bodies with a minimal NumPy TL subset and
+copied _order/_is_nan functions from the pinned shared certificate.
+They compare the static/dynamic threshold bits, every tile's writes,
+masked addresses and final flags to an independent oracle. This is
+not actual Triton compilation or GPU execution. Local pair tests
+execute the actual Python dispatch with mock scorers/selectors,
+metadata/TP audit mocks and forbidden active-path audit/D2H calls.
+Verified matching local and remote blobs:
+- sm80_prefill_shard_kernels.py 647d3ba6d8a6b36c77015e2f9a5475b7dd4d1819
+- tests/test_sm80_dynamic_certificate.py d16f6bd72df9df1f4ab73d051b485c8fbfff2589
+- sm80_prefill_local_pair.py fbbca158c635e8cdba346c1fecc725ee26df8bd9
+- tests/test_sm80_prefill_local_pair.py 0d17cd0c3293864740d96818e83465e7668a49c4
+
+```sh
+python -m unittest discover -s tests -p test_sm80_dynamic_certificate.py -v
+OMP_NUM_THREADS=1 python -m unittest discover -s tests -p test_sm80_prefill_local_pair.py -v
+```
+
+No full vLLM worker execution, A100 compile, model parity, or new
+performance gain was measured in this session. Before further KDA or
+Marlin changes, use the existing PP layer profiler and bounded Nsight
+traces on STOCK to quantify actual long-prefill KDA, DSA, MoE,
+projection, TP and PP costs. Existing KDA preparation/verification and
+Marlin/MoE knobs must be benchmarked independently; do not infer that
+an alternative experimental MXFP4 backend is faster or mathematically
+equivalent. Keep the 31+ tok/s known-good decode path and the real
+model performance gate separate.

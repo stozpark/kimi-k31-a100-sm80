@@ -34,7 +34,7 @@ def validate_startup(config) -> None:
     """All TP ranks agree before any rank-dependent decode collective."""
     import torch.distributed as dist
     from vllm.distributed import get_tp_group
-    from vllm.distributed.parallel_state import in_the_same_node_as
+    from vllm.distributed.parallel_state import get_world_group, in_the_same_node_as
     from vllm.logger import init_logger
     from vllm.platforms import current_platform
 
@@ -49,6 +49,18 @@ def validate_startup(config) -> None:
     fused_score = os.environ.get("KIMI_SM80_PREFILL_FUSED_SCORE", "0")
     paged_prefill = os.environ.get("KIMI_SM80_PREFILL_PAGED_KV", "off")
     tp = get_tp_group()
+    # The optional PP transport must agree across stages as well as TP lanes.
+    # All SM80 PP workers join, even when their local option is off.
+    if config.parallel_config.pipeline_parallel_size > 1:
+        world = get_world_group()
+        pp_flags = tuple(os.environ.get(k, default) for k,default in (
+            ("KIMI_SM80_STATIC_PP","off"), ("KIMI_SM80_STATIC_PP_ROWS","8"),
+            ("KIMI_SM80_PP_PACK_SAMPLED","0"), ("KIMI_SM80_PP_FUSED_PACK","0"),
+        ))
+        specs = [None]*world.world_size
+        dist.all_gather_object(specs, pp_flags, group=world.cpu_group)
+        if any(x[0] != "off" for x in specs) and any(x != specs[0] for x in specs):
+            raise RuntimeError("static PP mode/rows/pack differs across world ranks")
     if tp.world_size > 1:
         flags = [None] * tp.world_size
         dist.all_gather_object(flags, (mode, pair, direct, audit, prefill, prefill_codec, prefill_reuse, score_block, fused_score, paged_prefill), group=tp.cpu_group)

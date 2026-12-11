@@ -127,6 +127,8 @@ def command(a):
     if (a.c1_indexer_workspace or a.memory_report) and (tp != 8 or pp not in (3,4)
             or a.seqs != 1 or not a.text_only or a.ep):
         raise ValueError("memory experiment requires C1 TP8 PP3/4 text, no EP")
+    if a.pp_profile_components and (not a.pp_layer_profile or a.pp_profile_phase != "prefill"):
+        raise ValueError("component profiling requires a prefill layer profile")
     if a.pp_layer_profile:
         low, high = a.pp_profile_context
         if (a.graph != "eager" or a.seqs != 1 or not a.text_only
@@ -226,6 +228,8 @@ def parser():
     p.add_argument("--memory-report", action="store_true",
                    help="debug allocator and graph memory breakdown, fresh profiling only")
     p.add_argument("--pp-layer-profile", metavar="LABEL", help="debug-only layer event profile; unique label per run")
+    p.add_argument("--pp-profile-components", action="store_true",
+                   help="include nested attention/MLP/indexer timing in sampled prefill layer profile")
     p.add_argument("--pp-profile-phase", choices=["prefill","decode"], default="prefill")
     p.add_argument("--pp-profile-every", type=int, default=1)
     p.add_argument("--pp-profile-limit", type=int, default=16)
@@ -356,7 +360,7 @@ def main():
     env['KIMI_SM80_PREFILL_REGRESSION_TRACE']='1' if a.prefill_regression_trace else '0'
     env['KIMI_SM80_PREFILL_AUDIT_SCOPE']=':'.join(map(str,a.prefill_audit_scope)) if a.prefill_audit_scope is not None else 'off'
     env['KIMI_SM80_PREFILL_WINDOW_PROFILE']=a.prefill_window_profile
-    env['KIMI_SM80_PP_LAYER_PROFILE']=json.dumps(dict(label=a.pp_layer_profile,phase=a.pp_profile_phase,every=a.pp_profile_every,limit=a.pp_profile_limit,low=a.pp_profile_context[0],high=a.pp_profile_context[1]),sort_keys=True) if a.pp_layer_profile else 'off'
+    env['KIMI_SM80_PP_LAYER_PROFILE']=json.dumps(dict(label=a.pp_layer_profile,phase=a.pp_profile_phase,every=a.pp_profile_every,limit=a.pp_profile_limit,low=a.pp_profile_context[0],high=a.pp_profile_context[1],components=a.pp_profile_components),sort_keys=True) if a.pp_layer_profile else 'off'
     env['KIMI_SM80_PREFILL_SCORE_BLOCK']=str(a.prefill_score_block)
     env['KIMI_SM80_PREFILL_FUSED_SCORE']='1' if a.prefill_fused_score else '0'
     env['KIMI_SM80_PREFILL_PAGED_KV']=a.prefill_paged_kv

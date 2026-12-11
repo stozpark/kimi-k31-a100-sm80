@@ -92,6 +92,8 @@ def command(a):
         raise ValueError("prefill codec/key reuse requires an explicit prefill sharding mode")
     if a.prefill_score_block and a.prefill_shard not in ("shadow-rows", "guarded-rows"):
         raise ValueError("streaming prefill selection requires strict row fallback mode")
+    if a.prefill_fused_score and (not a.prefill_score_block or a.prefill_key_reuse):
+        raise ValueError("fused prefill score requires score block and excludes paired key reuse")
     if a.tp_indexer_audit and (a.graph != "eager" or a.tp_indexer_shard not in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset")):
         raise ValueError("TP indexer audit requires eager execution and a guarded sharding mode")
     if a.mqa_direct_bf16 and (a.mqa_pair or a.tp_indexer_shard not in ("off", "rows-guarded")):
@@ -198,6 +200,8 @@ def parser():
                    help="experimental paired query key tile reuse in sharded prefill candidate")
     p.add_argument("--prefill-score-block", type=int, choices=[0,8192,16384,32768,65536,131072], default=0,
                    help="experimental bounded exact prefill selection; active for width >= 4 blocks")
+    p.add_argument("--prefill-fused-score", action="store_true",
+                   help="experimental score/threshold compaction, requires score block; no paired key reuse")
     p.add_argument("--tp-indexer-audit", action="store_true", help="eager-only shadow audit; return stock indices, not candidate")
     p.add_argument("--mqa-direct-bf16", action="store_true",
                    help="opt-in exact FP8 byte to BF16 decode, rank-local or guarded rows")
@@ -258,6 +262,7 @@ def main():
     env['KIMI_SM80_PREFILL_DIRECT_BF16']='1' if a.prefill_direct_bf16 else '0'
     env['KIMI_SM80_PREFILL_KEY_REUSE']='1' if a.prefill_key_reuse else '0'
     env['KIMI_SM80_PREFILL_SCORE_BLOCK']=str(a.prefill_score_block)
+    env['KIMI_SM80_PREFILL_FUSED_SCORE']='1' if a.prefill_fused_score else '0'
     env['KIMI_SM80_MQA_DIRECT_BF16']='1' if a.mqa_direct_bf16 else '0'
     if a.tp_indexer_shard != 'off' or a.mqa_direct_bf16 or a.prefill_shard != 'off':
         env['VLLM_ENABLE_STARTUP_PLAN']='0'

@@ -1214,3 +1214,127 @@ Python compileall on the three copied modules also passed. Full worker
 integration, actual GPU event behavior, production log coverage,
 partition memory/auxiliary constraints and performance remain untested
 here; real-model gate remains PENDING_REAL_MODEL.
+
+### C1 gather workspace capacity and graph memory diagnostics (2026-12-11)
+
+New independent, default-off options:
+`--c1-indexer-workspace` and `--memory-report`.
+Launcher and startup validation restrict these experiments to SM80 Kimi
+K3 93-layer C1 TP8 PP3/4, node-local TP, DP/PCP/DCP=1 and no EP.
+The launcher requires text-only, disables startup-plan reuse, and enables
+the existing graph-memory estimator for matched fresh profiling.
+The new settings are checked across stages/TP lanes.
+
+The pinned `get_max_prefill_buffer_size` originally returns
+max_model_len * (576*2//132) * sparse_mla_prefill_workspace_factor.
+In the pinned VllmConfig the default factor is 5 through 256K, and 2
+above 256K. KimiK3DSAIndexer saves that bound as max_total_seq_len,
+which the indexer fake/profile path uses to reserve simultaneous FP8
+key and FP32 scale views plus the unchanged radix scratch. Its runtime
+path already requests views for the largest actual chunk extent.
+The same original capacity helper is used by the indexer metadata builder.
+
+For C1 without context parallelism, a valid prefill has at most one
+request and at most max_model_len live key rows. Tightening the helper
+to max_model_len therefore leaves request grouping and query subchunk
+sizes unchanged: for every valid single-request sequence, its key
+extent fits either capacity, and the same dense logits budget governs
+the query slice size. The pinned scheduler bounds the sequence by
+max_model_len; the runner's prefill CPU upper bounds are exact per
+metadata builder comments. Dummy profiling bounds each request by
+max_model_len as well. Metadata planning rejects multiple prefills or
+an extent outside the new capacity; actual indexer execution rechecks
+chunk request count, local extent and PCP/DCP before requesting any
+gather views. The cap applies to the initial reservation, not to the
+attention/search context. Unexpected metadata fails closed rather
+than trying to grow a locked or captured workspace.
+
+At 1,048,576 context, default factor 2 and 128-byte FP8 key plus 4-byte
+scale, the logical gather view request falls from 2112 MiB to 132 MiB
+per affected GPU/lane (1980 MiB reduction). At 256K default factor 5,
+it falls from 1320 MiB to 33 MiB. These are the gather payloads,
+excluding alignment and unchanged radix scratch. The actual shared
+WorkspaceManager arena is the maximum of overlapping requests, not
+their sum; a larger MoE or other workspace can entirely mask this
+reduction. Do not multiply by the number of layers or infer a 1980
+MiB increase in KV capacity. The option does not touch FP32 logits
+budget, owner packets, certificate, stock repair reserve, KDA state,
+quantization, K, arithmetic, capture sizes, graph pools, or separate
+target/draft workspace lanes. Do not shrink a graph-referenced
+allocation after capture. No runtime allocator trimming is added.
+
+Memory reporting logs separate before_profile, after_profile,
+before_capture, after_capture and graph_accounting JSON records for
+every worker, including shared scratch arena bytes per slot, allocator
+allocated/reserved/peak counts, global free memory, graph estimate
+and actual capture cost, requested and available KV budgets. The
+peak counters have existing vLLM reset scopes; they are snapshots,
+not a single global runtime peak. Persistent resources and aliases
+are not enumerated. This is diagnostic-only.
+
+Source audit: determine_available_memory sets peak_activation_memory
+to transient_peak_headroom + cudagraph_memory_estimate, then subtracts
+the estimate once in the initial KV allocation calculation (correct).
+The later suggested/cache-plan value adds peak_activation_memory
+and actual cuda_graph_memory_bytes, effectively charging estimate
+and actual. The diagnostic graph_accounting computes a conservative
+alternative using max(estimate,actual) plus the original 150 MiB
+margin, and reports the duplicate charge. It does NOT replace the
+existing suggestion, allocate more KV, change startup plans, or
+reduce the actual graph footprint. Never use it as proof of fit:
+graph estimation, actual capture and runtime peaks can differ.
+The existing C1 decode launcher already limits request capture sizes
+to [1]. Target/draft lane consolidation and graph pool reuse are
+intentionally not attempted before actual lifetime evidence.
+
+CPU tests: 12/12 passed on PyTorch 2.10.0+cpu. Tests exercise actual
+helper functions, the three pure planner functions extracted from
+the indexer source (local copied excerpts, not the entire vLLM
+runtime), 600 randomized valid single-request chunk-plan comparisons,
+boundary shapes, invalid metadata/config, graph accounting, and
+synthetic complete/incomplete per-rank memory reports. Exact executed
+helper/test/comparison Git blobs:
+- sm80_memory.py df9c18b698b576e720d1450e2352335bbab4a4d5
+- tests/test_sm80_memory.py 90ac2f9eaa97aecc0dd528bfefba855498f88b5b
+- scripts/sm80_memory_compare.py 9e95b939b9079f395633a6732d1c5f2fe967da3c
+- tests/test_sm80_memory_compare.py b239dc5c433456b0cb70c56644d68782863f6a6e
+
+```sh
+PYTHONPATH=overlay python -m unittest discover -s tests -p 'test_sm80_memory*.py' -v
+```
+
+Real-model qualification: first keep the identical known-working
+checkpoint/image, topology, context, batch-token budget, graph mode,
+speculation, memory utilization, prefix cache and optimization options
+across nodes. Add only `--memory-report` in the baseline and
+`--memory-report --c1-indexer-workspace` in the candidate. Use
+automatic KV profiling (no manual KV size, no cached plan).
+Retain a separate original stable run if it used different profiling
+settings. Run both eager and decode graph configurations separately.
+Collect all 24 or 32 workers' logs for each single startup:
+
+```sh
+python scripts/sm80_memory_compare.py --stages 3 \
+  --baseline logs/base-node*.log --candidate logs/tight-node*.log \
+  --out memory_comparison.json
+```
+
+The tool rejects missing ranks, mixed settings, conflicting duplicate
+phase records and workspace lane count changes. It reports per-rank
+scratch reduction, available KV budget gain, initial free memory
+difference, estimated/actual graph memory and whether capture logs
+are complete. The minimum rank budget is a diagnostic, not a token
+capacity prediction, because the PP stages have different KV layer
+counts/layouts. Same checkpoint/flags, device placement and stable
+memory conditions must be confirmed by the operator. A run can have
+valid before/after-profile logs and fail later; incomplete capture
+logs are explicitly marked and never treated as a deployment pass.
+
+Verify actual 1M startup, resulting context/token capacity, cold
+prefill through the full context (leave generation room), repeated
+requests and prefix hits, stock A/A and stock/tight exact greedy
+tokens/logits/cache states, stable decode graph replay and no locked
+workspace growth or OOM. Compare unprofiled TTFT and tok/s as a
+separate experiment. Keep the option off on any mismatch, memory
+regression or unsupported metadata. GPU runtime integration,
+actual memory savings and full-model gates are not yet executed.

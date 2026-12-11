@@ -779,6 +779,10 @@ def sparse_attn_indexer(
                 owned_rows = 1 if shard_mode == "rows-compact" else max_decode_tokens
                 extra_bound = 4 * owned_rows * max_model_len + (
                     256 * 1024 if shard_mode == "rows-guarded" else 128 * 1024)
+            if os.environ.get("KIMI_SM80_TP_INDEXER_AUDIT", "0") == "1":
+                # Shadow holds the full stock matrix alongside candidate buffers.
+                # Conservative temporary allowance for selection oracle and comparisons.
+                extra_bound += 16 * max_decode_tokens * max_model_len + 8 * 1024 * 1024
             max_logits_bytes = max(max_logits_bytes, extra_bound)
         _ = torch.empty(
             max_logits_bytes, dtype=torch.uint8, device=hidden_states.device
@@ -1292,6 +1296,7 @@ def sparse_attn_indexer(
                 decode_metadata.indices,
                 topk_indices_buffer[:num_padded_tokens, :topk_tokens],
                 topk_backend, attn_metadata_narrowed.max_seq_len, get_tp_group(),
+                audit_layer=k_cache_prefix,
             ):
                 return topk_indices_buffer
         if current_platform.is_xpu():

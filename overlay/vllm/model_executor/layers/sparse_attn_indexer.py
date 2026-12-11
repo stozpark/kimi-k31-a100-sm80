@@ -1128,6 +1128,15 @@ def sparse_attn_indexer(
                             )
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
                         prefill_shard = os.environ.get("KIMI_SM80_PREFILL_SHARD", "off")
+                        profile_mode = os.environ.get("KIMI_SM80_PREFILL_WINDOW_PROFILE", "off")
+                        profile_active = (profile_mode != "off" and not has_decode
+                                          and current_platform.is_device_capability(80)
+                                          and logits_dtype == torch.float32
+                                          and forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE)
+                        outcome = (dict(route="stock", reason="mode_off" if prefill_shard == "off"
+                                        else "outer_gate") if profile_active else None)
+                        if profile_active:
+                            from vllm.v1.attention.ops.sm80_prefill_telemetry import record_window
                         if (prefill_shard != "off" and not has_decode
                                 and not use_pcp and prefill_dcp_world_size == 1
                                 and dcp_world_size == 1 and indices is None
@@ -1137,6 +1146,7 @@ def sparse_attn_indexer(
                                 and current_platform.is_device_capability(80)):
                             from vllm.distributed import get_tp_group
                             from vllm.v1.attention.ops.sm80_prefill_shard import run_window
+                            from vllm.v1.attention.ops.sm80_prefill_telemetry import parse_scope
                             if run_window(
                                 prefill_shard, q_slice_cast[rows],
                                 (k_quant_cast, k_scale_cast), prefill_weights[tokens],
@@ -1148,10 +1158,18 @@ def sparse_attn_indexer(
                                 score_block=int(os.environ.get("KIMI_SM80_PREFILL_SCORE_BLOCK", "0")),
                                 fused_score=os.environ.get("KIMI_SM80_PREFILL_FUSED_SCORE", "0") == "1",
                                 long_context_only=os.environ.get("KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY", "0") == "1",
+                                audit_scope=parse_scope(os.environ.get("KIMI_SM80_PREFILL_AUDIT_SCOPE", "off")),
+                                window_stats=outcome,
                             ):
+                                if profile_active:
+                                    record_window(k_cache_prefix, rows.stop-rows.start, chunk.max_seqlen_k,
+                                                  cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
                                 # DCP=1: no later consumer of these logits.
                                 logits = q_slice.new_empty((0, 0), dtype=torch.float32)
                                 continue
+                        if profile_active:
+                            record_window(k_cache_prefix, rows.stop-rows.start, chunk.max_seqlen_k,
+                                          cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
                         logits = fp8_mqa_logits_triton(
                             q_slice_cast[rows],
                             (k_quant_cast, k_scale_cast),

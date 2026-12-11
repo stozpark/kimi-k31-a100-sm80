@@ -1113,6 +1113,7 @@ def sparse_attn_indexer(
                         del logits
                     rows = slice(sub, min(sub + dense_rows, q_slice.shape[0]))
                     tokens = slice(row_start + rows.start, row_start + rows.stop)
+                    trace_prefill = False
                     if current_platform.is_xpu():
                         if q_scale_slice is not None:
                             raise RuntimeError(
@@ -1251,13 +1252,15 @@ def sparse_attn_indexer(
                             mask_out_of_range=True,
                         )
                     else:
-                        get_indexer_topk(topk_backend).forward_prefill(
-                            logits,
-                            row_starts,
-                            row_ends,
-                            topk_indices[rows],
-                            topk_tokens,
-                        )
+                        with (torch.cuda.nvtx.range("SM80_PREFILL/stock_topk")
+                              if trace_prefill else nullcontext()):
+                            get_indexer_topk(topk_backend).forward_prefill(
+                                logits,
+                                row_starts,
+                                row_ends,
+                                topk_indices[rows],
+                                topk_tokens,
+                            )
 
             if deinterleave_idx is None:
                 # Under the PCP path the top-k already ran over the whole

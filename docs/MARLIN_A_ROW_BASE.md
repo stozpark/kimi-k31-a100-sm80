@@ -44,8 +44,14 @@ pipeline lengths, 1,620 modeled active slices, 1,760,256 comparisons
 of exact addresses/predicates, including partial slices, metadata
 changes, M8 padding and synthetic signed-64-bit row offsets.
 Test blob c83a6337914a6a03ea1b6e27992a4005043b20b3. This executes
-a model of the formulas, not the compiled CUDA kernel. The expanded
-generator and launcher tests are added but not yet executed. No direct
+a model of the formulas, not the compiled CUDA kernel. Actual source-matched
+generator regression suite: 3/3 unittest groups passed, including
+7,168 modeled metadata cases, 1,512 modeled DP/Split-K schedules,
+12 independent extra instantiations (three per candidate), identical
+stock selectors and unchanged dense output. Local files matched
+committed blobs af23f8e8b71770dcb7d29a351f39bab316756a13 (generator)
+and 857ce9acb6df7d8ef33532d5656d8bce0bc104db (test).
+Full launcher tests are not yet executed. No direct
 clone (DNS failure), CUDA compiler or GPU/model access. Do not infer
 actual latency, resource usage or official-runtime parity.
 

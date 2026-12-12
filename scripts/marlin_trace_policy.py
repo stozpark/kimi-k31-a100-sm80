@@ -22,7 +22,7 @@ def validate(a, tp, pp):
         and a.fusion_plan is None and not a.dsa_prep_overlap
         and not a.latent_ar_norm and a.kda_state_cache == "stock"
         and not a.marlin_meta_warp and not a.marlin_scale_reuse
-        and not a.marlin_tail_load
+        and not a.marlin_tail_load and not a.marlin_a_row_base
         and a.markov_block == 2048 and a.draft_mode == "probabilistic-block"
         and not a.draft_local_greedy
     ):

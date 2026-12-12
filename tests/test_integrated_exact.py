@@ -23,6 +23,7 @@ NEW_ENV = {
     "KIMI_SM80_PREFILL_COMPACT_CERTIFICATE": "0",
     "KIMI_SM80_MARLIN_SCALE_REUSE": "off",
     "KIMI_SM80_MARLIN_TAIL_LOAD": "off",
+    "KIMI_SM80_MARLIN_A_ROW_BASE": "off",
     "KIMI_SM80_MARLIN_TRACE": "0",
     "KIMI_SM80_MARLIN_FUSED_PREP": "0",
     "KIMI_SM80_KDA_STATE_CACHE": "stock",
@@ -39,6 +40,7 @@ DECODE = [
     ["--marlin-meta-warp"],
     ["--marlin-scale-reuse"],
     ["--marlin-tail-load"],
+    ["--marlin-a-row-base"],
     ["--kda-stock-state-cache", "stream-store"],
     ["--kda-stock-vtile", "8"],
 ]
@@ -87,7 +89,8 @@ class Integration(unittest.TestCase):
         self.assertEqual(a.kda_stock_state_cache, "stock")
         self.assertEqual(a.kda_stock_vtile, "stock")
         self.assertFalse(a.dsa_prep_overlap or a.marlin_fused_prep or a.latent_ar_norm)
-        self.assertFalse(a.marlin_meta_warp or a.marlin_scale_reuse or a.marlin_tail_load)
+        self.assertFalse(a.marlin_meta_warp or a.marlin_scale_reuse or a.marlin_tail_load
+                         or a.marlin_a_row_base)
         self.assertEqual(a.prefill_shard, "off")
         self.assertFalse(a.prefill_compact_certificate)
         self.assertEqual(a.prefill_local_pair, "off")

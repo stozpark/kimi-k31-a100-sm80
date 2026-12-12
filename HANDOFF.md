@@ -166,3 +166,20 @@ ownership/write-order cases); exact helper/test blobs recorded in
 resource/bitwise gate, model and speed qualification pending.
 Run the existing KDA component harness with `--experiment vtile`,
 not the two-stage verify candidate. No promotion or deployment.
+
+
+## Marlin routed A row base candidate
+
+Base `be57f4a`. Default-off `--marlin-a-row-base` hoists only
+slice-invariant shared route lookup and signed int64 row-stride
+product in the three M8 BF16/MXFP4 geometries. Every active slice
+refreshes after metadata publication. Preserve even masked A
+addresses and all cp.async, synchronization, B/scales, MMA and
+Split-K operations. Same stock geometry/resource gate, independent
+require-mode W13/W2 tests. Template restoration passed. Actual
+local CPU model 2/2 unittest groups passed: 257 pipeline lengths,
+1,620 slices, 1,760,256 address/predicate checks. Test blob
+c83a6337914a6a03ea1b6e27992a4005043b20b3. Re-executed prior exact
+KDA V-tile helper/test (both SHA-matched), 2/2 passed. Full generator,
+launcher, CUDA, resource/bitwise and real-model speed gates pending.
+See docs/MARLIN_A_ROW_BASE.md. No performance claim or deployment.

@@ -40,7 +40,8 @@ class TraceTests(unittest.TestCase):
                     ("--moe-mma",), ("--fused-kda-verify",),
                     ("--prefill-local-pair", "active"), ("--memory-report",),
                     ("--pp-layer-profile", "x"), ("--marlin-route-align",),
-                    ("--mqa-pair",), ("--dsa-prep-overlap",)):
+                    ("--mqa-pair",), ("--dsa-prep-overlap",),
+                    ("--marlin-a-row-base",)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 launch.command(self.args(*flags, *bad))
         with self.assertRaises(ValueError):

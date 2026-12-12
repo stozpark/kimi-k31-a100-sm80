@@ -127,7 +127,8 @@ class Contract(unittest.TestCase):
                 expected=[x.replace(">( MARLIN_KERNEL_PARAMS );",
                                     suffix+">( MARLIN_KERNEL_PARAMS );")
                           for x in eligible
-                          for suffix in (", true", ", false, true", ", false, false, true")]
+                          for suffix in (", true", ", false, true", ", false, false, true",
+                                         ", false, false, false, true")]
                 extra=[x for x in actual if x not in stock]
                 self.assertCountEqual(extra,expected)
                 self.assertEqual([x for x in actual if x not in extra],stock)
@@ -136,7 +137,7 @@ class Contract(unittest.TestCase):
                 else:
                     self.assertEqual(len(eligible),3)
                 count+=len(extra)
-            self.assertEqual(count,9)
+            self.assertEqual(count,12)
 
 
 if __name__=="__main__":

@@ -223,7 +223,8 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
           const bool is_zp_float,  // is zero point of float16 type?
           const bool warp_route_meta,
           const bool reuse_expanded_scale,
-          const bool skip_tail_reg_load
+          const bool skip_tail_reg_load,
+          const bool cache_a_row_base
           >
 __global__ void Marlin(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -703,6 +704,19 @@ __global__ void Marlin(
                   group_blocks < thread_k_blocks && b_thread_vecs == 1);
   }
 
+
+  // One routed A-row base per thread suffices for the three M8 geometries.
+  // Any subsequent A-write iteration addresses row >=8 and is predicated off.
+  if constexpr (cache_a_row_base) {
+    static_assert(!warp_route_meta && !reuse_expanded_scale && !skip_tail_reg_load);
+    static_assert(m_block_size_8 && thread_m_blocks == 1);
+    static_assert(a_type == vllm::kBFloat16 && c_type == vllm::kBFloat16 &&
+                  b_type == vllm::kFE2M1f && s_type == vllm::kFE8M0fnu);
+    static_assert(!has_zp && !is_zp_float && stages == 4 &&
+                  group_blocks == 2 && threads / a_gl_rd_delta_o >= 8 &&
+                  a_sh_wr_iters <= 2);
+  }
+
   // Scale sizes/strides
   int s_gl_stride = prob_n / (is_8bit_scale ? 16 : 8);
   constexpr int s_sh_stride = 16 * thread_n_blocks / (is_8bit_scale ? 16 : 8);
@@ -890,6 +904,9 @@ __global__ void Marlin(
       reinterpret_cast<float*>(frag_c)[i] = 0;
   };
 
+  // Refreshed after init_slice() has finished publishing route metadata.
+  int64_t a_cached_row_base = 0;
+
   // Asynchronously fetch the next A, B and s tile from global to the next
   // shared memory pipeline location.
   auto fetch_to_shared = [&](int pipe, int a_off, bool pred = true) {
@@ -897,14 +914,23 @@ __global__ void Marlin(
       int4* sh_a_stage = sh_a + moe_block_size * a_sh_stride * pipe;
   #pragma unroll
       for (int i = 0; i < a_sh_wr_iters; i++) {
-        int row = a_gl_rd_delta_i / a_gl_stride * i + a_gl_rd_row;
-        int64_t sorted_row = 0;
-        if (!m_block_size_8 || row < 8)
-          sorted_row = sh_rd_block_sorted_ids[row];
-        int64_t true_idx =
-            sorted_row * a_gl_stride + a_gl_rd_col + a_gl_rd_delta_o * a_off;
-        cp_async4_pred(&sh_a_stage[a_sh_wr_trans[i]], &A[true_idx],
-                       row < block_num_valid_tokens);
+        if constexpr (cache_a_row_base) {
+          int row = (threads / a_gl_rd_delta_o) * i + a_gl_rd_row;
+          int64_t true_idx =
+              (i == 0 ? a_cached_row_base : int64_t{0}) +
+              a_gl_rd_col + a_gl_rd_delta_o * a_off;
+          cp_async4_pred(&sh_a_stage[a_sh_wr_trans[i]], &A[true_idx],
+                         row < block_num_valid_tokens);
+        } else {
+          int row = a_gl_rd_delta_i / a_gl_stride * i + a_gl_rd_row;
+          int64_t sorted_row = 0;
+          if (!m_block_size_8 || row < 8)
+            sorted_row = sh_rd_block_sorted_ids[row];
+          int64_t true_idx =
+              sorted_row * a_gl_stride + a_gl_rd_col + a_gl_rd_delta_o * a_off;
+          cp_async4_pred(&sh_a_stage[a_sh_wr_trans[i]], &A[true_idx],
+                         row < block_num_valid_tokens);
+        }
       }
 
       int4* sh_b_stage = sh_b + b_sh_stage * pipe;
@@ -1592,6 +1618,15 @@ __global__ void Marlin(
 
   // Start global fetch and register load pipelines.
   auto start_pipes = [&]() {
+
+    // Route IDs are invariant within the slice (including all pipeline
+    // wraps). Refresh even on same-route/new-column and partial Split-K
+    // slices; never carry the address across a metadata update.
+    if constexpr (cache_a_row_base) {
+      a_cached_row_base = a_gl_rd_row < 8
+          ? int64_t(sh_rd_block_sorted_ids[a_gl_rd_row]) * a_gl_stride
+          : int64_t{0};
+    }
 
   #pragma unroll
     for (int i = 0; i < stages - 1; i++) {

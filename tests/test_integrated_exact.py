@@ -26,6 +26,7 @@ NEW_ENV = {
     "KIMI_SM80_MARLIN_TRACE": "0",
     "KIMI_SM80_MARLIN_FUSED_PREP": "0",
     "KIMI_SM80_KDA_STATE_CACHE": "stock",
+    "KIMI_SM80_KDA_STOCK_STATE_CACHE": "stock",
     "KIMI_SM80_DSA_PREP_OVERLAP": "0",
     "KIMI_SM80_LATENT_AR_NORM": "0",
 }
@@ -37,6 +38,7 @@ DECODE = [
     ["--marlin-meta-warp"],
     ["--marlin-scale-reuse"],
     ["--marlin-tail-load"],
+    ["--kda-stock-state-cache", "stream-store"],
 ]
 
 
@@ -80,6 +82,7 @@ class Integration(unittest.TestCase):
     def test_new_decode_opts_default_off(self):
         a = launch.parser().parse_args(self.argv())
         self.assertEqual(a.kda_state_cache, "stock")
+        self.assertEqual(a.kda_stock_state_cache, "stock")
         self.assertFalse(a.dsa_prep_overlap or a.marlin_fused_prep or a.latent_ar_norm)
         self.assertFalse(a.marlin_meta_warp or a.marlin_scale_reuse or a.marlin_tail_load)
         self.assertEqual(a.prefill_shard, "off")
@@ -119,6 +122,16 @@ class Integration(unittest.TestCase):
         for flags in DECODE:
             with self.subTest(flags=flags):
                 launch.command(launch.parser().parse_args(self.argv()+flags))
+
+    def test_stock_kda_cache_policy(self):
+        for mode in ("stream-store", "stream-rw"):
+            flags = ["--kda-stock-state-cache", mode]
+            launch.command(launch.parser().parse_args(self.argv()+flags))
+            for other in (["--fused-kda-verify"], ["--graph", "eager"],
+                          ["--mla-splits", "4"], ["--seqs", "2"],
+                          ["--spec", "7"], ["--layout", "4n-tp16-pp2"]):
+                with self.subTest(mode=mode, other=other), self.assertRaises(ValueError):
+                    launch.command(launch.parser().parse_args(self.argv()+flags+other))
 
     def test_compact_certificate_policy(self):
         flags = ["--prefill-shard", "guarded-rows", "--prefill-compact-certificate"]

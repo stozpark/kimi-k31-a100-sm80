@@ -14,6 +14,7 @@ def validate(a):
         a.marlin_meta_warp,
         a.marlin_scale_reuse,
         a.marlin_tail_load,
+        a.kda_stock_state_cache != "stock",
     )
     if not any(decode):
         return
@@ -44,6 +45,6 @@ def validate(a):
         raise ValueError("integrated decode qualification requires matched "
                          "C1 Spec4 Marlin-QDQ control and stock tuning")
     if a.fused_kda_verify != decode[0]:
-        raise ValueError("fused KDA verify is required only for the state-cache ablation")
+        raise ValueError("fused KDA verify is required only for the two-stage state-cache ablation")
     if a.marlin_route_align != decode[2]:
         raise ValueError("active-route align is required only for the Marlin-prep ablation")

@@ -7,12 +7,21 @@
 # Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
 # ruff: noqa: E501
 
+import os
+
 import torch
 
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.op import exp, log
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, next_power_of_2
+from vllm.models.kimi_k3.nvidia.ops.third_party.kda.sm80_stock_cache import (
+    eligible as stock_cache_eligible,
+    resolve as resolve_stock_cache,
+)
+
+logger = init_logger(__name__)
 
 
 @triton.heuristics(
@@ -175,6 +184,8 @@ def fused_recurrent_kda_fwd_kernel(
     USE_LOWER_BOUND: tl.constexpr,
     num_stages: tl.constexpr,
     launch_pdl: tl.constexpr,
+    STATE_LOAD: tl.constexpr = "",
+    STATE_STORE: tl.constexpr = "",
 ):
     """Recurrent KDA forward; an invalid state index zeroes the output."""
     if launch_pdl:
@@ -225,7 +236,8 @@ def fused_recurrent_kda_fwd_kernel(
         + o_v[:, None] * K
         + o_k[None, :]
     )
-    b_state = tl.load(p_state, mask=m_state, other=0.0).to(tl.float32)
+    b_state = tl.load(p_state, mask=m_state, other=0.0,
+                      cache_modifier=STATE_LOAD).to(tl.float32)
 
     p_q = q + bos * stride_qkv_token + i_h * K + o_k
     p_k = k + bos * stride_qkv_token + i_h * K + o_k
@@ -303,6 +315,7 @@ def fused_recurrent_kda_fwd_kernel(
                 p_final_state,
                 b_state.to(p_final_state.dtype.element_ty),
                 mask=m_state,
+                cache_modifier=STATE_STORE,
             )
 
         p_q += stride_qkv_token
@@ -348,6 +361,8 @@ def fused_recurrent_kda_fwd(
     use_gate_in_kernel: bool = False,
     use_beta_sigmoid_in_kernel: bool = False,
     out: torch.Tensor | None = None,
+    *,
+    state_cache_mode: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch recurrent KDA with dense inner dimensions and row strides."""
     B, T, H, K = q.shape
@@ -400,6 +415,53 @@ def fused_recurrent_kda_fwd(
         num_warps = 1
     else:
         BV, num_warps, num_stages = 8, 1, 2
+    # Separate from the experimental two-stage fused KDA verification path.
+    # Preserve the stock gate/normalization math, launch geometry, and every
+    # speculative state slot. Only select compiler cache modifiers.
+    cache_kwargs = {}
+    mode = state_cache_mode
+    if mode is None:
+        mode = (os.environ.get("KIMI_SM80_KDA_STOCK_STATE_CACHE", "stock")
+                if num_accepted_tokens is not None else "stock")
+    if mode != "stock":
+        from vllm import envs
+
+        width = ssm_state_indices.shape[1] if ssm_state_indices.ndim == 2 else 1
+        metadata_ok = (
+            ssm_state_indices.ndim == 2 and ssm_state_indices.shape[0] >= N
+            and ssm_state_indices.dtype in (torch.int32, torch.int64)
+            and cu_seqlens.dtype in (torch.int32, torch.int64)
+            and num_accepted_tokens is not None and num_accepted_tokens.ndim == 1
+            and num_accepted_tokens.numel() >= N
+            and num_accepted_tokens.stride(0) == 1
+            and num_accepted_tokens.dtype in (torch.int32, torch.int64)
+        )
+        supported = stock_cache_eligible(
+            sm80=current_platform.is_cuda() and current_platform.is_device_capability(80),
+            batch_invariant=envs.VLLM_BATCH_INVARIANT,
+            fused_verify=os.environ.get("KIMI_SM80_FUSED_KDA_VERIFY") == "1",
+            fusion_plan=bool(os.environ.get("KIMI_SM80_FUSION_PLAN")),
+            n=N, t=T, width=width, h=H, k=K, v=V,
+            fp32_state=(initial_state.dtype == torch.float32
+                        and initial_state.stride(0) >= H * V * K),
+            bf16_qkvo=(q.dtype == k.dtype == v.dtype == out.dtype == torch.bfloat16),
+            gate_math=(use_gate_in_kernel and use_qk_l2norm_in_kernel
+                       and use_beta_sigmoid_in_kernel and lower_bound is not None
+                       and A_log is not None and dt_bias is not None
+                       and A_log.dtype == dt_bias.dtype == torch.float32
+                       and g.dtype in (torch.bfloat16, torch.float32)
+                       and beta.dtype in (torch.bfloat16, torch.float32)),
+            metadata_ok=metadata_ok,
+            same_device=all(x is not None and x.is_cuda and x.device == q.device
+                            for x in (q, k, v, g, beta, A_log, dt_bias, out,
+                                      initial_state, cu_seqlens, ssm_state_indices,
+                                      num_accepted_tokens)),
+        )
+        state_load, state_store = resolve_stock_cache(
+            mode, supported, explicit=state_cache_mode is not None)
+        if state_load or state_store:
+            cache_kwargs = dict(STATE_LOAD=state_load, STATE_STORE=state_store)
+            logger.info_once("SM80 stock recurrent KDA cache hints selected: %s", mode)
     grid = (cdiv(V, BV) * N * H,)
     fused_recurrent_kda_fwd_kernel[grid](
         q=q,
@@ -438,6 +500,7 @@ def fused_recurrent_kda_fwd(
         num_warps=num_warps,
         num_stages=num_stages,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        **cache_kwargs,
     )
     return out, initial_state
 

@@ -134,3 +134,19 @@ c8e50270427a62fc3e39d732b2240f291c4f4738.
 GPU, full launcher suite and real-model parity/speed pending;
 no fix for existing stock A/A ordering or known TTFT regression.
 See docs/PREFILL_COMPACT_CERTIFICATE.md.
+
+## Stock recurrent KDA FP32 state cache hints
+
+Base `42f1651`. Stock recurrence already keeps FP32 state resident
+in registers. Do not remove speculative slot writes: accepted
+prefix is unknown during verification. Independent default-off
+`--kda-stock-state-cache stream-store|stream-rw` targets stock
+recurrent kernel (NOT two-stage fused verify). Only cache modifiers
+change; full original kernel restored byte-for-byte after removing
+two constexpr args and modifiers; packed decode unchanged. CPU
+policy 3/3 tests passed (25 eligible and 18 ineligible shapes,
+mode/fallback checks). Helper blob fb2da0c738910327ff0eab2dd0b1780166f9a983,
+test blob 3429ddc4ac95c811c6adba57d4356012e944dbe8. Full integration,
+Triton/CUDA, graph replay, and real model measurements pending.
+See docs/KDA_STOCK_STATE_CACHE.md. No state slot, precision or
+arithmetic change, no logical state traffic reduction claimed.

@@ -107,3 +107,14 @@ shapes show larger modeled opportunity than long-K W13-like shapes.
 Pinned upstream E8M0 extreme-value conversion caveat recorded;
 native runtime/checkpoint parity is not established. See
 `docs/MARLIN_TAIL_LOAD.md`.
+
+## Direct E4M3FN codec audit
+
+Existing direct BF16 decode already fused into MQA, no duplicate
+optimization. Paged direct-mode SM80/E4M3FN guard tightened, arithmetic
+and all-off unchanged. Executed scalar AST CPU test: 254 finite codes
+exact, two NaN constructions checked, all 256 E8M0 scale codes modeled.
+2/2 unittest groups passed (test blob d02e3377d8c2103d9c888062ae6ff84009beb147).
+E8M0 code zero handling is existing intentional behavior, not changed.
+Added strict GPU direct-codec + prefill/paged score and replay test;
+CUDA and actual model unqualified. See docs/MQA_DIRECT_CODEC_AUDIT.md.

@@ -39,7 +39,7 @@
     {
       "path": "vllm/v1/attention/ops/mqa_logits_triton.py",
       "base_blob": null,
-      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob 689286442def9356ed15037a3872eb8f77de10ff; local bounded SM80 launch tuning; invalid physical pages masked to -inf; bounds-check logical request index and mask invalid rows; opt-in same-request paired query tile reuse, stock kernel preserved; optional caller-owned contiguous FP32 decode output, unchanged kernel; opt-in finite E4M3FN to BF16 exact integer codec"
+      "origin": "PR #68633 head 3470b0db1820f699960d1376223602739a0f4ac3 blob 689286442def9356ed15037a3872eb8f77de10ff; local bounded SM80 launch tuning; invalid physical pages masked to -inf; bounds-check logical request index and mask invalid rows; opt-in same-request paired query tile reuse, stock kernel preserved; optional caller-owned contiguous FP32 decode output, unchanged kernel; opt-in finite E4M3FN to BF16 exact integer codec; enforce same SM80 E4M3FN eligibility for paged direct codec as prefill"
     },
     {
       "path": "vllm/v1/attention/ops/triton_mla_sparse.py",

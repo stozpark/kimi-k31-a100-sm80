@@ -834,8 +834,10 @@ def fp8_paged_mqa_logits_triton(
     num_splits = _compute_mqa_splits(num_groups, num_tiles, q.device.index)
 
     kernel = _sm80_paged_mqa_pair_kernel if pair else _fp8_paged_mqa_logits_kernel
-    if direct_bf16 and (pair or not emulate_fp8):
-        raise ValueError("direct BF16 codec requires the unpaired software FP8 path")
+    if direct_bf16 and (pair or not emulate_fp8
+                        or not current_platform.is_device_capability(80)
+                        or q.dtype != torch.float8_e4m3fn):
+        raise ValueError("direct BF16 codec requires unpaired SM80 E4M3FN inputs")
     if context_start is not None:
         if (pair or not ctx_2d or context_start.dtype != torch.int32
                 or context_start.ndim != 0 or context_start.device != q.device):

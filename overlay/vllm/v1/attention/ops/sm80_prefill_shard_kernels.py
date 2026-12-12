@@ -131,3 +131,70 @@ def dynamic_certificate(scores, ends, ids):
     _finish_dynamic[(rows,)](partial,ends,bad,flags,tiles,k,
                             triton.next_power_of_2(tiles),num_warps=4)
     return flags
+
+
+@triton.jit(do_not_specialize=["width", "tiles"])
+def _scan_compact(Score, Ends, Pivot, Bad, Partial,
+                  width, tiles, K: tl.constexpr, BLOCK: tl.constexpr):
+    row, tile = tl.program_id(0), tl.program_id(1)
+    n = tl.minimum(tl.maximum(tl.load(Ends + row), 0), width)
+    bad = tl.load(Bad + row)
+    count = tl.full((), 0, tl.int32)
+    # A good threshold has min(n,K) unique, in-range, non-NaN ids.
+    # If n <= K they cover the entire row; if bad, finish already rejects.
+    if not bad and n > K and tile * BLOCK < n:
+        pivot = tl.load(Pivot.to(tl.pointer_type(tl.int32)) + row)
+        i = tile * BLOCK + tl.arange(0, BLOCK)
+        valid = i < n
+        bits = tl.load(Score.to(tl.pointer_type(tl.int32)) + row.to(tl.int64) * width + i,
+                       valid, other=0)
+        is_nan = _is_nan(bits)
+        ge = (valid & ~is_nan & ~_is_nan(pivot) &
+              (_order(bits) >= _order(pivot))).to(tl.int32)
+        # One reduction: each NaN contributes -(BLOCK+1), so any NaN
+        # makes this tile negative irrespective of all other contributions.
+        signed_count = tl.sum(tl.where(valid & is_nan, -(BLOCK + 1), ge).to(tl.int32), 0)
+        # For a bad tile, dominate the entire row's possible positive count.
+        count = tl.where(signed_count < 0, -(width + 1), signed_count).to(tl.int32)
+    tl.store(Partial + row.to(tl.int64) * tiles + tile, count)
+
+
+@triton.jit(do_not_specialize=["tiles"])
+def _finish_compact(Partial, Ends, Bad, Flags, tiles,
+                    K: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    i = tl.arange(0, BLOCK)
+    src = row.to(tl.int64) * tiles + i
+    # Widen before reducing: width < 2**30, tiles <= 2**18,
+    # so even all-NaN tiles fit signed int64. Any NaN makes total < 0.
+    total = tl.sum(tl.load(Partial + src, i < tiles, other=0).to(tl.int64), 0)
+    n = tl.load(Ends + row)
+    bad = tl.load(Bad + row)
+    tl.store(Flags + row, bad | ((n > K) & (total != K)))
+
+
+def compact_certificate(scores, ends, ids):
+    """Exact dynamic threshold with one signed statistic per score tile.
+
+    No change to threshold, ids, scores, ordering or fallback. Independent
+    prefill experiment; retains the original dynamic path as A/B control.
+    """
+    import torch
+    rows, width = scores.shape
+    k = ids.shape[1]
+    assert rows > 0 and 0 < width < 2**30
+    assert scores.dtype == torch.float32 and ids.dtype == ends.dtype == torch.int32
+    assert scores.is_contiguous() and ids.is_contiguous() and ends.is_contiguous()
+    assert ids.shape == (rows,2048) and ends.shape == (rows,)
+    assert scores.is_cuda and scores.device == ids.device == ends.device
+    block = 4096
+    tiles = triton.cdiv(width, block)
+    pivot = torch.empty(rows, dtype=torch.float32, device=scores.device)
+    bad = torch.empty(rows, dtype=torch.bool, device=scores.device)
+    partial = torch.empty((rows,tiles), dtype=torch.int32, device=scores.device)
+    flags = torch.empty_like(bad)
+    threshold_dynamic[(rows,)](scores, ends, ids, pivot, bad, width,k,num_warps=4)
+    _scan_compact[(rows,tiles)](scores,ends,pivot,bad,partial,width,tiles,k,block,num_warps=4)
+    _finish_compact[(rows,)](partial,ends,bad,flags,tiles,k,
+                            triton.next_power_of_2(tiles),num_warps=4)
+    return flags

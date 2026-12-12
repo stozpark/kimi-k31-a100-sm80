@@ -71,7 +71,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                *, layer_name="", direct_bf16=False, key_reuse=False,
                score_block=0, fused_score=False, long_context_only=False,
                audit_scope=None, window_stats=None,
-               dynamic_certificate=False, trace=False):
+               dynamic_certificate=False, compact_certificate=False, trace=False):
     """Return whether a supported window was handled.
 
     Each owner scores its rows against the complete gathered keys. Legacy
@@ -124,8 +124,10 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
         if not selected:
             status("stock", "audit_"+reason)
             return False
-    if dynamic_certificate and (mode not in ROW_MODES or score_block or fused_score):
-        raise ValueError("dynamic certificate requires dense row sharding")
+    if dynamic_certificate and compact_certificate:
+        raise ValueError("qualify dynamic and compact certificates separately")
+    if (dynamic_certificate or compact_certificate) and (mode not in ROW_MODES or score_block or fused_score):
+        raise ValueError("dynamic or compact certificate requires dense row sharding")
     if score_block not in (0, 8192, 16384, 32768, 65536, 131072):
         raise ValueError("unsupported prefill score block size")
     if score_block and mode not in ROW_MODES:
@@ -160,6 +162,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
         meta = (str(layer_name), rows, width, backend, ks.tolist(), ke.tolist(),
                 mode, bool(direct_bf16), bool(key_reuse), score_block, streaming, compact,
                 bool(long_context_only), bool(dynamic_certificate), bool(trace),
+                bool(compact_certificate),
                 tuple(q.shape), tuple(weights.shape), tuple(kv[0].shape),
                 tuple(kv[1].shape))
         metas = _gather_objects(meta, tp)
@@ -208,8 +211,13 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                               ks[first:last], ke[first:last], width, **codec)
             with span("owner_topk"):
                 selector.forward_prefill(local, None, ends[first:last], ids, k)
-            with span("certificate_dynamic" if dynamic_certificate else "certificate_static"):
-                if dynamic_certificate:
+            cert_span = ("certificate_compact" if compact_certificate else
+                         "certificate_dynamic" if dynamic_certificate else "certificate_static")
+            with span(cert_span):
+                if compact_certificate:
+                    from vllm.v1.attention.ops.sm80_prefill_shard_kernels import compact_certificate as check
+                    flags = check(local, ends[first:last], ids)
+                elif dynamic_certificate:
                     from vllm.v1.attention.ops.sm80_prefill_shard_kernels import dynamic_certificate as check
                     flags = check(local, ends[first:last], ids)
                 else:
@@ -332,6 +340,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    fallback_runs=len(runs), direct_bf16=direct_bf16,
                    key_reuse=key_reuse, long_context_only=long_context_only,
                    dynamic_certificate=dynamic_certificate,
+                   compact_certificate=compact_certificate,
                    reused_pairs=reused_pairs,
                    shared_live_keys=shared_live_keys,
                    score_block=score_block, streaming=streaming,

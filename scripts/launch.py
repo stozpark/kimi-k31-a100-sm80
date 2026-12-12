@@ -127,9 +127,12 @@ def command(a):
             or a.prefill_shard != "off" or a.prefill_paged_kv != "off"
             or (a.prefill_local_pair == "shadow" and a.graph != "eager")):
         raise ValueError("local pair requires isolated C1 TP8 PP3/4 text; shadow requires eager")
-    if a.prefill_dynamic_certificate and (a.prefill_shard not in ("shadow-rows", "guarded-rows")
+    if a.prefill_dynamic_certificate and a.prefill_compact_certificate:
+        raise ValueError("qualify dynamic and compact certificates separately")
+    if (a.prefill_dynamic_certificate or a.prefill_compact_certificate) and (
+            a.prefill_shard not in ("shadow-rows", "guarded-rows")
             or a.prefill_score_block or a.prefill_fused_score):
-        raise ValueError("dynamic certificate requires dense row sharding")
+        raise ValueError("dynamic or compact certificate requires dense row sharding")
     if a.prefill_regression_trace and (a.graph != "eager" or not a.nsys_output
             or tp != 8 or pp not in (3,4) or a.seqs != 1 or not a.text_only or a.ep
             or a.prefill_shard.startswith("shadow") or a.prefill_local_pair == "shadow"
@@ -302,6 +305,8 @@ def parser():
                    help="independent rank-local paired scorer with original native topk; width >=256K")
     p.add_argument("--prefill-dynamic-certificate", action="store_true",
                    help="experimental dense prefill certificate with runtime width/tile count")
+    p.add_argument("--prefill-compact-certificate", action="store_true",
+                   help="experimental exact dynamic certificate with one signed count per tile")
     p.add_argument("--prefill-regression-trace", action="store_true",
                    help="Nsight-only NVTX ranges for stock/guarded dense prefill; no extra sync")
     p.add_argument("--prefill-long-context-only", action="store_true",
@@ -393,6 +398,7 @@ def main():
     env['KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY']='1' if a.prefill_long_context_only else '0'
     env['KIMI_SM80_PREFILL_LOCAL_PAIR']=a.prefill_local_pair
     env['KIMI_SM80_PREFILL_DYNAMIC_CERTIFICATE']='1' if a.prefill_dynamic_certificate else '0'
+    env['KIMI_SM80_PREFILL_COMPACT_CERTIFICATE']='1' if a.prefill_compact_certificate else '0'
     env['KIMI_SM80_PREFILL_REGRESSION_TRACE']='1' if a.prefill_regression_trace else '0'
     env['KIMI_SM80_PREFILL_AUDIT_SCOPE']=':'.join(map(str,a.prefill_audit_scope)) if a.prefill_audit_scope is not None else 'off'
     env['KIMI_SM80_PREFILL_WINDOW_PROFILE']=a.prefill_window_profile

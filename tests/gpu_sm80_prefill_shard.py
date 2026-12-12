@@ -36,6 +36,7 @@ def check_certificate(device):
 
 def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct=False, reuse=False,
         score_block=0, fused_score=False, long_context_only=False, dynamic_certificate=False,
+        compact_certificate=False,
         local_pair=False):
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(2027)
@@ -69,7 +70,8 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
             handled = run_window(mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp,
                                  direct_bf16=direct,key_reuse=reuse,score_block=score_block,
                                  fused_score=fused_score,long_context_only=long_context_only,
-                                 dynamic_certificate=dynamic_certificate)
+                                 dynamic_certificate=dynamic_certificate,
+                                 compact_certificate=compact_certificate)
         assert handled == expected_dispatch, "shape-policy dispatch mismatch"
         if not handled:
             _, native = stock()
@@ -140,6 +142,7 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
                    score_block=score_block,streaming=bool(score_block),fused_score=fused_score,
                    long_context_only=long_context_only,policy_eligible=expected_dispatch,
                    dynamic_certificate=dynamic_certificate,
+                   compact_certificate=compact_certificate,
                    streaming_shard_ms=stream,fusion_speedup=stream/new if stream is not None else None,
                    stock_ms=base,dense_shard_ms=None if local_pair else dense,
                    guarded_ms=None if local_pair else new,local_pair_ms=new if local_pair else None,
@@ -165,13 +168,17 @@ def main():
     p.add_argument("--fused-score",action="store_true")
     p.add_argument("--long-context-only",action="store_true")
     p.add_argument("--dynamic-certificate",action="store_true")
+    p.add_argument("--compact-certificate",action="store_true")
     p.add_argument("--local-pair",action="store_true")
     a = p.parse_args()
     if a.local_pair and (not a.selective or not a.shadow or not a.key_reuse or a.direct_bf16
-                         or a.score_block or a.fused_score or a.long_context_only or a.dynamic_certificate):
+                         or a.score_block or a.fused_score or a.long_context_only or a.dynamic_certificate
+                         or a.compact_certificate):
         p.error("local pair requires isolated --shadow --selective --key-reuse")
-    if a.dynamic_certificate and (not a.selective or a.score_block or a.fused_score):
-        p.error("dynamic certificate requires dense --selective")
+    if a.dynamic_certificate and a.compact_certificate:
+        p.error("qualify dynamic and compact separately")
+    if (a.dynamic_certificate or a.compact_certificate) and (not a.selective or a.score_block or a.fused_score):
+        p.error("dynamic or compact certificate requires dense --selective")
     if a.long_context_only and (not a.selective or not a.key_reuse or a.direct_bf16
                                 or a.score_block or a.fused_score):
         p.error("long-context policy requires isolated --selective --key-reuse")
@@ -196,10 +203,10 @@ def main():
             check_certificate(device)
             for width in a.widths:
                 for rows in a.rows:
-                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate,local_pair=a.local_pair)
+                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate,compact_certificate=a.compact_certificate,local_pair=a.local_pair)
                     if a.ties:
                         run(tp,rows,width,a.repeats,a.shadow,ties=True,
-                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate,local_pair=a.local_pair)
+                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate,compact_certificate=a.compact_certificate,local_pair=a.local_pair)
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()

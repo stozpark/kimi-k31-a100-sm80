@@ -118,3 +118,19 @@ exact, two NaN constructions checked, all 256 E8M0 scale codes modeled.
 E8M0 code zero handling is existing intentional behavior, not changed.
 Added strict GPU direct-codec + prefill/paged score and replay test;
 CUDA and actual model unqualified. See docs/MQA_DIRECT_CODEC_AUDIT.md.
+
+## Compact dynamic prefill certificate
+
+Base `6118535`. Default-off `--prefill-compact-certificate`,
+independent of the dynamic reference. Reuse exact threshold.
+Eliminate the second selected-score gather by the validated
+cardinality/minimum invariant. Fuse ge/NaN count into one signed
+statistic per tile, with int64 final sum and proven bounds.
+Skip scan of bad and fully selected rows. Three launches remain.
+CPU extracted-body test 3/3 groups (3060 rows, including 1M;
+original dynamic and oracle match), exact new test blob
+cb463b2b452b95cc1f24d48576ccfd0ccb449ed7 and kernel snippet
+c8e50270427a62fc3e39d732b2240f291c4f4738.
+GPU, full launcher suite and real-model parity/speed pending;
+no fix for existing stock A/A ordering or known TTFT regression.
+See docs/PREFILL_COMPACT_CERTIFICATE.md.

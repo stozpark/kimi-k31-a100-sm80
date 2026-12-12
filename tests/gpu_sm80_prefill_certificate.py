@@ -11,7 +11,7 @@ import time
 import torch
 
 from vllm.v1.attention.ops.sm80_prefill_shard import certify
-from vllm.v1.attention.ops.sm80_prefill_shard_kernels import dynamic_certificate
+from vllm.v1.attention.ops.sm80_prefill_shard_kernels import dynamic_certificate, compact_certificate
 
 
 def fixture(width, device):
@@ -73,9 +73,9 @@ def main():
     assert torch.cuda.get_device_capability(device)==(8,0)
     torch.ones(1,device=device).add_(1)
     torch.cuda.synchronize()
-    functions=[("static",certify),("dynamic",dynamic_certificate)]
+    functions=[("static",certify),("dynamic",dynamic_certificate),("compact",compact_certificate)]
     if a.dynamic_first:
-        functions.reverse()
+        functions[0],functions[1]=functions[1],functions[0]
     totals={}
     for width in widths:
         *args,expected=fixture(width,device)

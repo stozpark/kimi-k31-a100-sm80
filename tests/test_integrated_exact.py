@@ -20,6 +20,7 @@ STABLE = "71e97577c2d822fe0a1f2a3aede91a4b8ac03f73"
 PREFILL = "c902dcab777a932481a6c070405a22ca5c680d0d"
 NEW_ENV = {
     "KIMI_SM80_MARLIN_META_WARP": "off",
+    "KIMI_SM80_PREFILL_COMPACT_CERTIFICATE": "0",
     "KIMI_SM80_MARLIN_SCALE_REUSE": "off",
     "KIMI_SM80_MARLIN_TAIL_LOAD": "off",
     "KIMI_SM80_MARLIN_TRACE": "0",
@@ -82,6 +83,7 @@ class Integration(unittest.TestCase):
         self.assertFalse(a.dsa_prep_overlap or a.marlin_fused_prep or a.latent_ar_norm)
         self.assertFalse(a.marlin_meta_warp or a.marlin_scale_reuse or a.marlin_tail_load)
         self.assertEqual(a.prefill_shard, "off")
+        self.assertFalse(a.prefill_compact_certificate)
         self.assertEqual(a.prefill_local_pair, "off")
         self.assertEqual(a.kda_prefill_plan, "off")
         self.assertEqual(a.pp_static, "off")
@@ -117,6 +119,19 @@ class Integration(unittest.TestCase):
         for flags in DECODE:
             with self.subTest(flags=flags):
                 launch.command(launch.parser().parse_args(self.argv()+flags))
+
+    def test_compact_certificate_policy(self):
+        flags = ["--prefill-shard", "guarded-rows", "--prefill-compact-certificate"]
+        launch.command(launch.parser().parse_args(self.argv()+flags))
+        for other in (["--prefill-dynamic-certificate"],
+                      ["--prefill-score-block", "8192"],
+                      ["--prefill-shard", "guarded"],
+                      ["--prefill-shard", "off"],
+                      ["--marlin-tail-load"]):
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                launch.command(launch.parser().parse_args(self.argv()+flags+other))
+        with self.assertRaises(ValueError):
+            launch.command(launch.parser().parse_args(self.argv()+["--prefill-compact-certificate"]))
 
     def test_mixed_candidates_rejected(self):
         for i, flags in enumerate(DECODE):

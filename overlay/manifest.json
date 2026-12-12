@@ -9,7 +9,7 @@
     {
       "path": "vllm/model_executor/layers/sparse_attn_indexer.py",
       "base_blob": "1fb164691e9c9f0e7f185c0566ac9884d77a7b34",
-      "origin": "PR #68633 exact hunks rebased onto pinned main; decode_width and CUDA/DCP guards; opt-in pure decode TP8 exact workload partition and profiling; direct-write/compact memory bounds"
+      "origin": "PR #68633 exact hunks rebased onto pinned main; decode_width and CUDA/DCP guards; opt-in pure decode TP8 exact workload partition and profiling; direct-write/compact memory bounds; independent exact compact prefill certificate candidate"
     },
     {
       "path": "vllm/platforms/cuda.py",
@@ -329,12 +329,12 @@
     {
       "path": "vllm/v1/attention/ops/sm80_prefill_shard.py",
       "base_blob": null,
-      "origin": "Local opt-in replicated-key prefill row sharding and batched exact cutoff guard; GPU qualification pending"
+      "origin": "Local opt-in replicated-key prefill row sharding and batched exact cutoff guard; GPU qualification pending; independent exact compact prefill certificate candidate"
     },
     {
       "path": "vllm/v1/attention/ops/sm80_prefill_shard_kernels.py",
       "base_blob": null,
-      "origin": "Local opt-in replicated-key prefill row sharding and batched exact cutoff guard; GPU qualification pending"
+      "origin": "Local opt-in replicated-key prefill row sharding and batched exact cutoff guard; GPU qualification pending; independent exact compact prefill certificate candidate"
     },
     {
       "path": "vllm/v1/attention/ops/sm80_prefill_key_reuse.py",

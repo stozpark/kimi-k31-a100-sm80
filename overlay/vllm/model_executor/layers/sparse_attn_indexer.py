@@ -1205,6 +1205,7 @@ def sparse_attn_indexer(
                                 audit_scope=parse_scope(os.environ.get("KIMI_SM80_PREFILL_AUDIT_SCOPE", "off")),
                                 window_stats=outcome,
                                 dynamic_certificate=os.environ.get("KIMI_SM80_PREFILL_DYNAMIC_CERTIFICATE", "0") == "1",
+                                compact_certificate=os.environ.get("KIMI_SM80_PREFILL_COMPACT_CERTIFICATE", "0") == "1",
                                 trace=os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0") == "1",
                             ):
                                 if profile_active:

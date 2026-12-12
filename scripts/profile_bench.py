@@ -12,6 +12,7 @@ import sys
 import urllib.request
 
 from c1_metrics import parse_metrics, position_profile
+from c1_evidence import load_trials, observed_lengths
 def counters(url):
     headers={}
     key=os.environ.get("VLLM_API_KEY") or os.environ.get("OPENAI_API_KEY")
@@ -49,8 +50,8 @@ def main():
     p.add_argument("--repeats",type=int,default=3)
     p.add_argument("--spec",action="store_true",help="require real speculative activity")
     a=p.parse_args()
-    if min(a.context,a.output,a.repeats)<1:
-        p.error("positive sizes required")
+    if min(a.context,a.repeats)<1 or a.output<2:
+        p.error("positive context/repeats and at least two output tokens required")
     if not re.fullmatch(r"[A-Za-z0-9_-]+",a.label):
         p.error("invalid label")
     out=Path(a.out);out.mkdir(parents=True,exist_ok=True)
@@ -67,16 +68,19 @@ def main():
        "--concurrency","1","--output",str(a.output),"--repeats",str(a.repeats)],
        check=True,env=env)
     after=counters(a.url)
-    from rank import rank
-    rows=[r for r in rank(out,a.context,a.output,a.repeats) if r["label"]==a.label]
-    if len(rows)!=1:
-        raise RuntimeError("incomplete C1 trials or unexpected output length")
+    trials=load_trials(out,a.label,a.context,a.output,a.repeats)
+    lengths=observed_lengths(trials)
+    row=dict(label=a.label,context=a.context,repeats=a.repeats,
+             median_decode_tps=1000/statistics.median(r["median_tpot_ms"] for r in trials),
+             p95_tpot_ms=statistics.median(r["p95_tpot_ms"] for r in trials),
+             median_ttft_ms=statistics.median(r["median_ttft_ms"] for r in trials),
+             p95_ttft_ms=statistics.median(r["p95_ttft_ms"] for r in trials),
+             **lengths)
     stats=difference(before,after)
     if a.spec and stats["missing_spec_counters"]:
         raise RuntimeError("missing required DSpark counters: "+repr(stats["missing_spec_counters"]))
     if a.spec and stats["acceptance_length"] is None:
         raise RuntimeError("DSpark requested but no real speculative drafts recorded")
-    row=rows[0]
     tps=row["median_decode_tps"]
     acc=stats["acceptance_length"]
     if acc is not None:
@@ -89,9 +93,12 @@ def main():
     row.update(stats,baseline_tpot_ms=109.36,
                relative_to_reported_baseline=tps*109.36/1000,
                meets_30_tps=tps>=30,meets_50_tps=tps>=50,meets_100_tps=tps>=100,
-               input_tokens=a.context,output_tokens=a.output,
-               warning="Dedicated C1 synthetic prompts only; not a quality certification or proof of speed on coding prompts.")
-    target.write_text(json.dumps(row,indent=2))
+               requested_input_tokens=a.context,
+               input_tokens=lengths["observed_input_tokens_min"] if lengths["observed_input_tokens_min"]==lengths["observed_input_tokens_max"] else None,
+               output_tokens=a.output,
+               warning="Dedicated C1 synthetic prompts only; input_lens can fall back to dataset counts if server usage is missing. Spec counter delta covers the whole bench invocation, not only timed requests. Not quality certification or proof of speed on coding prompts.")
+    with target.open("x") as f:
+        json.dump(row,f,indent=2,allow_nan=False)
     print(json.dumps(row,indent=2))
 if __name__=="__main__":
     main()

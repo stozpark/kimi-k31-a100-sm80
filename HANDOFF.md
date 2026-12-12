@@ -223,3 +223,22 @@ component gate (explicit geometry, 8/16 participants) and W13/W2
 bitwise/replay integration. CUDA, full launcher and model tests
 pending. Source-level shared bytes may already be optimized by nvcc;
 no throughput claim or deployment.
+
+
+## Evidence-first reset
+
+Base `e23587c`. Re-audited operator evidence and existing branches.
+Marlin-QDQ remains the only measured major decode gain; freeze additional
+unprofiled micro-kernel variants, do not revive failed MMA/static PP
+graph+pack/spec7 dual fusion. Paired scorer's reported 1.5-1.6x 1M
+component gain and guarded-rows real TTFT regression justify qualifying
+the already implemented rank-local pair first, not another sharding
+variant. No raw current-profile Nsight attribution available.
+New c1_evidence.py compares detailed C1 per-request observed lengths,
+TTFT/TPOT and exact matched prefill schedule component deltas. Repaired
+profile_bench summary (requested vs observed token counts, reject pooled
+output false passes). 7/7 source-matched CPU unittest groups passed,
+including mocked benchmark execution. Actual full planner, GPU, runtime
+and performance unqualified. See docs/EVIDENCE_FIRST.md for the measured
+ledger, prioritization, commands and stopping rules. No serving runtime
+or stable version modified.

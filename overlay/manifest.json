@@ -59,12 +59,12 @@
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/third_party/kda/fused_recurrent.py",
       "base_blob": "e65c95670d62cbd54457db6915eacb249a5594be",
-      "origin": "PR #50021 NVIDIA KDA/causal conv/state-copy bounds, relevant hunks rebased onto pinned main; 3 hunks; CUDA runtime untested; guard actual index width and state-slot upper bound in fallback; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable; independent default-off stock recurrent state cache modifiers, same arithmetic and slots"
+      "origin": "PR #50021 NVIDIA KDA/causal conv/state-copy bounds, relevant hunks rebased onto pinned main; 3 hunks; CUDA runtime untested; guard actual index width and state-slot upper bound in fallback; Dec 8 review: null/invalid-slot safety, graph padding, stable SiTU or matching regression as applicable; independent default-off stock recurrent state cache modifiers and V partition, unchanged recurrence body and slots"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/third_party/kda/sm80_stock_cache.py",
       "base_blob": null,
-      "origin": "Local CPU-tested SM80 stock recurrent cache-hint eligibility and explicit-mode policy"
+      "origin": "Local CPU-tested SM80 stock recurrent cache-hint and V-tile eligibility and explicit-mode policy"
     },
     {
       "path": "vllm/v1/worker/mamba_utils.py",

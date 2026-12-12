@@ -19,6 +19,7 @@ from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.models.kimi_k3.nvidia.ops.third_party.kda.sm80_stock_cache import (
     eligible as stock_cache_eligible,
     resolve as resolve_stock_cache,
+    resolve_vtile as resolve_stock_vtile,
 )
 
 logger = init_logger(__name__)
@@ -363,6 +364,7 @@ def fused_recurrent_kda_fwd(
     out: torch.Tensor | None = None,
     *,
     state_cache_mode: str | None = None,
+    stock_vtile: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch recurrent KDA with dense inner dimensions and row strides."""
     B, T, H, K = q.shape
@@ -416,14 +418,20 @@ def fused_recurrent_kda_fwd(
     else:
         BV, num_warps, num_stages = 8, 1, 2
     # Separate from the experimental two-stage fused KDA verification path.
-    # Preserve the stock gate/normalization math, launch geometry, and every
-    # speculative state slot. Only select compiler cache modifiers.
+    # Preserve the stock gate/normalization math and every speculative
+    # state slot. Cache hints and V partition are independent experiments.
     cache_kwargs = {}
     mode = state_cache_mode
     if mode is None:
         mode = (os.environ.get("KIMI_SM80_KDA_STOCK_STATE_CACHE", "stock")
                 if num_accepted_tokens is not None else "stock")
-    if mode != "stock":
+    tile_mode = stock_vtile
+    if tile_mode is None:
+        tile_mode = (os.environ.get("KIMI_SM80_KDA_STOCK_VTILE", "stock")
+                     if num_accepted_tokens is not None else "stock")
+    if mode != "stock" and tile_mode != "stock":
+        raise ValueError("qualify stock KDA cache hints and V-tile separately")
+    if mode != "stock" or tile_mode != "stock":
         from vllm import envs
 
         width = ssm_state_indices.shape[1] if ssm_state_indices.ndim == 2 else 1
@@ -462,6 +470,11 @@ def fused_recurrent_kda_fwd(
         if state_load or state_store:
             cache_kwargs = dict(STATE_LOAD=state_load, STATE_STORE=state_store)
             logger.info_once("SM80 stock recurrent KDA cache hints selected: %s", mode)
+        tile = resolve_stock_vtile(tile_mode, supported, heads=H, stock_bv=BV,
+                                   explicit=stock_vtile is not None)
+        if tile is not None:
+            BV = tile
+            logger.info_once("SM80 stock recurrent KDA V-tile selected: %s", tile_mode)
     grid = (cdiv(V, BV) * N * H,)
     fused_recurrent_kda_fwd_kernel[grid](
         q=q,

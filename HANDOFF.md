@@ -150,3 +150,19 @@ test blob 3429ddc4ac95c811c6adba57d4356012e944dbe8. Full integration,
 Triton/CUDA, graph replay, and real model measurements pending.
 See docs/KDA_STOCK_STATE_CACHE.md. No state slot, precision or
 arithmetic change, no logical state traffic reduction claimed.
+
+
+## Stock recurrent KDA V-tile candidate
+
+Base `f3af2f5d`. Stock BV4 C1 schedule was tuned on GB300.
+Independent default-off `--kda-stock-vtile 8|16` partitions the
+same FP32 V rows into fewer CTAs, reducing repeated per-CTA
+Q/K/gate work without editing the Triton recurrence body. Keep
+one warp, four stages, every state slot and stock cache modifiers.
+Screen to BV4 shapes and >=96 CTAs; no claim of occupancy or speed.
+CPU 2/2 test groups passed (108 dispatch and 1,176 symbolic
+ownership/write-order cases); exact helper/test blobs recorded in
+`docs/KDA_STOCK_VTILE.md`. Full launcher tests, CUDA compilation,
+resource/bitwise gate, model and speed qualification pending.
+Run the existing KDA component harness with `--experiment vtile`,
+not the two-stage verify candidate. No promotion or deployment.

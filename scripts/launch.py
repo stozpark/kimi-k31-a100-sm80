@@ -20,10 +20,10 @@ def command(a):
     exact_decode_policy.validate(a, tp, pp)
     latent_ar_policy.validate(a, tp, pp)
     integrated_exact_policy.validate(a)
-    if a.kda_stock_state_cache != "stock" and (tp != 8 or pp not in (3, 4)
+    if (a.kda_stock_state_cache != "stock" or a.kda_stock_vtile != "stock") and (tp != 8 or pp not in (3, 4)
             or not a.pack_dsa or not a.fused_markov or a.native_kda
             or a.mla_vector_reduce or a.mla_splits):
-        raise ValueError("stock KDA cache hints require matched TP8 PP3/4 Spec4 control")
+        raise ValueError("stock KDA experiments require matched TP8 PP3/4 Spec4 control")
     if (a.marlin_meta_warp or a.marlin_scale_reuse or a.marlin_tail_load) and (tp != 8 or pp not in (3, 4)
             or not a.pack_dsa or not a.fused_markov):
         raise ValueError("Marlin kernel candidates require matched TP8 PP3/4 Spec4 packed DSA and Markov control")
@@ -362,6 +362,8 @@ def parser():
                    help="opt-in FP32 state cache hints; independent A/B only")
     p.add_argument("--kda-stock-state-cache", choices=["stock","stream-store","stream-rw"], default="stock",
                    help="independent stock recurrent FP32 state cache hints; no fused verify")
+    p.add_argument("--kda-stock-vtile", choices=["stock","8","16"], default="stock",
+                   help="independent stock recurrent KDA V-row partition; no cache-hint change")
     p.add_argument("--dsa-prep-overlap", action="store_true",
                    help="opt-in fork/join before stock DSA top-k")
     p.add_argument("--kda-prefill-plan", choices=["off","metadata","metadata-store"], default="off",
@@ -459,7 +461,8 @@ def main():
     env['KIMI_SM80_KDA_PREP']=a.kda_prep
     exact_decode_policy.apply_env(a, env)
     env['KIMI_SM80_KDA_STOCK_STATE_CACHE']=a.kda_stock_state_cache
-    if a.kda_stock_state_cache != 'stock':
+    env['KIMI_SM80_KDA_STOCK_VTILE']=a.kda_stock_vtile
+    if a.kda_stock_state_cache != 'stock' or a.kda_stock_vtile != 'stock':
         env['VLLM_ENABLE_STARTUP_PLAN']='0'
         env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
     latent_ar_policy.apply_env(a, env)

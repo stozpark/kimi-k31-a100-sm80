@@ -27,6 +27,7 @@ NEW_ENV = {
     "KIMI_SM80_MARLIN_FUSED_PREP": "0",
     "KIMI_SM80_KDA_STATE_CACHE": "stock",
     "KIMI_SM80_KDA_STOCK_STATE_CACHE": "stock",
+    "KIMI_SM80_KDA_STOCK_VTILE": "stock",
     "KIMI_SM80_DSA_PREP_OVERLAP": "0",
     "KIMI_SM80_LATENT_AR_NORM": "0",
 }
@@ -39,6 +40,7 @@ DECODE = [
     ["--marlin-scale-reuse"],
     ["--marlin-tail-load"],
     ["--kda-stock-state-cache", "stream-store"],
+    ["--kda-stock-vtile", "8"],
 ]
 
 
@@ -83,6 +85,7 @@ class Integration(unittest.TestCase):
         a = launch.parser().parse_args(self.argv())
         self.assertEqual(a.kda_state_cache, "stock")
         self.assertEqual(a.kda_stock_state_cache, "stock")
+        self.assertEqual(a.kda_stock_vtile, "stock")
         self.assertFalse(a.dsa_prep_overlap or a.marlin_fused_prep or a.latent_ar_norm)
         self.assertFalse(a.marlin_meta_warp or a.marlin_scale_reuse or a.marlin_tail_load)
         self.assertEqual(a.prefill_shard, "off")
@@ -131,6 +134,18 @@ class Integration(unittest.TestCase):
                           ["--mla-splits", "4"], ["--seqs", "2"],
                           ["--spec", "7"], ["--layout", "4n-tp16-pp2"]):
                 with self.subTest(mode=mode, other=other), self.assertRaises(ValueError):
+                    launch.command(launch.parser().parse_args(self.argv()+flags+other))
+
+
+    def test_stock_kda_vtile_policy(self):
+        for tile in ("8", "16"):
+            flags = ["--kda-stock-vtile", tile]
+            launch.command(launch.parser().parse_args(self.argv()+flags))
+            for other in (["--kda-stock-state-cache", "stream-rw"],
+                          ["--fused-kda-verify"], ["--graph", "eager"],
+                          ["--mla-splits", "4"], ["--seqs", "2"],
+                          ["--spec", "7"], ["--layout", "4n-tp16-pp2"]):
+                with self.subTest(tile=tile, other=other), self.assertRaises(ValueError):
                     launch.command(launch.parser().parse_args(self.argv()+flags+other))
 
     def test_compact_certificate_policy(self):

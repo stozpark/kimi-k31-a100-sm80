@@ -15,6 +15,7 @@ def validate(a):
         a.marlin_scale_reuse,
         a.marlin_tail_load,
         a.kda_stock_state_cache != "stock",
+        a.kda_stock_vtile != "stock",
     )
     if not any(decode):
         return

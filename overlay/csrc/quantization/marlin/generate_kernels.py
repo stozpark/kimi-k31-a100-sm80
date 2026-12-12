@@ -217,10 +217,11 @@ def generate_new_kernels():
                             ", true>( MARLIN_KERNEL_PARAMS );",
                         )
                     )
-                    # Independent scale, tail-load and A-row candidates.
+                    # Independent scale, tail-load, A-row and FP4 codec candidates.
                     # No combined instantiation or stock selector change.
                     for suffix in (", false, true", ", false, false, true",
-                                   ", false, false, false, true"):
+                                   ", false, false, false, true",
+                                   ", false, false, false, false, true"):
                         all_template_str_list.append(
                             template_str.replace(
                                 ">( MARLIN_KERNEL_PARAMS );",

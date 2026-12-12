@@ -20,7 +20,8 @@ BF = torch.bfloat16
 MODES = {"meta-warp": "KIMI_SM80_MARLIN_META_WARP",
          "scale-reuse": "KIMI_SM80_MARLIN_SCALE_REUSE",
          "tail-load": "KIMI_SM80_MARLIN_TAIL_LOAD",
-         "a-row-base": "KIMI_SM80_MARLIN_A_ROW_BASE"}
+         "a-row-base": "KIMI_SM80_MARLIN_A_ROW_BASE",
+         "fp4-codec": "KIMI_SM80_MARLIN_FP4_CODEC"}
 
 
 def case(k, n, e, m, candidate):

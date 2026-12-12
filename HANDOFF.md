@@ -184,3 +184,21 @@ KDA V-tile helper/test (both SHA-matched), 2/2 passed. Actual source-matched gen
 12 extra instantiations and unchanged stock selectors/dense output.
 Full launcher, CUDA, resource/bitwise and real-model speed gates pending.
 See docs/MARLIN_A_ROW_BASE.md. No performance claim or deployment.
+
+
+## SM80 direct FP4 BF16 codec
+
+Base `ee5ab93`. Default-off `--marlin-fp4-codec` uses
+integer byte permutes to reproduce stock E2M1 dequant(false)
+BF16 lane bits, eliminating only its exponent-bias multiplications.
+Keep separate grouped scale multiply, MMA, FP32 state/accumulation
+and all reduction/pipeline synchronization. Source reconstruction
+passed. Actual C++ host model 2/2 tests passed: 165,536 packed words,
+1,324,288 BF16 values and 512 symbolic pipeline lengths. Header/test
+Git blobs match executed files, recorded in docs/MARLIN_FP4_CODEC.md.
+Do not remove CTA barriers or tail drain based on the queue model.
+Actual source-matched generator regression 3/3 passed, including 15
+extra instantiations and unchanged dense/stock selector outputs.
+Added standalone actual stock SM80 codec bitwise probe and W13/W2
+require-mode regression path; CUDA and full integration tests pending. Existing strict resource gate and stable serving version
+unchanged. No speed or native runtime equivalence claim.

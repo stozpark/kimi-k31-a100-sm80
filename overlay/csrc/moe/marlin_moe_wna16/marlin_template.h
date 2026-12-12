@@ -26,6 +26,7 @@
 #include "quantization/marlin/marlin.cuh"
 #include "quantization/marlin/marlin_dtypes.cuh"
 #include "quantization/marlin/dequant.h"
+#include "sm80_fp4_codec.h"
 #include "quantization/marlin/marlin_mma.h"
 #include "core/scalar_type.hpp"
 
@@ -224,7 +225,8 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
           const bool warp_route_meta,
           const bool reuse_expanded_scale,
           const bool skip_tail_reg_load,
-          const bool cache_a_row_base
+          const bool cache_a_row_base,
+          const bool direct_fp4_codec
           >
 __global__ void Marlin(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -717,6 +719,17 @@ __global__ void Marlin(
                   a_sh_wr_iters <= 2);
   }
 
+
+  if constexpr (direct_fp4_codec) {
+    static_assert(!warp_route_meta && !reuse_expanded_scale &&
+                  !skip_tail_reg_load && !cache_a_row_base);
+    static_assert(m_block_size_8 && thread_m_blocks == 1 && stages == 4);
+    static_assert(a_type == vllm::kBFloat16 && c_type == vllm::kBFloat16 &&
+                  b_type == vllm::kFE2M1f && s_type == vllm::kFE8M0fnu);
+    static_assert(!has_zp && !is_zp_float && !dequant_skip_flop &&
+                  group_blocks == 2 && sizeof(scalar_32bit_t) == 4);
+  }
+
   // Scale sizes/strides
   int s_gl_stride = prob_n / (is_8bit_scale ? 16 : 8);
   constexpr int s_sh_stride = 16 * thread_n_blocks / (is_8bit_scale ? 16 : 8);
@@ -1150,7 +1163,13 @@ __global__ void Marlin(
   };
 
   auto dequant_data = [&](int q, scalar_32bit_t* frag_b_ptr) {
-    if constexpr (a_type.size_bits() != b_type.size_bits()) {
+    if constexpr (direct_fp4_codec) {
+      uint32_t even, odd;
+      marlin_sm80::fp4_to_bf16x2(static_cast<uint32_t>(q), even, odd);
+      // Same packed lane representation as the stock dequant helper.
+      frag_b_ptr[0] = *reinterpret_cast<const scalar_32bit_t*>(&even);
+      frag_b_ptr[1] = *reinterpret_cast<const scalar_32bit_t*>(&odd);
+    } else if constexpr (a_type.size_bits() != b_type.size_bits()) {
       dequant<scalar_32bit_t, b_type_id, dequant_skip_flop>(q, frag_b_ptr);
     }
   };
@@ -1212,7 +1231,11 @@ __global__ void Marlin(
 
       if constexpr (b_type_id == vllm::kFE2M1f.id()) {
         b_quant_1 = frag_b_quant[k2][0][j];
-        b_quant_0 = b_quant_1 << 8;
+        if constexpr (direct_fp4_codec) {
+          b_quant_0 = static_cast<int>(static_cast<uint32_t>(b_quant_1) << 8);
+        } else {
+          b_quant_0 = b_quant_1 << 8;
+        }
       } else if constexpr (b_type.size_bits() == 4) {
         b_quant_0 = frag_b_quant[k2][0][j];
         b_quant_1 = b_quant_0 >> 8;

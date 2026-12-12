@@ -15,6 +15,7 @@ def validate(a):
         a.marlin_scale_reuse,
         a.marlin_tail_load,
         a.marlin_a_row_base,
+        a.marlin_fp4_codec,
         a.kda_stock_state_cache != "stock",
         a.kda_stock_vtile != "stock",
     )

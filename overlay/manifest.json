@@ -394,7 +394,7 @@
     {
       "path": "vllm/v1/attention/ops/sm80_prefill_local_pair.py",
       "base_blob": null,
-      "origin": "Local opt-in full-rank paired prefill scorer, original native selector and strict stock-only audit"
+      "origin": "Local opt-in full-rank paired prefill scorer, proven C1 zero-start metadata reuse, original native selector and strict stock-only audit"
     },
     {
       "path": "vllm/models/kimi_k3/nvidia/ops/sm80_kda_prefill_plan.py",

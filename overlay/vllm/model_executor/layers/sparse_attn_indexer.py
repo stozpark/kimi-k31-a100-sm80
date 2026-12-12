@@ -1141,7 +1141,6 @@ def sparse_attn_indexer(
                                 "Triton fp8_mqa_logits fallback does not support "
                                 "FP4 indexer caches; DeepGEMM is required."
                             )
-                        row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
                         prefill_shard = os.environ.get("KIMI_SM80_PREFILL_SHARD", "off")
                         local_pair = os.environ.get("KIMI_SM80_PREFILL_LOCAL_PAIR", "off")
                         trace_prefill = (os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0") == "1"
@@ -1175,12 +1174,17 @@ def sparse_attn_indexer(
                                 get_tp_group(), layer_name=k_cache_prefix,
                                 audit_scope=parse_scope(os.environ.get("KIMI_SM80_PREFILL_AUDIT_SCOPE", "off")),
                                 window_stats=outcome, trace=trace_prefill,
+                                zero_start=chunk.starts_at_zero,
                             ):
                                 if profile_active:
                                     record_window(k_cache_prefix, rows.stop-rows.start, chunk.max_seqlen_k,
                                                   cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
                                 logits = q_slice.new_empty((0, 0), dtype=torch.float32)
                                 continue
+                        # The ordinary native path still computes relative ends.
+                        # Local-pair success above consumes the proven metadata
+                        # directly and skips this otherwise redundant kernel.
+                        row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
                         if (prefill_shard != "off" and not has_decode
                                 and not use_pcp and prefill_dcp_world_size == 1
                                 and dcp_world_size == 1 and indices is None

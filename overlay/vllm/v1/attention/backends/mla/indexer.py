@@ -435,6 +435,10 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     max_local_total_seq_lens: int = 0
 
     pcp_deinterleave_idx: torch.Tensor | None = None
+    # Proven by the ordinary single-request, unsharded chunk builder:
+    # cu_seq_lens[0] is zero and every query uses that request's start.
+    # Default False for externally assembled/alternative metadata.
+    starts_at_zero: bool = False
 
 
 class BuildPrefillChunkMetadataKernel(
@@ -2156,6 +2160,7 @@ def build_prefill_chunk_metadata(
         local_cu_seq_lens=local_cu_seq_lens,
         local_total_seq_lens=local_total_seq_lens,
         max_local_total_seq_lens=max_local_total_seq_lens,
+        starts_at_zero=(num_reqs == 1 and pcp_plan is None and dcp_world_size == 1),
     )
 
 

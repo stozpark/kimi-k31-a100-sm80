@@ -242,3 +242,24 @@ including mocked benchmark execution. Actual full planner, GPU, runtime
 and performance unqualified. See docs/EVIDENCE_FIRST.md for the measured
 ledger, prioritization, commands and stopping rules. No serving runtime
 or stable version modified.
+
+
+## Prefill evidence follow-up: budget-shaped windows and C1 metadata
+
+Base `f092432`. Modeled the pinned dense single-request chunk
+planner with 512 MiB logits budget, 4096 scheduled tokens, no prefix
+or compression. At 978841 actual tokens, cap=137 rows, 29 full
+windows and one 20-row final chunk; old optional 16..128-row
+long-only policy covers only 1.0094% of modeled live pairs vs
+93.0497% for existing local pair (NOT observed coverage/speed).
+No guard widening. Verify exact original flags and actual window
+logs. Refined the already existing rank-local pair using an explicit
+ordinary single-request unsharded metadata proof (ks==0); reuse
+ks/ke in same native per-row Top-K and avoid redundant relative-end
+and zeros_like operations. Shadow validates proof and retains stock
+reference; nonzero-start/unsupported/all-off paths remain.
+Fair TP8 harness output buffers/ends, explicit --zero-start, plus
+one-arm cold/first vs warm growth diagnostic on real budget-shaped
+windows. 17/17 CPU test groups executed with matching blobs; new
+growth script syntax-compiled only. No CUDA/model measurement or
+speed claim. See docs/PREFILL_WINDOW_EVIDENCE.md.

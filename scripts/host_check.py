@@ -25,6 +25,7 @@ def main():
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_mma_contract.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_c1_metrics.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_c1_evidence.py","-v"],cwd=root,check=True)
+    subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_prefill_window_budget.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_marlin_qdq_contract.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_exact_decode_policy.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_marlin_prep_contract.py","-v"],cwd=root,check=True)
@@ -42,6 +43,8 @@ def main():
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_marlin_fp4_codec.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_marlin_register_transfers.py","-v"],cwd=root,check=True)
     if importlib.util.find_spec("torch") is not None or args.torch_contracts:
+        subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_prefill_zero_start.py","-v"],cwd=root,check=True)
+        subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_prefill_local_pair.py","-v"],cwd=root,check=True)
         subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_tp_indexer_contract.py","-v"],cwd=root,check=True)
         subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_context_merge*.py","-v"],cwd=root,check=True)
     else:

@@ -37,14 +37,14 @@ def check_certificate(device):
 def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct=False, reuse=False,
         score_block=0, fused_score=False, long_context_only=False, dynamic_certificate=False,
         compact_certificate=False,
-        local_pair=False):
+        local_pair=False, zero_start=False):
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(2027)
     q = torch.randn(rows,32,128,device=device).to(torch.float8_e4m3fn)
     key = torch.randn(width+64,128,device=device).to(torch.float8_e4m3fn)
     scales = torch.exp2(torch.randint(-4,1,(width+64,),device=device).float())
     weights = torch.rand(rows,32,device=device)
-    ks = torch.full((rows,),64,device=device,dtype=torch.int32)
+    ks = torch.full((rows,),0 if zero_start else 64,device=device,dtype=torch.int32)
     ends = (width-torch.arange(rows-1,-1,-1,device=device,dtype=torch.int32)).clamp_min(1)
     ke = ks+ends
     if ties:
@@ -53,10 +53,11 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
     out = torch.full((rows,k),-1,device=device,dtype=torch.int32)
     topk = get_indexer_topk("auto")
 
-    def stock():
+    def stock(dest=None):
+        relative_ends = (ke-ks).contiguous()
         full = score(q,(key,scales),weights,ks,ke,width)
-        ids = torch.full_like(out,-1)
-        topk.forward_prefill(full,None,ends,ids,k)
+        ids = torch.full_like(out,-1) if dest is None else dest
+        topk.forward_prefill(full,None,relative_ends,ids,k)
         return full,ids
 
     expected_dispatch = (eligible_shape(rows,width) if local_pair else
@@ -65,7 +66,8 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
     def candidate(mode):
         if local_pair:
             handled = run_local_pair("shadow" if mode.startswith("shadow") else "active",
-                                     q,(key,scales),weights,ks,ke,width,out,"auto",tp)
+                                     q,(key,scales),weights,ks,ke,width,out,"auto",tp,
+                                     zero_start=zero_start)
         else:
             handled = run_window(mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp,
                                  direct_bf16=direct,key_reuse=reuse,score_block=score_block,
@@ -74,8 +76,7 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
                                  compact_certificate=compact_certificate)
         assert handled == expected_dispatch, "shape-policy dispatch mismatch"
         if not handled:
-            _, native = stock()
-            out.copy_(native)
+            stock(out)
 
     def gate(ok, label):
         status = torch.tensor(int(ok), device=device)
@@ -87,7 +88,7 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
     lengths = ends.tolist()
     valid, boundary_ties = row_selection(full,lengths,ids)
     gate(all(valid) and (not ties or boundary_ties[0]), "stock oracle")
-    if direct or reuse:
+    if (direct or reuse) and expected_dispatch:
         actual = score(q,(key,scales),weights,ks,ke,width,direct_bf16=direct,key_reuse=reuse)
         gate(all(torch.equal(full[i,:n].view(torch.int32),actual[i,:n].view(torch.int32))
                  for i,n in enumerate(lengths)), "candidate scorer live FP32 bits")
@@ -127,7 +128,9 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
 
     # Measure the previous sharded candidate as well as the full stock
     # baseline so the incremental streaming cost is not hidden by TP8.
-    base = timed(stock)
+    # Same preallocated output and relative-end construction as the real
+    # native path. Do not charge only stock for allocating/filling IDs.
+    base = timed(lambda: stock(out))
     dense = base if local_pair else timed(lambda: run_window(
         guarded_mode,q,(key,scales),weights,ks,ke,width,out,"auto",tp,
         direct_bf16=direct,key_reuse=reuse))
@@ -138,7 +141,7 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
     if tp.rank_in_group == 0:
         print(dict(rows=rows,width=width,forced_tie=ties,cutoff_ties=sum(boundary_ties),
                    mode="local-pair" if local_pair else guarded_mode,direct_bf16=direct,key_reuse=reuse,
-                   local_pair=local_pair,
+                   local_pair=local_pair,zero_start=zero_start,
                    score_block=score_block,streaming=bool(score_block),fused_score=fused_score,
                    long_context_only=long_context_only,policy_eligible=expected_dispatch,
                    dynamic_certificate=dynamic_certificate,
@@ -170,7 +173,11 @@ def main():
     p.add_argument("--dynamic-certificate",action="store_true")
     p.add_argument("--compact-certificate",action="store_true")
     p.add_argument("--local-pair",action="store_true")
+    p.add_argument("--zero-start",action="store_true",
+                   help="exercise the proven C1 zero-start metadata path; local pair only")
     a = p.parse_args()
+    if a.zero_start and not a.local_pair:
+        p.error("--zero-start requires --local-pair")
     if a.local_pair and (not a.selective or not a.shadow or not a.key_reuse or a.direct_bf16
                          or a.score_block or a.fused_score or a.long_context_only or a.dynamic_certificate
                          or a.compact_certificate):
@@ -200,13 +207,14 @@ def main():
             initialize_model_parallel(tensor_model_parallel_size=8,pipeline_model_parallel_size=1)
             init_workspace_manager(device)
             tp = get_tp_group()
-            check_certificate(device)
+            if not a.local_pair:
+                check_certificate(device)
             for width in a.widths:
                 for rows in a.rows:
-                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate,compact_certificate=a.compact_certificate,local_pair=a.local_pair)
+                    run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate,compact_certificate=a.compact_certificate,local_pair=a.local_pair,zero_start=a.zero_start)
                     if a.ties:
                         run(tp,rows,width,a.repeats,a.shadow,ties=True,
-                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate,compact_certificate=a.compact_certificate,local_pair=a.local_pair)
+                            selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate,compact_certificate=a.compact_certificate,local_pair=a.local_pair,zero_start=a.zero_start)
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()

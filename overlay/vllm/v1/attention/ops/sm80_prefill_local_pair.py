@@ -16,7 +16,8 @@ def eligible_shape(rows, width):
 
 
 def run_local_pair(mode, q, kv, weights, ks, ke, width, out, backend, tp,
-                   *, layer_name="", audit_scope=None, window_stats=None, trace=False):
+                   *, layer_name="", audit_scope=None, window_stats=None, trace=False,
+                   zero_start=False):
     rows = q.shape[0]
     def status(route, reason):
         if window_stats is not None:
@@ -51,7 +52,13 @@ def run_local_pair(mode, q, kv, weights, ks, ke, width, out, backend, tp,
         if not selected:
             status("stock","audit_"+reason)
             return False
-    ends = (ke-ks).contiguous()
+    # Only the ordinary C1 chunk builder can certify zero_start. The
+    # allowed backends all resolve to the same native per-row prefill op
+    # with either None or explicit zero row starts. That CUDA op reads,
+    # but does not write, these two int32 arrays. Reuse the existing
+    # metadata; no ke-ks kernel or zeros_like(row_ends) allocation/fill.
+    ends = ke if zero_start else (ke-ks).contiguous()
+    selector_starts = ks if zero_start else None
     selector = get_indexer_topk(backend)
     if not shadow:
         # Full local score coverage, original native selector and original
@@ -59,7 +66,7 @@ def run_local_pair(mode, q, kv, weights, ks, ke, width, out, backend, tp,
         with span("local_pair_score"):
             scores = score(q,kv,weights,ks,ke,width,key_reuse=True)
         with span("local_pair_topk"):
-            selector.forward_prefill(scores,None,ends,out,2048)
+            selector.forward_prefill(scores,selector_starts,ends,out,2048)
         status("local_pair","active")
         return True
 
@@ -67,19 +74,23 @@ def run_local_pair(mode, q, kv, weights, ks, ke, width, out, backend, tp,
         _emit, _gather_objects, same_bits, row_selection, unique_sets_equal,
     )
     starts, lengths = ks.tolist(),ends.tolist()
-    meta=(str(layer_name),rows,width,backend,starts,lengths)
+    meta=(str(layer_name),rows,width,backend,starts,lengths,bool(zero_start))
     metas=_gather_objects(meta,tp)
     if any(m!=meta for m in metas):
         raise RuntimeError("rank-local pair shadow metadata mismatch")
+    if zero_start and any(starts):
+        raise RuntimeError("rank-local pair zero-start metadata proof failed")
     if not all(0<=n<=width and 0<=s<=s+n<=kv[0].shape[0]
                for s,n in zip(starts,lengths)):
         raise RuntimeError("invalid rank-local pair causal ranges")
     candidate = score(q,kv,weights,ks,ke,width,key_reuse=True)
     reference = score(q,kv,weights,ks,ke,width)
     proposed = torch.full_like(out,-1)
-    selector.forward_prefill(candidate,None,ends,proposed,2048)
-    # Actual native stock result is written into the original caller buffer.
-    selector.forward_prefill(reference,None,ends,out,2048)
+    selector.forward_prefill(candidate,selector_starts,ends,proposed,2048)
+    # Actual native stock result uses its original relative ends/None starts
+    # and is written into the original caller buffer.
+    stock_ends = (ke-ks).contiguous() if zero_start else ends
+    selector.forward_prefill(reference,None,stock_ends,out,2048)
     score_ok = all(same_bits(candidate[i,:n],reference[i,:n])
                    for i,n in enumerate(lengths))
     valid,ties = row_selection(reference,lengths,out)
@@ -90,7 +101,7 @@ def run_local_pair(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     ok=all(all(x) for x in reports)
     _emit(tp,dict(kind="prefill_local_pair",layer=str(layer_name),mode=mode,
                   status="PASS" if ok else "FAIL_PREFILL_LOCAL_PAIR",
-                  rows=rows,width=width,cutoff_ties=sum(ties),
+                  rows=rows,width=width,cutoff_ties=sum(ties),zero_start=bool(zero_start),
                   checks=reports,stock_returned=ok))
     if not ok:
         raise RuntimeError("rank-local pair shadow score or native selected set mismatch")

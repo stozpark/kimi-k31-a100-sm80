@@ -23,6 +23,7 @@ def validate(a, tp, pp):
         and not a.latent_ar_norm and a.kda_state_cache == "stock"
         and not a.marlin_meta_warp and not a.marlin_scale_reuse
         and not a.marlin_tail_load and not a.marlin_a_row_base and not a.marlin_fp4_codec
+        and not a.marlin_direct_reduce and not a.marlin_router_reg
         and a.markov_block == 2048 and a.draft_mode == "probabilistic-block"
         and not a.draft_local_greedy
     ):

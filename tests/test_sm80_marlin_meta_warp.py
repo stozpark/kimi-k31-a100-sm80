@@ -129,7 +129,9 @@ class Contract(unittest.TestCase):
                           for x in eligible
                           for suffix in (", true", ", false, true", ", false, false, true",
                                          ", false, false, false, true",
-                                         ", false, false, false, false, true")]
+                                         ", false, false, false, false, true",
+                                         ", false, false, false, false, false, 1",
+                                         ", false, false, false, false, false, 2")]
                 extra=[x for x in actual if x not in stock]
                 self.assertCountEqual(extra,expected)
                 self.assertEqual([x for x in actual if x not in extra],stock)
@@ -138,7 +140,7 @@ class Contract(unittest.TestCase):
                 else:
                     self.assertEqual(len(eligible),3)
                 count+=len(extra)
-            self.assertEqual(count,15)
+            self.assertEqual(count,21)
 
 
 if __name__=="__main__":

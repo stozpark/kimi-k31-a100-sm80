@@ -202,3 +202,24 @@ extra instantiations and unchanged dense/stock selector outputs.
 Added standalone actual stock SM80 codec bitwise probe and W13/W2
 require-mode regression path; CUDA and full integration tests pending. Existing strict resource gate and stable serving version
 unchanged. No speed or native runtime equivalence claim.
+
+
+## Marlin register-local Split-K and router epilogue
+
+Base `8f4ceef`. Added independent default-off `--marlin-direct-reduce`
+and `--marlin-router-reg`. First bypasses thread-private sh_red
+round trip in non-first FP32 global reduction; same C_tmp indices,
+add order and lock protocol. Second applies identical __hmul2 to the
+post-transpose packed BF16 int4 in registers, without scratch
+writeback/reload. No early router multiplication, no reduction,
+precision, shared transpose or synchronization change. Same stock
+geometry/resource gate; no combined candidate. Template reconstruction
+passed. Actual host tests 3/3: 100,001 FP32 fragments, 655,360 BF16
+packed cases, scratch producer/consumer ownership and forced Split-K
+geometry. Source-matched generator 3/3: 21 total extra instantiations
+(six new), unchanged dense/selector output. SHA-matched evidence in
+docs/MARLIN_REGISTER_TRANSFERS.md. Added real-op forced Split-K
+component gate (explicit geometry, 8/16 participants) and W13/W2
+bitwise/replay integration. CUDA, full launcher and model tests
+pending. Source-level shared bytes may already be optimized by nvcc;
+no throughput claim or deployment.

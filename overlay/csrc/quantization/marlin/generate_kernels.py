@@ -221,7 +221,9 @@ def generate_new_kernels():
                     # No combined instantiation or stock selector change.
                     for suffix in (", false, true", ", false, false, true",
                                    ", false, false, false, true",
-                                   ", false, false, false, false, true"):
+                                   ", false, false, false, false, true",
+                                   ", false, false, false, false, false, 1",
+                                   ", false, false, false, false, false, 2"):
                         all_template_str_list.append(
                             template_str.replace(
                                 ">( MARLIN_KERNEL_PARAMS );",

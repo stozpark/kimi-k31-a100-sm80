@@ -16,6 +16,8 @@ def validate(a):
         a.marlin_tail_load,
         a.marlin_a_row_base,
         a.marlin_fp4_codec,
+        a.marlin_direct_reduce,
+        a.marlin_router_reg,
         a.kda_stock_state_cache != "stock",
         a.kda_stock_vtile != "stock",
     )

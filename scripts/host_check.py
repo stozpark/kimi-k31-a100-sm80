@@ -39,6 +39,7 @@ def main():
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_kda_stock_vtile.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_marlin_a_row_base.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_marlin_fp4_codec.py","-v"],cwd=root,check=True)
+    subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_marlin_register_transfers.py","-v"],cwd=root,check=True)
     if importlib.util.find_spec("torch") is not None or args.torch_contracts:
         subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_tp_indexer_contract.py","-v"],cwd=root,check=True)
         subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_sm80_context_merge*.py","-v"],cwd=root,check=True)

@@ -21,7 +21,9 @@ MODES = {"meta-warp": "KIMI_SM80_MARLIN_META_WARP",
          "scale-reuse": "KIMI_SM80_MARLIN_SCALE_REUSE",
          "tail-load": "KIMI_SM80_MARLIN_TAIL_LOAD",
          "a-row-base": "KIMI_SM80_MARLIN_A_ROW_BASE",
-         "fp4-codec": "KIMI_SM80_MARLIN_FP4_CODEC"}
+         "fp4-codec": "KIMI_SM80_MARLIN_FP4_CODEC",
+         "direct-reduce": "KIMI_SM80_MARLIN_DIRECT_REDUCE",
+         "router-reg": "KIMI_SM80_MARLIN_ROUTER_REG"}
 
 
 def case(k, n, e, m, candidate):

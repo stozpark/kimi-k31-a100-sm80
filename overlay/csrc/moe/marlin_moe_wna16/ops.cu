@@ -331,6 +331,23 @@ MarlinFuncPtr get_sm80_fp4_codec_kernel(int tk, int tn, int threads) {
   return MarlinDefault;
 }
 
+template <int mode>
+MarlinFuncPtr get_sm80_register_transfer_kernel(int tk, int tn, int threads) {
+  if (tk == 128 && tn == 128 && threads == 256)
+    return Marlin<vllm::kBFloat16.id(), vllm::kFE2M1f.id(),
+                  vllm::kBFloat16.id(), vllm::kFE8M0fnu.id(),
+                  256, 1, 8, 8, true, 4, 2, false, false, false, false, false, false, mode>;
+  if (tk == 64 && tn == 128 && threads == 128)
+    return Marlin<vllm::kBFloat16.id(), vllm::kFE2M1f.id(),
+                  vllm::kBFloat16.id(), vllm::kFE8M0fnu.id(),
+                  128, 1, 8, 4, true, 4, 2, false, false, false, false, false, false, mode>;
+  if (tk == 128 && tn == 64 && threads == 128)
+    return Marlin<vllm::kBFloat16.id(), vllm::kFE2M1f.id(),
+                  vllm::kBFloat16.id(), vllm::kFE8M0fnu.id(),
+                  128, 1, 4, 8, true, 4, 2, false, false, false, false, false, false, mode>;
+  return MarlinDefault;
+}
+
 bool sm80_meta_resources_ok(MarlinFuncPtr stock, MarlinFuncPtr candidate,
                             int threads, int shared, int blocks_per_sm) {
   cudaFuncAttributes old_attr{}, new_attr{};
@@ -488,21 +505,29 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
   const char* tail_mode = std::getenv("KIMI_SM80_MARLIN_TAIL_LOAD");
   const char* a_row_mode = std::getenv("KIMI_SM80_MARLIN_A_ROW_BASE");
   const char* fp4_mode = std::getenv("KIMI_SM80_MARLIN_FP4_CODEC");
+  const char* reduce_mode = std::getenv("KIMI_SM80_MARLIN_DIRECT_REDUCE");
+  const char* router_mode = std::getenv("KIMI_SM80_MARLIN_ROUTER_REG");
   const bool meta_enabled = meta_mode && std::strcmp(meta_mode, "off") != 0;
   const bool scale_enabled = scale_mode && std::strcmp(scale_mode, "off") != 0;
   const bool tail_enabled = tail_mode && std::strcmp(tail_mode, "off") != 0;
   const bool a_row_enabled = a_row_mode && std::strcmp(a_row_mode, "off") != 0;
   const bool fp4_enabled = fp4_mode && std::strcmp(fp4_mode, "off") != 0;
+  const bool reduce_enabled = reduce_mode && std::strcmp(reduce_mode, "off") != 0;
+  const bool router_enabled = router_mode && std::strcmp(router_mode, "off") != 0;
   STD_TORCH_CHECK(int(meta_enabled) + int(scale_enabled) + int(tail_enabled) +
-                      int(a_row_enabled) + int(fp4_enabled) <= 1,
+                      int(a_row_enabled) + int(fp4_enabled) +
+                      int(reduce_enabled) + int(router_enabled) <= 1,
                   "Qualify SM80 Marlin kernel candidates separately");
-  if (meta_enabled || scale_enabled || tail_enabled || a_row_enabled || fp4_enabled) {
-    const char* mode = fp4_enabled ? fp4_mode : (a_row_enabled ? a_row_mode :
-        (tail_enabled ? tail_mode : (scale_enabled ? scale_mode : meta_mode)));
-    const char* candidate_name = fp4_enabled ? "direct FP4 BF16 codec" :
-        (a_row_enabled ? "routed A row base" :
-         (tail_enabled ? "tail register load elision" :
-          (scale_enabled ? "expanded scale reuse" : "route warp metadata")));
+  if (meta_enabled || scale_enabled || tail_enabled || a_row_enabled || fp4_enabled ||
+      reduce_enabled || router_enabled) {
+    const char* mode = reduce_enabled ? reduce_mode : (router_enabled ? router_mode :
+        (fp4_enabled ? fp4_mode : (a_row_enabled ? a_row_mode :
+         (tail_enabled ? tail_mode : (scale_enabled ? scale_mode : meta_mode)))));
+    const char* candidate_name = reduce_enabled ? "direct FP32 reduce" :
+        (router_enabled ? "register router multiply" :
+         (fp4_enabled ? "direct FP4 BF16 codec" : (a_row_enabled ? "routed A row base" :
+          (tail_enabled ? "tail register load elision" :
+           (scale_enabled ? "expanded scale reuse" : "route warp metadata")))));
     const bool require = std::strcmp(mode, "require") == 0;
     STD_TORCH_CHECK(require || std::strcmp(mode, "on") == 0,
                     "Invalid SM80 Marlin experimental mode");
@@ -516,15 +541,19 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
         !use_atomic_add && use_fp32_reduce &&
         ((top_k == 16 && prob_m <= 8) || (top_k == 1 && prob_m <= 128));
     if (eligible) {
-      auto candidate = fp4_enabled
-          ? get_sm80_fp4_codec_kernel(thread_k, thread_n, num_threads)
-          : (a_row_enabled
-              ? get_sm80_a_row_base_kernel(thread_k, thread_n, num_threads)
-              : (tail_enabled
-                  ? get_sm80_tail_load_kernel(thread_k, thread_n, num_threads)
-                  : (scale_enabled
-                      ? get_sm80_scale_reuse_kernel(thread_k, thread_n, num_threads)
-                      : get_sm80_meta_warp_kernel(thread_k, thread_n, num_threads))));
+      auto candidate = reduce_enabled
+          ? get_sm80_register_transfer_kernel<1>(thread_k, thread_n, num_threads)
+          : (router_enabled
+              ? get_sm80_register_transfer_kernel<2>(thread_k, thread_n, num_threads)
+              : (fp4_enabled
+                  ? get_sm80_fp4_codec_kernel(thread_k, thread_n, num_threads)
+                  : (a_row_enabled
+                      ? get_sm80_a_row_base_kernel(thread_k, thread_n, num_threads)
+                      : (tail_enabled
+                          ? get_sm80_tail_load_kernel(thread_k, thread_n, num_threads)
+                          : (scale_enabled
+                              ? get_sm80_scale_reuse_kernel(thread_k, thread_n, num_threads)
+                              : get_sm80_meta_warp_kernel(thread_k, thread_n, num_threads))))));
       if (candidate != MarlinDefault &&
           sm80_meta_resources_ok(kernel, candidate, num_threads,
                                  max_shared_mem, exec_cfg.blocks_per_sm)) {
@@ -535,8 +564,11 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
         static std::atomic_flag tail_logged = ATOMIC_FLAG_INIT;
         static std::atomic_flag a_row_logged = ATOMIC_FLAG_INIT;
         static std::atomic_flag fp4_logged = ATOMIC_FLAG_INIT;
-        auto& logged = fp4_enabled ? fp4_logged : (a_row_enabled ? a_row_logged :
-            (tail_enabled ? tail_logged : (scale_enabled ? scale_logged : meta_logged)));
+        static std::atomic_flag reduce_logged = ATOMIC_FLAG_INIT;
+        static std::atomic_flag router_logged = ATOMIC_FLAG_INIT;
+        auto& logged = reduce_enabled ? reduce_logged : (router_enabled ? router_logged :
+            (fp4_enabled ? fp4_logged : (a_row_enabled ? a_row_logged :
+             (tail_enabled ? tail_logged : (scale_enabled ? scale_logged : meta_logged)))));
         if (!logged.test_and_set(std::memory_order_relaxed))
           std::fprintf(stderr, "SM80 Marlin %s selected.\n", candidate_name);
       } else {
@@ -545,8 +577,11 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
         static std::atomic_flag tail_fallback = ATOMIC_FLAG_INIT;
         static std::atomic_flag a_row_fallback = ATOMIC_FLAG_INIT;
         static std::atomic_flag fp4_fallback = ATOMIC_FLAG_INIT;
-        auto& fallback_logged = fp4_enabled ? fp4_fallback : (a_row_enabled ? a_row_fallback :
-            (tail_enabled ? tail_fallback : (scale_enabled ? scale_fallback : meta_fallback)));
+        static std::atomic_flag reduce_fallback = ATOMIC_FLAG_INIT;
+        static std::atomic_flag router_fallback = ATOMIC_FLAG_INIT;
+        auto& fallback_logged = reduce_enabled ? reduce_fallback : (router_enabled ? router_fallback :
+            (fp4_enabled ? fp4_fallback : (a_row_enabled ? a_row_fallback :
+             (tail_enabled ? tail_fallback : (scale_enabled ? scale_fallback : meta_fallback)))));
         if (!fallback_logged.test_and_set(std::memory_order_relaxed))
           std::fprintf(stderr, "SM80 Marlin %s resource gate: stock fallback.\n", candidate_name);
       }

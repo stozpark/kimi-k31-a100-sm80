@@ -27,6 +27,7 @@
 #include "quantization/marlin/marlin_dtypes.cuh"
 #include "quantization/marlin/dequant.h"
 #include "sm80_fp4_codec.h"
+#include "sm80_register_transfers.h"
 #include "quantization/marlin/marlin_mma.h"
 #include "core/scalar_type.hpp"
 
@@ -226,7 +227,8 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
           const bool reuse_expanded_scale,
           const bool skip_tail_reg_load,
           const bool cache_a_row_base,
-          const bool direct_fp4_codec
+          const bool direct_fp4_codec,
+          const int register_transfer_mode
           >
 __global__ void Marlin(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -728,6 +730,17 @@ __global__ void Marlin(
                   b_type == vllm::kFE2M1f && s_type == vllm::kFE8M0fnu);
     static_assert(!has_zp && !is_zp_float && !dequant_skip_flop &&
                   group_blocks == 2 && sizeof(scalar_32bit_t) == 4);
+  }
+
+
+  static_assert(register_transfer_mode >= 0 && register_transfer_mode <= 2);
+  if constexpr (register_transfer_mode != 0) {
+    static_assert(!warp_route_meta && !reuse_expanded_scale &&
+                  !skip_tail_reg_load && !cache_a_row_base && !direct_fp4_codec);
+    static_assert(m_block_size_8 && thread_m_blocks == 1 && stages == 4);
+    static_assert(a_type == vllm::kBFloat16 && c_type == vllm::kBFloat16 &&
+                  b_type == vllm::kFE2M1f && s_type == vllm::kFE8M0fnu);
+    static_assert(!has_zp && !is_zp_float && group_blocks == 2);
   }
 
   // Scale sizes/strides
@@ -1470,13 +1483,21 @@ __global__ void Marlin(
             continue;
         }
 
-        sh_red[threadIdx.x] =
-            C_tmp[c_cur_offset + active_threads * k + threadIdx.x];
-
-        float* sh_c_ptr = reinterpret_cast<float*>(&sh_red[threadIdx.x]);
+        if constexpr (register_transfer_mode == 1) {
+          // The same active thread owns and consumes this int4. Do not
+          // touch C_tmp's layout, lock protocol or FP32 addition order.
+          const int4 prev =
+              C_tmp[c_cur_offset + active_threads * k + threadIdx.x];
+          marlin_sm80::add_fp32x4(frag_c_ptr + k * 4, prev);
+        } else {
+          sh_red[threadIdx.x] =
+              C_tmp[c_cur_offset + active_threads * k + threadIdx.x];
+  
+          float* sh_c_ptr = reinterpret_cast<float*>(&sh_red[threadIdx.x]);
   #pragma unroll
-        for (int f = 0; f < 4; f++) {
-          frag_c_ptr[k * 4 + f] += sh_c_ptr[f];
+          for (int f = 0; f < 4; f++) {
+            frag_c_ptr[k * 4 + f] += sh_c_ptr[f];
+          }
         }
       }
     }
@@ -1610,6 +1631,19 @@ __global__ void Marlin(
         int64_t true_idx = sorted_row * c_gl_stride + c_gl_wr % c_gl_stride;
         c_scalar_t2 topk_weight_score;
         if (mul_topk_weights) topk_weight_score = sh_block_topk_weights[row];
+        if constexpr (register_transfer_mode == 2) {
+          // The preceding CTA barrier publishes the transposed BF16
+          // tile. Each valid consumer owns a disjoint int4; only that
+          // consumer reads the multiplied value. Preserve its BF16
+          // multiply and final store without writing scratch back.
+          if (mul_topk_weights && !use_atomic_add) {
+            C[true_idx] = marlin_sm80::mul_bf16x8(
+                sh_red[c_sh_rd], topk_weight_score);
+            c_gl_wr += c_gl_wr_delta;
+            c_sh_rd += c_sh_rd_delta;
+            continue;
+          }
+        }
         if (use_atomic_add && slice_count > 1 || mul_topk_weights) {
           c_scalar_t2* C_half2 = reinterpret_cast<c_scalar_t2*>(&C[true_idx]);
           c_scalar_t2* sh_red_half2 =

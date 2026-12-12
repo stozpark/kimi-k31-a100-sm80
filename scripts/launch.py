@@ -25,7 +25,8 @@ def command(a):
             or a.mla_vector_reduce or a.mla_splits):
         raise ValueError("stock KDA experiments require matched TP8 PP3/4 Spec4 control")
     if (a.marlin_meta_warp or a.marlin_scale_reuse or a.marlin_tail_load
-            or a.marlin_a_row_base or a.marlin_fp4_codec) and (tp != 8 or pp not in (3, 4)
+            or a.marlin_a_row_base or a.marlin_fp4_codec or a.marlin_direct_reduce
+            or a.marlin_router_reg) and (tp != 8 or pp not in (3, 4)
             or not a.pack_dsa or not a.fused_markov):
         raise ValueError("Marlin kernel candidates require matched TP8 PP3/4 Spec4 packed DSA and Markov control")
     marlin_trace_policy.validate(a, tp, pp)
@@ -297,6 +298,10 @@ def parser():
                    help="experimental same-geometry SM80 M8 slice-local routed A address reuse")
     p.add_argument("--marlin-fp4-codec", action="store_true",
                    help="experimental same-geometry SM80 M8 direct FP4 to BF16 bit codec")
+    p.add_argument("--marlin-direct-reduce", action="store_true",
+                   help="experimental same-geometry SM80 M8 direct FP32 Split-K fragment load")
+    p.add_argument("--marlin-router-reg", action="store_true",
+                   help="experimental same-geometry SM80 M8 register-local BF16 router multiply")
     p.add_argument("--marlin-trace", action="store_true",
                    help="debug-only eager NVTX ranges for Marlin-QDQ stages")
     p.add_argument("--nsys-delay", type=int, default=8, help="skip worker steps before capture")
@@ -477,8 +482,11 @@ def main():
     env['KIMI_SM80_MARLIN_TAIL_LOAD']='on' if a.marlin_tail_load else 'off'
     env['KIMI_SM80_MARLIN_A_ROW_BASE']='on' if a.marlin_a_row_base else 'off'
     env['KIMI_SM80_MARLIN_FP4_CODEC']='on' if a.marlin_fp4_codec else 'off'
+    env['KIMI_SM80_MARLIN_DIRECT_REDUCE']='on' if a.marlin_direct_reduce else 'off'
+    env['KIMI_SM80_MARLIN_ROUTER_REG']='on' if a.marlin_router_reg else 'off'
     if (a.marlin_meta_warp or a.marlin_scale_reuse or a.marlin_tail_load
-            or a.marlin_a_row_base or a.marlin_fp4_codec):
+            or a.marlin_a_row_base or a.marlin_fp4_codec or a.marlin_direct_reduce
+            or a.marlin_router_reg):
         env['VLLM_ENABLE_STARTUP_PLAN']='0'
         env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
     env.pop('KIMI_SM80_FUSION_PLAN',None)

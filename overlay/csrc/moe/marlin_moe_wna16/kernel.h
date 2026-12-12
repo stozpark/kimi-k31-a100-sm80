@@ -43,7 +43,8 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
           const bool reuse_expanded_scale = false,
           const bool skip_tail_reg_load = false,
           const bool cache_a_row_base = false,
-          const bool direct_fp4_codec = false
+          const bool direct_fp4_codec = false,
+          const int register_transfer_mode = 0
           >
 __global__ void Marlin(MARLIN_KERNEL_PARAMS);
 

@@ -25,6 +25,8 @@ NEW_ENV = {
     "KIMI_SM80_MARLIN_TAIL_LOAD": "off",
     "KIMI_SM80_MARLIN_A_ROW_BASE": "off",
     "KIMI_SM80_MARLIN_FP4_CODEC": "off",
+    "KIMI_SM80_MARLIN_DIRECT_REDUCE": "off",
+    "KIMI_SM80_MARLIN_ROUTER_REG": "off",
     "KIMI_SM80_MARLIN_TRACE": "0",
     "KIMI_SM80_MARLIN_FUSED_PREP": "0",
     "KIMI_SM80_KDA_STATE_CACHE": "stock",
@@ -43,6 +45,8 @@ DECODE = [
     ["--marlin-tail-load"],
     ["--marlin-a-row-base"],
     ["--marlin-fp4-codec"],
+    ["--marlin-direct-reduce"],
+    ["--marlin-router-reg"],
     ["--kda-stock-state-cache", "stream-store"],
     ["--kda-stock-vtile", "8"],
 ]
@@ -92,7 +96,8 @@ class Integration(unittest.TestCase):
         self.assertEqual(a.kda_stock_vtile, "stock")
         self.assertFalse(a.dsa_prep_overlap or a.marlin_fused_prep or a.latent_ar_norm)
         self.assertFalse(a.marlin_meta_warp or a.marlin_scale_reuse or a.marlin_tail_load
-                         or a.marlin_a_row_base or a.marlin_fp4_codec)
+                         or a.marlin_a_row_base or a.marlin_fp4_codec
+                         or a.marlin_direct_reduce or a.marlin_router_reg)
         self.assertEqual(a.prefill_shard, "off")
         self.assertFalse(a.prefill_compact_certificate)
         self.assertEqual(a.prefill_local_pair, "off")

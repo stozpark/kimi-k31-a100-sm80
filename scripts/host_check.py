@@ -22,6 +22,7 @@ def main():
         subprocess.run(["bash","-n",str(path)],check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_harness.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_pp_layout_cpu.py","-v"],cwd=root,check=True)
+    subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_pp_transport_evidence.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_mma_contract.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_c1_metrics.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_c1_evidence.py","-v"],cwd=root,check=True)

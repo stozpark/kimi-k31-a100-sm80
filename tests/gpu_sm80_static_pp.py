@@ -7,7 +7,7 @@ or graph capture of inter-node communication.
 """
 import argparse
 import os
-import statistics
+import sys
 import time
 import json
 from pathlib import Path
@@ -16,6 +16,9 @@ from types import SimpleNamespace as NS
 
 import torch
 import torch.distributed as dist
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"scripts"))
+from pp_transport_evidence import arm_order, summarize_roundtrips, wire_schema
 
 
 def main():
@@ -27,8 +30,12 @@ def main():
     p.add_argument("--mode", choices=("direct", "packed", "graph", "both", "all"), default="both")
     p.add_argument("--fused-pack", action="store_true", help="test optional Triton pack/unpack in packed/graph modes")
     p.add_argument("--bench-iters", type=int, default=0, help="optional sequential PP-only round-trip timing per mode")
-    p.add_argument("--bench-repeats", type=int, default=3)
-    p.add_argument("--hidden-size", type=int, default=128, help="set real model hidden width for performance probe")
+    p.add_argument("--bench-repeats", type=int, default=4,
+                   help="four repeats balance the order of all four transport/broadcast arms")
+    p.add_argument("--spec-width", type=int, choices=range(1,8), default=4)
+    p.add_argument("--model-schema", action="store_true",
+                   help="omit artificial odd field; requires explicit measured receiver dimensions")
+    p.add_argument("--hidden-size", type=int, help="set real model hidden width for performance probe (synthetic default 128)")
     p.add_argument("--residual-blocks", type=int, nargs="+", help="real residual block count at each receiving stage")
     p.add_argument("--aux-counts", type=int, nargs="+", help="real upstream aux count at each receiving stage")
     p.add_argument("--out", type=Path, help="rank0 JSON report")
@@ -39,6 +46,10 @@ def main():
                           ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
     if world != a.tp * a.pp or a.rounds < 1:
         p.error("require world=TP*PP and positive rounds")
+    if a.model_schema and any(v is None for v in (a.hidden_size,a.residual_blocks,a.aux_counts)):
+        p.error("--model-schema requires explicit --hidden-size, --residual-blocks and --aux-counts")
+    if a.hidden_size is None:
+        a.hidden_size = 128
     if min(a.hidden_size, a.bench_repeats) < 1 or a.bench_iters < 0:
         p.error("invalid benchmark dimensions")
     if a.fused_pack and a.mode == "direct":
@@ -79,8 +90,9 @@ def main():
             "hidden_states": torch.empty((rows, a.hidden_size), dtype=torch.bfloat16, device=device),
             "residual": torch.empty((rows, residual_blocks[receiver_stage-1], a.hidden_size),
                                     dtype=torch.bfloat16, device=device),
-            "odd": torch.empty((rows, 3), dtype=torch.int32, device=device),
         }
+        if not a.model_schema:
+            result["odd"] = torch.empty((rows, 3), dtype=torch.int32, device=device)
         for i in range(aux_counts[receiver_stage-1]):
             result[f"aux_hidden_states_{i}"] = torch.empty(
                 (rows, a.hidden_size), dtype=torch.bfloat16, device=device)
@@ -108,7 +120,7 @@ def main():
 
     cap = a.max_rows + 3
     persistent = None if pp.is_first_rank else schema(stage, cap)
-    handler = PPHandler(1, 7, device)
+    handler = PPHandler(1, a.spec_width, device)
     handler.upstream_aux_keys = tuple(
         f"aux_hidden_states_{i}" for i in range(aux_counts[stage-1] if stage else 0))
     stock_broadcast = handler.broadcasts["sampled"]
@@ -196,7 +208,7 @@ def main():
 
                 # Exercise packed result broadcast separately on its own stream.
                 # Keep old views live to catch overwrite across iterations.
-                sample_len = 1 if step % 2 == 0 else 5
+                sample_len = 1 if step % 2 == 0 else a.spec_width+1
                 expected_sample = torch.arange(sample_len, dtype=torch.int64,
                                                device=device)[None, :] - step
                 expected_counts = torch.tensor([[1], [step]], dtype=torch.int32,
@@ -220,52 +232,83 @@ def main():
                             errors.append(f"{mode} {step}: sampled broadcast mismatch")
                 torch.cuda.synchronize()
                 dist.barrier(group=cpu_group)
-            # Separate timing from correctness checks. A final sampled
-            # broadcast is the completion dependency for this C1 PP-only
-            # round trip. No CPU barrier is inserted in the timed loop.
+            # Factorial timing, not a production critical path. Every arm
+            # has the same completion dependency and graph-input ownership.
             if a.bench_iters:
-                def probe(stock, rows):
+                packed_broadcast = handler.broadcasts["sampled"]
+
+                def probe(arm, rows):
+                    stock = arm.startswith("stock-")
+                    bcast = packed_broadcast if arm.endswith("-packed") else stock_broadcast
                     outgoing = None if pp.is_last_rank else values(stage+1, rows, 0)
-                    token = torch.zeros((1, min(rows, 8)), dtype=torch.int64, device=device)
+                    sample_len = 1 if rows == 1 else a.spec_width+1
+                    token = torch.zeros((1, sample_len), dtype=torch.int64, device=device)
                     count = torch.zeros((2, 1), dtype=torch.int32, device=device)
-                    bcast = stock_broadcast if stock else handler.broadcasts["sampled"]
-                    def iteration():
+                    # Same separate draft broadcast in all four synthetic
+                    # arms; actual serving may omit it on some steps.
+                    drafts = torch.zeros((1,a.spec_width),dtype=torch.int64,device=device)
+                    draft_bcast = handler.broadcasts["drafts"]
+                    expected = None if pp.is_first_rank else values(stage, rows, 0)
+
+                    def iteration(check=False):
                         if not pp.is_first_rank:
                             if stock:
-                                pp.recv_tensor_dict(all_gather_group=tp)
+                                received = pp.recv_tensor_dict(all_gather_group=tp)
+                                # Mirror the pinned model runner's graph-input
+                                # copy, which was absent from the old timing.
+                                for key, dest in persistent.items():
+                                    t = received[key][:rows]
+                                    if t.data_ptr() != dest.data_ptr():
+                                        dest[:t.shape[0]].copy_(t)
                             else:
                                 transport.recv(rows).tensors
+                            if check:
+                                for key, dest in persistent.items():
+                                    if not torch.equal(dest[:rows], expected[key]):
+                                        errors.append(f"{label}/{arm}: graph-input mismatch {key}")
                         if not pp.is_last_rank:
-                            work = (pp.isend_tensor_dict(outgoing, all_gather_group=tp)
+                            work = (pp.isend_tensor_dict(outgoing, all_gather_group=tp)[1:]
                                     if stock else transport.send(outgoing, rows))
                             for handle in work:
                                 handle.wait()
                         if pp.is_last_rank:
                             bcast.send({"tokens": token, "counts": count})
+                            draft_bcast.send({"drafts": drafts})
                         else:
-                            bcast.recv({"tokens": tuple(token.shape),
-                                        "counts": tuple(count.shape)})
+                            sampled = bcast.recv({"tokens": tuple(token.shape), "counts": tuple(count.shape)})
+                            proposed = draft_bcast.recv({"drafts": tuple(drafts.shape)})
+                            if check and not (torch.equal(sampled["tokens"], token)
+                                              and torch.equal(sampled["counts"], count)
+                                              and torch.equal(proposed["drafts"], drafts)):
+                                errors.append(f"{label}/{arm}: sampled/draft broadcast mismatch")
+
+                    iteration(check=True)
                     for _ in range(10):
                         iteration()
                     torch.cuda.synchronize()
-                    samples = []
-                    for _ in range(a.bench_repeats):
-                        dist.barrier(group=cpu_group)
-                        start = time.perf_counter()
-                        for _ in range(a.bench_iters):
-                            iteration()
-                        torch.cuda.synchronize()
-                        elapsed_ms = 1000 * (time.perf_counter() - start) / a.bench_iters
-                        slowest = torch.tensor([elapsed_ms], device=device)
-                        dist.all_reduce(slowest, op=dist.ReduceOp.MAX)
-                        samples.append(slowest.item())
-                    return dict(rows=rows, mode="stock" if stock else label,
-                                samples_ms=samples, median_round_trip_ms=statistics.median(samples))
+                    dist.barrier(group=cpu_group)
+                    start = time.perf_counter()
+                    for _ in range(a.bench_iters):
+                        iteration()
+                    torch.cuda.synchronize()
+                    elapsed_ms = 1000 * (time.perf_counter() - start) / a.bench_iters
+                    rank_ms = [None]*world
+                    dist.all_gather_object(rank_ms, elapsed_ms, group=cpu_group)
+                    return rank_ms
 
-                for rows in sorted({1, min(5, a.max_rows), a.max_rows}):
-                    if (mode, fused) == variants[0]:
-                        timings.append(probe(True, rows))
-                    timings.append(probe(False, rows))
+                for rows in sorted({1, min(a.spec_width+1, a.max_rows), a.max_rows}):
+                    records = []
+                    for repeat in range(a.bench_repeats):
+                        for arm in arm_order(repeat):
+                            records.append(dict(repeat=repeat, arm=arm, rank_ms=probe(arm, rows)))
+                    summary = summarize_roundtrips(records, a.bench_repeats, world)
+                    summary.update(rows=rows, mode=label,
+                        sample_len=1 if rows == 1 else a.spec_width+1,
+                        draft_len=a.spec_width,
+                        edges=[dict(receiver_stage=n, **wire_schema(
+                            rows,a.hidden_size,residual_blocks[n-1],aux_counts[n-1],
+                            a.tp,odd=not a.model_schema)) for n in range(1,a.pp)])
+                    timings.append(summary)
             transport.close()
             handler.broadcasts["sampled"] = stock_broadcast
             del transport
@@ -281,10 +324,15 @@ def main():
             report = dict(status="STATIC_PP_PARITY_PASS", tp=a.tp, pp=a.pp,
                           variants=variants, graph_input_replay=a.graph,
                           hidden_size=a.hidden_size, residual_blocks=residual_blocks,
-                          aux_counts=aux_counts, max_rows=a.max_rows, timings=timings,
-                          warning="Synthetic transport round trip only; no model forward/draft. "
-                                  "Stock includes dictionary metadata and its normal broadcast. "
-                                  "Candidates use persistent buffers and packed sampled broadcast.")
+                          aux_counts=aux_counts, max_rows=a.max_rows, spec_width=a.spec_width,
+                          model_schema_requested=a.model_schema,
+                          timings=timings, timing_schema_version=2,
+                          warning="Synthetic serial transport round trip only; no model forward/draft compute. "
+                                  "All four arms include the same ordinary draft broadcast, and stock includes "
+                                  "dictionary metadata and persistent graph-input copy. Broadcast is on the same "
+                                  "stream in all timing arms; serving uses a side stream. Static setup remains "
+                                  "allocated in its matched stock arm. Do not compare absolute latency against "
+                                  "old timing schema or treat paired differences as isolated model TPOT.")
             print(json.dumps(report, indent=2), flush=True)
             if a.out:
                 a.out.parent.mkdir(parents=True, exist_ok=True)

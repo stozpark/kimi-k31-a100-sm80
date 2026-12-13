@@ -97,10 +97,13 @@ For a synthetic PP-only round-trip comparison append:
 The test accepts `--hidden-size`, `--residual-blocks` and `--aux-counts`
 for each receiving stage. Use measured model schemas; defaults are small
 synthetic fields, including an artificial odd-size field for parity. The
-probe includes the completion broadcast but excludes target/draft compute,
+probe includes completion broadcasts but excludes target/draft compute,
 so its latency is NOT the full model step. Do not subtract it blindly
-from measured ITL. Each variant includes packed sampled broadcast; stock
-uses the original broadcast. Serving ablations below isolate that effect.
+from measured ITL. Timing schema v2 separates transport from sampled
+broadcast with four matched arms and includes the stock graph-input copy.
+See [PP_TRANSPORT_EVIDENCE.md](PP_TRANSPORT_EVIDENCE.md) for the corrected
+protocol and raw topology probe. The historical combined timing is not
+comparable to the new timing schema.
 
 ## Serving ablations (same layout, image, model/draft, memory and graph)
 

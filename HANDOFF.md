@@ -279,3 +279,22 @@ are hints only. Real graph trace and actual attribution still
 missing. Host 8/8 synthetic SQLite/mock HTTP groups executed, blobs
 match. See docs/DECODE_TRACE_CAMPAIGN.md. No new kernel or
 stable-serving changes. Preserve evidence-first freeze.
+
+
+## PP transport evidence isolation
+
+Base `820a49a`. Source audit of pinned stock PP metadata, P2P,
+TP reconstruction and persistent graph-input copy. Old timing
+confounded static transport and packed sampled broadcast, omitted
+stock persistent copy and draft broadcast, waited metadata in timed
+loop. Repaired tests/gpu_sm80_static_pp.py timing schema v2 with
+four arms, paired max-rank wall times, balanced order, explicit
+model-schema input, per-edge logical wire accounting and untimed
+input/broadcast checks. Added scripts/pp_topology_probe.py for
+separate local TP8 AR/AG and concurrent eight-lane adjacent-edge
+PP ping-pong; not wire-only or model critical-path timing.
+Source-matched CPU contracts 4/4 passed, 1152 wire cases.
+Raw probe syntax/help checked only; distributed GPU harness not
+run. No new inference path or measured speed. See
+docs/PP_TRANSPORT_EVIDENCE.md. Existing rejected static graph+pack
+remains rejected, venv5 and launcher/overlays unchanged.

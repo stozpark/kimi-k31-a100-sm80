@@ -263,3 +263,19 @@ one-arm cold/first vs warm growth diagnostic on real budget-shaped
 windows. 17/17 CPU test groups executed with matching blobs; new
 growth script syntax-compiled only. No CUDA/model measurement or
 speed claim. See docs/PREFILL_WINDOW_EVIDENCE.md.
+
+
+## Production decode graph evidence
+
+Base `79a2d8c`. New read-only offline `scripts/decode_trace.py`
+and single-request `scripts/capture_decode.py` for the known-working
+graph control. Use actual token IDs, bounded profiler API, verified
+server usage, per-node SQLite, explicit local windows and complete
+TP8 lane coverage. Distinguish summed kernel duration, per-category
+union, exclusive time, overlap and no captured activity. Reject
+mixed/missing CPU iteration markers; never align independent node
+clocks or treat enqueue ranges as device completion. Kernel names
+are hints only. Real graph trace and actual attribution still
+missing. Host 8/8 synthetic SQLite/mock HTTP groups executed, blobs
+match. See docs/DECODE_TRACE_CAMPAIGN.md. No new kernel or
+stable-serving changes. Preserve evidence-first freeze.

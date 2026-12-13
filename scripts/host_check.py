@@ -25,6 +25,8 @@ def main():
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_mma_contract.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_c1_metrics.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_c1_evidence.py","-v"],cwd=root,check=True)
+    subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_decode_trace.py","-v"],cwd=root,check=True)
+    subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_capture_decode.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_prefill_window_budget.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_marlin_qdq_contract.py","-v"],cwd=root,check=True)
     subprocess.run([sys.executable,"-m","unittest","discover","-s","tests","-p","test_exact_decode_policy.py","-v"],cwd=root,check=True)

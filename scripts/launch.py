@@ -13,6 +13,18 @@ LAYOUTS = {"3n-tp8-pp3": (3, 8, 3), "4n-tp8-pp4": (4, 8, 4),
 
 def command(a):
     nodes, tp, pp = LAYOUTS[a.layout]
+    if a.sort_prefill_topk or a.topk_probe:
+        if (tp != 8 or pp not in (3, 4) or a.seqs != 1 or not a.text_only or a.ep
+                or a.prefix or a.pp_static != "off" or a.prefill_paged_kv != "off"
+                or a.prefill_local_pair != "off" or a.prefill_shard not in ("off","guarded-rows")
+                or a.kda_prefill_plan != "off" or a.tp_indexer_shard != "off"):
+            raise ValueError("top-k diagnostic requires isolated C1 TP8 PP3/4 text without prefix caching")
+    if a.topk_probe:
+        if (a.sort_prefill_topk or a.spec not in (0, 4) or a.prefill_shard != "guarded-rows"
+                or not a.prefill_key_reuse or a.prefill_direct_bf16 or a.prefill_score_block
+                or a.prefill_long_context_only or a.prefill_dynamic_certificate
+                or not pathlib.Path(a.topk_probe).is_absolute()):
+            raise ValueError("probe needs absolute shared path, guarded-rows + key reuse and spec 4 or 0")
     if not 0 <= a.rank < nodes:
         raise ValueError("rank must be in [0, nodes)")
     if a.spec and tp not in (8, 16):
@@ -225,6 +237,8 @@ def parser():
     p.add_argument("--draft-attention",choices=["auto","FLASH_ATTN","TRITON_MLA"],default="auto")
     p.add_argument("--c1-indexer-workspace", action="store_true",
                    help="experimental exact C1 gather workspace cap; retain stock logits/fallback reserve")
+    p.add_argument("--sort-prefill-topk", action="store_true", help="canonicalize valid prefill IDs only")
+    p.add_argument("--topk-probe", metavar="SHARED_DIR", help="isolated A-E or F diagnostics")
     p.add_argument("--memory-report", action="store_true",
                    help="debug allocator and graph memory breakdown, fresh profiling only")
     p.add_argument("--pp-layer-profile", metavar="LABEL", help="debug-only layer event profile; unique label per run")
@@ -351,6 +365,14 @@ def main():
     if a.c1_indexer_workspace or a.memory_report:
         env['VLLM_ENABLE_STARTUP_PLAN']='0'
         env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
+    env["KIMI_SM80_SORT_PREFILL"] = str(int(a.sort_prefill_topk))
+    env["KIMI_SM80_TOPK_PROBE"] = a.topk_probe or ""
+    env["KIMI_SM80_PROBE_SPEC"] = str(a.spec)
+    if a.topk_probe:
+        root = pathlib.Path(a.topk_probe)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if (root / "active").exists():
+            p.error("use an idle probe directory")
     env['KIMI_SM80_PREFILL_SHARD']=a.prefill_shard
     env['KIMI_SM80_PREFILL_DIRECT_BF16']='1' if a.prefill_direct_bf16 else '0'
     env['KIMI_SM80_PREFILL_KEY_REUSE']='1' if a.prefill_key_reuse else '0'

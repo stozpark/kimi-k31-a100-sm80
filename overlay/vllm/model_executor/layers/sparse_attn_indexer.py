@@ -994,7 +994,21 @@ def sparse_attn_indexer(
         gather_stale = False
         if paged_prefill != "off":
             from vllm.v1.attention.ops.sm80_prefill_paged import needs_gather, run_chunk
+        trial = None
+        probe_root = os.environ.get("KIMI_SM80_TOPK_PROBE")
+        sort_prefill = os.environ.get("KIMI_SM80_SORT_PREFILL", "0") == "1"
+        if probe_root or sort_prefill:
+            if (has_decode or use_pcp or dcp_world_size != 1 or indices is not None
+                    or candidate_blocks is not None or topk_tokens != 2048
+                    or forward_context.cudagraph_runtime_mode != CUDAGraphMode.NONE):
+                raise RuntimeError("top-k diagnostic requires pure unsharded-context prefill")
+            from vllm.v1.attention.ops.sm80_topk_probe import Trial, canonicalize_
+            if probe_root:
+                from vllm.distributed import get_tp_group
+                trial = Trial(probe_root, os.environ["KIMI_SM80_PROBE_SPEC"], get_tp_group())
         for chunk in prefill_chunks:
+            if trial is not None:
+                trial.sharded = trial.stock = False
             cu_seqlen_ks = chunk.cu_seqlen_ks
             cu_seqlen_ke = chunk.cu_seqlen_ke
             assert chunk.local_cu_seq_lens is not None
@@ -1142,7 +1156,8 @@ def sparse_attn_indexer(
                                 "FP4 indexer caches; DeepGEMM is required."
                             )
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
-                        prefill_shard = os.environ.get("KIMI_SM80_PREFILL_SHARD", "off")
+                        prefill_shard = (trial.shard if trial is not None else
+                                         os.environ.get("KIMI_SM80_PREFILL_SHARD", "off"))
                         local_pair = os.environ.get("KIMI_SM80_PREFILL_LOCAL_PAIR", "off")
                         trace_prefill = (os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0") == "1"
                                          and not has_decode
@@ -1198,7 +1213,8 @@ def sparse_attn_indexer(
                                 chunk.max_seqlen_k, topk_indices[rows], topk_backend,
                                 get_tp_group(), layer_name=k_cache_prefix,
                                 direct_bf16=os.environ.get("KIMI_SM80_PREFILL_DIRECT_BF16", "0") == "1",
-                                key_reuse=os.environ.get("KIMI_SM80_PREFILL_KEY_REUSE", "0") == "1",
+                                key_reuse=(trial.reuse if trial is not None else
+                                           os.environ.get("KIMI_SM80_PREFILL_KEY_REUSE", "0") == "1"),
                                 score_block=int(os.environ.get("KIMI_SM80_PREFILL_SCORE_BLOCK", "0")),
                                 fused_score=os.environ.get("KIMI_SM80_PREFILL_FUSED_SCORE", "0") == "1",
                                 long_context_only=os.environ.get("KIMI_SM80_PREFILL_LONG_CONTEXT_ONLY", "0") == "1",
@@ -1210,12 +1226,19 @@ def sparse_attn_indexer(
                                 if profile_active:
                                     record_window(k_cache_prefix, rows.stop-rows.start, chunk.max_seqlen_k,
                                                   cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
+                                if trial is not None:
+                                    trial.sharded = True
+                                    trial.sample_row = rows.stop - 1
                                 # DCP=1: no later consumer of these logits.
                                 logits = q_slice.new_empty((0, 0), dtype=torch.float32)
                                 continue
                         if profile_active:
                             record_window(k_cache_prefix, rows.stop-rows.start, chunk.max_seqlen_k,
                                           cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
+                        if trial is not None:
+                            trial.stock = True
+                            if not trial.sharded:
+                                trial.sample_row = rows.stop - 1
                         with (torch.cuda.nvtx.range("SM80_PREFILL/stock_score")
                               if trace_prefill else nullcontext()):
                             logits = fp8_mqa_logits_triton(
@@ -1309,6 +1332,10 @@ def sparse_attn_indexer(
                     num_positions=max_model_len,
                     direct_max_rows=dcp_direct_topk_max_rows,
                 )
+            if trial is not None:
+                trial.finish(topk_indices, k_cache_prefix, chunk.max_seqlen_k)
+            elif sort_prefill:
+                canonicalize_(topk_indices)
             # Free this chunk's logits before the next chunk allocates its own.
             del logits
 

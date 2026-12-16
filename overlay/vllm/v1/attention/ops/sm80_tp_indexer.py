@@ -116,7 +116,8 @@ def validate_startup(config) -> None:
         from vllm.v1.worker.sm80_memory import c1_config
         if (not current_platform.is_cuda() or not current_platform.is_device_capability(80)
                 or not c1_config(config) or not config.model_config.enforce_eager
-                or getattr(config.model_config.hf_config,"model_type",None) != "kimi_k3"
+                or getattr(config.model_config.hf_config, "model_type", None)
+                    not in ("kimi_k3", "kimi_k31")
                 or config.model_config.hf_text_config.num_hidden_layers != 93
                 or prefill != "off" or local_pair != "off" or paged_prefill != "off"
                 or os.environ.get("KIMI_SM80_STATIC_PP","off") != "off"
@@ -132,7 +133,8 @@ def validate_startup(config) -> None:
         from vllm.v1.worker.sm80_memory import c1_config
         if (not current_platform.is_cuda() or not current_platform.is_device_capability(80)
                 or not c1_config(config)
-                or getattr(config.model_config.hf_config, "model_type", None) != "kimi_k3"
+                or getattr(config.model_config.hf_config, "model_type", None)
+                    not in ("kimi_k3", "kimi_k31")
                 or config.model_config.hf_text_config.num_hidden_layers != 93
                 or os.environ.get("VLLM_ENABLE_STARTUP_PLAN", "0") != "0"):
             raise RuntimeError("SM80 memory experiment requires Kimi K3 C1 TP8 PP3/4 and fresh profiling")

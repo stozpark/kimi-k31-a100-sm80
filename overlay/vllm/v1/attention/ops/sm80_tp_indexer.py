@@ -175,7 +175,11 @@ def validate_startup(config) -> None:
             raise RuntimeError("invalid eager PP layer profiling configuration")
         if not all(in_the_same_node_as(tp.cpu_group, source_rank=0)):
             raise RuntimeError("PP layer profiling requires node-local TP8")
-    if paged_prefill not in ("off", "shadow", "guarded") or (paged_prefill != "off" and prefill != "off"):
+    if paged_prefill not in ("off", "shadow", "guarded") or (
+            paged_prefill != "off" and prefill != "off" and (
+                prefill != paged_prefill + "-rows" or prefill_reuse != "1"
+                or score_block != "0" or prefill_codec != "0" or long_context_only != "0"
+                or audit_scope != "off" or dynamic_certificate != "0")):
         raise RuntimeError("invalid paged prefill configuration")
     if local_pair not in ("off","shadow","active") or (local_pair != "off" and
             (prefill != "off" or paged_prefill != "off"

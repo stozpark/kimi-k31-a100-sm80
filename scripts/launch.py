@@ -163,9 +163,13 @@ def command(a):
         raise ValueError("window profiling requires eager C1 text TP8 PP3/4 dense prefill")
     if a.prefill_paged_kv != "off" and (tp != 8 or pp not in (3,4)
             or a.seqs != 1 or not a.text_only or a.ep or a.pp_static != "off"
-            or a.prefill_shard != "off"
+            or (a.prefill_shard != "off" and (
+                a.prefill_shard != a.prefill_paged_kv + "-rows"
+                or not a.prefill_key_reuse or a.prefill_score_block
+                or a.prefill_direct_bf16 or a.prefill_long_context_only
+                or a.prefill_audit_scope is not None or a.prefill_dynamic_certificate))
             or (a.prefill_paged_kv == "shadow" and a.graph != "eager")):
-        raise ValueError("paged prefill requires C1 TP8 PP3/4 text, no EP/static PP/prefill sharding; shadow requires eager")
+        raise ValueError("paged prefill requires C1 TP8 PP3/4 text, no EP/static PP, standalone or matching row mode with key reuse; shadow requires eager")
     if a.tp_indexer_audit and (a.graph != "eager" or a.tp_indexer_shard not in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset")):
         raise ValueError("TP indexer audit requires eager execution and a guarded sharding mode")
     if a.mqa_direct_bf16 and (a.mqa_pair or a.tp_indexer_shard not in ("off", "rows-guarded")):

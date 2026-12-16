@@ -71,7 +71,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                *, layer_name="", direct_bf16=False, key_reuse=False,
                score_block=0, fused_score=False, long_context_only=False,
                audit_scope=None, window_stats=None,
-               dynamic_certificate=False, trace=False):
+               dynamic_certificate=False, trace=False, paged_owner=None, ensure_kv=None):
     """Return whether a supported window was handled.
 
     Each owner scores its rows against the complete gathered keys. Legacy
@@ -148,6 +148,8 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
 
     def stock(first=0, last=rows):
         with span("stock_score"):
+            if ensure_kv is not None:
+                ensure_kv()
             full = score(q[first:last], kv, weights[first:last], ks[first:last],
                          ke[first:last], width)
         result = torch.full((last-first, k), -1, device=q.device, dtype=torch.int32)
@@ -204,8 +206,11 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                                      score_block, score_kwargs=codec, observer=observer)
         else:
             with span("owner_score"):
-                local = score(q[first:last], kv, weights[first:last],
-                              ks[first:last], ke[first:last], width, **codec)
+                if paged_owner is not None:
+                    local = paged_owner(q[first:last], weights[first:last], ends[first:last])
+                else:
+                    local = score(q[first:last], kv, weights[first:last],
+                                  ks[first:last], ke[first:last], width, **codec)
             with span("owner_topk"):
                 selector.forward_prefill(local, None, ends[first:last], ids, k)
             with span("certificate_dynamic" if dynamic_certificate else "certificate_static"):
@@ -332,7 +337,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    fallback_runs=len(runs), direct_bf16=direct_bf16,
                    key_reuse=key_reuse, long_context_only=long_context_only,
                    dynamic_certificate=dynamic_certificate,
-                   reused_pairs=reused_pairs,
+                   paged_owner=paged_owner is not None, reused_pairs=reused_pairs,
                    shared_live_keys=shared_live_keys,
                    score_block=score_block, streaming=streaming,
                    fused_score=compact, compact_per_rank=compact_reports,

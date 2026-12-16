@@ -33,7 +33,7 @@ def valid_metadata(cache, table, cu, ks, ke, width, capacity):
     return True
 
 
-def paged_scores(q, cache, weights, lengths, table, width):
+def paged_scores(q, cache, weights, lengths, table, width, *, paired=False):
     from vllm.v1.attention.ops.mqa_logits_triton import fp8_paged_mqa_logits_triton
     rows = q.shape[0]
     # B=rows, next_n=1 avoids specializing on large variable next_n.
@@ -41,11 +41,11 @@ def paged_scores(q, cache, weights, lengths, table, width):
     req = torch.zeros(rows,dtype=torch.int32,device=q.device)
     return fp8_paged_mqa_logits_triton(
         q.unsqueeze(1),cache,weights,lengths.reshape(rows,1),table,width,
-        req,force_unpaired=True)
+        req,force_unpaired=not paired, prefill_pair=paired)
 
 
 def run_chunk(mode, q, cache, weights, table, cu, ks, ke, width,
-              capacity, dense_rows, out, backend, gather, *, layer_name=""):
+              capacity, dense_rows, out, backend, gather, *, layer_name="", row_scratch=None):
     """Try a whole chunk; publish only once all windows pass.
 
     gather() is called only by shadow and returns the actual native gathered
@@ -71,6 +71,33 @@ def run_chunk(mode, q, cache, weights, table, cu, ks, ke, width,
         return False
     if not valid_metadata(cache,table,cu,ks,ke,width,capacity):
         return False
+    if row_scratch is not None:
+        if min(rows, dense_rows) < 8 or 0 < rows % dense_rows < 8:
+            return False
+        from vllm.distributed import get_tp_group
+        from vllm.v1.attention.ops.sm80_prefill_shard import run_window
+        tp = get_tp_group()
+        ready = False
+
+        def ensure_kv():
+            nonlocal ready
+            if not ready:
+                gather()  # fills the same scratch views used by stock()
+                ready = True
+
+        def owner(query, weight, ends):
+            return paged_scores(query, cache, weight, ends.contiguous(), table, width, paired=True)
+
+        staged = torch.empty_like(out)
+        for lo in range(0, rows, dense_rows):
+            hi = min(lo + dense_rows, rows)
+            if not run_window(mode + "-rows", q[lo:hi], row_scratch, weights[lo:hi],
+                              ks[lo:hi], ke[lo:hi], width, staged[lo:hi], backend, tp,
+                              layer_name=layer_name, key_reuse=True, paged_owner=owner,
+                              ensure_kv=ensure_kv):
+                return False
+        out.copy_(staged)
+        return True
     shadow = mode == "shadow"
     kv = gather() if shadow else None
     selector = get_indexer_topk(backend)

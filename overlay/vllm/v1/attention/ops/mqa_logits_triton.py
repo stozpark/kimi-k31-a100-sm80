@@ -731,6 +731,7 @@ def fp8_paged_mqa_logits_triton(
     direct_bf16: bool = False,
     context_start: torch.Tensor | None = None,
     force_unpaired: bool = False,
+    prefill_pair: bool = False,
 ) -> torch.Tensor:
     """Compute paged decode FP8 MQA logits `[B * next_n, max_model_len]` in FP32.
 
@@ -822,10 +823,10 @@ def fp8_paged_mqa_logits_triton(
 
     block_h = max(16, triton.next_power_of_2(num_heads))
     block_d = max(16, triton.next_power_of_2(head_dim))
-    pair = (not force_unpaired and os.environ.get("KIMI_SM80_MQA_PAIR") == "1"
+    pair = (not force_unpaired and (prefill_pair or os.environ.get("KIMI_SM80_MQA_PAIR") == "1")
             and current_platform.is_cuda()
             and current_platform.is_device_capability(80)
-            and emulate_fp8 and 2 <= num_rows <= 8
+            and emulate_fp8 and 2 <= num_rows <= (1536 if prefill_pair else 8)
             and block_h <= 64 and block_d <= 128)
     # Narrower key tile bounds the register footprint of two query rows.
     block_n = 32 if pair else 64

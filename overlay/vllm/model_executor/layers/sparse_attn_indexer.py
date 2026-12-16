@@ -1028,6 +1028,9 @@ def sparse_attn_indexer(
                     dense_logits_rows(chunk.max_seqlen_k),
                     topk_indices_buffer[row_start:row_end, :topk_tokens],
                     topk_backend, gather_reference, layer_name=k_cache_prefix,
+                    row_scratch=((k_quant, k_scale.view(torch.float32).squeeze(-1))
+                                 if os.environ.get("KIMI_SM80_PREFILL_SHARD", "off") != "off"
+                                 else None),
                 ):
                     # A later stock chunk may be marked skip_kv_gather.
                     # Conservatively invalidate the scratch even after shadow.

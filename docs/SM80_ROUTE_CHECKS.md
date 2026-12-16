@@ -1,0 +1,6 @@
+# C1 route checks
+
+Add --image-route-stats to the IMAGE_STOCK.md configuration on all ranks.
+Run scripts/smoke_image_stock.py with no concurrent traffic. Align worker logs to the serial requests. Each image prefill window reaching the indexer must have text_eligible=False, attempted=0, handled=0 and positive stock counts. Check positive handled counts on eligible long text after images. Absent logs are inconclusive (dense bypass, logging configuration or no eligible window). Handled counts mean run_window returned true and may include internal fallback. Disable stats for latency tests.
+
+For a separate text-only experiment run python tests/gpu_direct_select.py on one CUDA device. This tests the final output write including graph replay. It does not validate global Top-K. Keep the same guarded-rows baseline and --tp-indexer-shard context-merge-balanced-offset on both arms. Compare with and without --decode-direct-select. Use --graph eager --tp-indexer-audit first and verify selection and fallback. Then remove audit, use --graph decode, warm both arms and compare paired ITL/TPOT on matched prompt lengths. The flag changes only the last int32 write and is read at capture. Restart for each arm. No GPU measurements yet.

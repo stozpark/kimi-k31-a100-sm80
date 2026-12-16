@@ -1657,7 +1657,12 @@ class Worker(WorkerBase):
             from vllm.v1.attention.ops.sm80_mm_route import TextRoute, route_scope
             if not hasattr(self, "_sm80_text_route"):
                 self._sm80_text_route = TextRoute()
-            mm_scope = route_scope(self._sm80_text_route.select(scheduler_output))
+            report = None
+            if os.environ.get("KIMI_SM80_IMAGE_STATS") == "1":
+                def report(enabled, counts):
+                    logger.info("SM80 prefill rank=%s text_eligible=%s stock=%d attempted=%d handled=%d",
+                                self.rank, enabled, counts["stock"], counts["attempted"], counts["handled"])
+            mm_scope = route_scope(self._sm80_text_route.select(scheduler_output), report)
         with (mm_scope, self.annotate_profile(scheduler_output),
               layer_profiler.observe(scheduler_output) if layer_profiler is not None else nullcontext()):
             output = self.model_runner.execute_model(

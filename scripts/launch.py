@@ -96,6 +96,10 @@ def command(a):
             or a.seqs != 1 or not a.spec or not a.text_only or a.ep
             or a.mqa_pair or a.pp_static != "off"):
         raise ValueError("TP indexer sharding requires C1 TP8 PP3/4 text DSpark, no EP/pair/static PP")
+    if getattr(a, "decode_direct_select", False) and not a.tp_indexer_shard.startswith("context-merge"):
+        raise ValueError("--decode-direct-select requires a context-merge variant")
+    if getattr(a, "image_route_stats", False) and not getattr(a, "image_stock_prefill", False):
+        raise ValueError("--image-route-stats requires --image-stock-prefill")
     mm_stock = getattr(a, "image_stock_prefill", False)
     if mm_stock and (a.text_only or a.prefill_shard != "guarded-rows"
                      or a.tp_indexer_shard != "off" or a.prefill_score_block
@@ -274,6 +278,10 @@ def parser():
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
     p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused","context-merge-balanced", "context-merge-balanced-offset"], default="off",
                    help="experimental DSA decode: guarded rows/context-merge preserve stock on ambiguous boundaries")
+    p.add_argument("--image-route-stats", action="store_true",
+                   help="log prefill window counts per worker step without prompt data")
+    p.add_argument("--decode-direct-select", action="store_true",
+                   help="write certified/fallback selection directly into decode output")
     p.add_argument("--image-stock-prefill", action="store_true",
                    help="C1: keep vision enabled, shard only known text requests")
     p.add_argument("--prefill-shard", choices=["off","shadow","guarded","shadow-rows","guarded-rows"], default="off",
@@ -363,6 +371,8 @@ def main():
     if a.c1_indexer_workspace or a.memory_report:
         env['VLLM_ENABLE_STARTUP_PLAN']='0'
         env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
+    env['KIMI_SM80_IMAGE_STATS']='1' if a.image_route_stats else '0'
+    env['KIMI_SM80_DIRECT_SELECT']='1' if a.decode_direct_select else '0'
     env['KIMI_SM80_IMAGE_STOCK']='1' if a.image_stock_prefill else '0'
     env['KIMI_SM80_PREFILL_SHARD']=a.prefill_shard
     env['KIMI_SM80_PREFILL_DIRECT_BF16']='1' if a.prefill_direct_bf16 else '0'

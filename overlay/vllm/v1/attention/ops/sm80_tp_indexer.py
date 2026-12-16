@@ -463,7 +463,12 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
             q, cache, weights, fallback_lens, table, max_len, indices)
         fallback = torch.full_like(out, -1)
         topk(full, fallback_lens, next_n, fallback, k, max_seq_len)
-        out.copy_(torch.where(use_stock, fallback, selected))
+        if os.environ.get("KIMI_SM80_DIRECT_SELECT") == "1":
+            # Fresh independent sources; identical int32 shape. Keep the same
+            # scalar device predicate, including on CUDA graph replay.
+            torch.where(use_stock, fallback, selected, out=out)
+        else:
+            out.copy_(torch.where(use_stock, fallback, selected))
     elif mode == "context":
         local = context_score(q, cache, weights, lens, table, max_len,
                               indices, rank, tp.world_size)

@@ -5,6 +5,15 @@ from contextvars import ContextVar
 text_prefill = ContextVar("sm80_text_prefill", default=False)
 
 
+_counts = ContextVar("sm80_window_counts", default=None)
+
+
+def count_window(key):
+    counts = _counts.get()
+    if counts is not None:
+        counts[key] += 1
+
+
 class TextRoute:
     def __init__(self):
         self.text_id = None
@@ -29,9 +38,14 @@ class TextRoute:
 
 
 @contextmanager
-def route_scope(enabled):
+def route_scope(enabled, report=None):
+    counts = dict(stock=0, attempted=0, handled=0) if report else None
+    scope = _counts.set(counts)
     token = text_prefill.set(enabled)
     try:
         yield
     finally:
         text_prefill.reset(token)
+        _counts.reset(scope)
+    if counts and any(counts.values()):
+        report(enabled, counts)

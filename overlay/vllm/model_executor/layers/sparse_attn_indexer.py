@@ -1143,7 +1143,10 @@ def sparse_attn_indexer(
                             )
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
                         prefill_shard = os.environ.get("KIMI_SM80_PREFILL_SHARD", "off")
+                        count_window = None
                         if os.environ.get("KIMI_SM80_IMAGE_STOCK") == "1":
+                            if os.environ.get("KIMI_SM80_IMAGE_STATS") == "1":
+                                from vllm.v1.attention.ops.sm80_mm_route import count_window
                             from vllm.v1.attention.ops.sm80_mm_route import text_prefill
                             if not text_prefill.get():
                                 prefill_shard = "off"
@@ -1195,6 +1198,8 @@ def sparse_attn_indexer(
                             from vllm.distributed import get_tp_group
                             from vllm.v1.attention.ops.sm80_prefill_shard import run_window
                             from vllm.v1.attention.ops.sm80_prefill_telemetry import parse_scope
+                            if count_window:
+                                count_window("attempted")
                             if run_window(
                                 prefill_shard, q_slice_cast[rows],
                                 (k_quant_cast, k_scale_cast), prefill_weights[tokens],
@@ -1211,6 +1216,8 @@ def sparse_attn_indexer(
                                 dynamic_certificate=os.environ.get("KIMI_SM80_PREFILL_DYNAMIC_CERTIFICATE", "0") == "1",
                                 trace=os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0") == "1",
                             ):
+                                if count_window:
+                                    count_window("handled")
                                 if profile_active:
                                     record_window(k_cache_prefix, rows.stop-rows.start, chunk.max_seqlen_k,
                                                   cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
@@ -1220,6 +1227,8 @@ def sparse_attn_indexer(
                         if profile_active:
                             record_window(k_cache_prefix, rows.stop-rows.start, chunk.max_seqlen_k,
                                           cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
+                        if count_window:
+                            count_window("stock")
                         with (torch.cuda.nvtx.range("SM80_PREFILL/stock_score")
                               if trace_prefill else nullcontext()):
                             logits = fp8_mqa_logits_triton(

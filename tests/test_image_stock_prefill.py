@@ -74,3 +74,23 @@ class TestImageStock(unittest.TestCase):
             render("--text-only --decode-components")
         for mode in ("off", "rows-guarded", "context-merge-balanced-offset"):
             render("--text-only --tp-indexer-shard "+mode)
+        render(flag+" --image-route-stats")
+        render("--text-only --tp-indexer-shard context-merge-balanced-offset --decode-direct-select")
+        for option in ("--decode-direct-select", "--image-route-stats"):
+            with self.assertRaises(ValueError):
+                render("--text-only "+option)
+
+    def test_window_report(self):
+        events = []
+        def report(enabled, counts):
+            events.append((enabled, counts))
+        with route.route_scope(True, report):
+            route.count_window("attempted")
+            with route.route_scope(False, report):
+                route.count_window("stock")
+            route.count_window("handled")
+        with route.route_scope(False, report):
+            pass
+        self.assertEqual(events, [
+            (False, dict(stock=1, attempted=0, handled=0)),
+            (True, dict(stock=0, attempted=1, handled=1))])

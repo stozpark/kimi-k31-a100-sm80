@@ -80,3 +80,33 @@ decode, 혼합 배치, spec 검증 단계에는 기존 경로를 쓴다. 서버 
 metadata-store는 별도 기동 후보이며 Akk 전체 쓰기의 실GPU 검증이 필요하다.
 기존 대조군과 비교할 때 입력 토큰, batch 토큰, 그래프 설정과 prefix 조건을 고정한다.
 어느 쪽도 GPU 동등성이나 성능이 검증된 상태가 아니다.
+
+## Boot B 재분석 (trace schema 2)
+
+이전 추적기는 KimiDecoderLayer를 keyword argument로 호출하는 실제
+forward의 입력을 누락했다. 또한 Attention Residual이 활성화된 모델에서
+`block_residual = hidden_states.new_empty(...)`의 미기록 미래 블록까지
+`output2` 해시에 포함했다. 원본의 `attn_res` 커널은 현재 유효 블록만
+읽고 경계 레이어에서 다음 블록을 기록하므로 미기록 영역 차이는 모델
+연산 차이의 증거가 아니다.
+
+기존 Boot B JSONL이 있다면 모델을 올리지 않고 새 분석기만 실행한다.
+
+```bash
+python scripts/diagnose_sm80.py /path/to/boot-b-trace --compare 1 2
+```
+
+`legacy_unmasked_residual_skipped`는 구버전의 3D residual 해시를
+보수적으로 제외한 횟수다. 기존 해시에서 유효 블록만 복원할 수는 없다.
+요청 번호는 P7의 실제 비교 대상에 맞춘다. 새 자료에서는
+`attn_res_live_blocks`가 레이어별 입력/출력 유효 블록 수를 기록한다.
+빈 객체이면 Attention Residual 경로가 활성화되지 않았다. 기존
+2D residual은 그대로 기록한다. 새 자료에서는 keyword 입력과
+layer 0의 attention 입출력, o_proj 입출력, RMSNorm 및 MLP 경계도 기록한다.
+Attention Residual 경로의 함수형 norm은 RMSNorm 모듈 훅을 우회할 수
+있으므로 attention/MLP 입력을 함께 확인한다.
+
+trace schema가 다른 기록은 직접 비교하지 않는다. 정상 모델 연산과
+미사용 버퍼 구분을 위한 진단 변경이며 모델의 버퍼를 초기화하거나
+커널, 추론 수식, 기본 기동 설정을 변경하지 않는다. 추론 결과 변동
+자체는 별도 조사 대상이다.

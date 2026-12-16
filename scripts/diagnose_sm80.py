@@ -71,6 +71,12 @@ def compare(records, a, b):
                 counts["unmatched_step"] += 1
                 continue
             x,y = left[key],right[key]
+            if x.get("trace_schema",1) != y.get("trace_schema",1):
+                counts["incompatible_trace_schema"] += 1
+                continue
+            if x.get("attn_res_live_blocks",{}) != y.get("attn_res_live_blocks",{}):
+                counts["incompatible_residual_blocks"] += 1
+                continue
             if not x["complete"] or not y["complete"]:
                 counts["incomplete_layer_hooks"] += 1
                 continue
@@ -81,6 +87,14 @@ def compare(records, a, b):
                 continue
             matched += 1
             for j,(u,v) in enumerate(zip(x["trace"],y["trace"])):
+                # Legacy records hashed entire block-residual allocations.
+                # Future blocks are intentionally unwritten, so their hash
+                # cannot establish a difference in the model's live state.
+                # Old records contain no per-layer valid-block count.
+                if (x.get("trace_schema",1) == 1 and u["name"] in ("input2","output2")
+                        and len(u["shape"]) == 3):
+                    counts["legacy_unmasked_residual_skipped"] += 1
+                    continue
                 if u["bits"] == v["bits"]:
                     continue
                 reason = ("order_only" if u["multiset"] == v["multiset"] else

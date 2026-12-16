@@ -17,8 +17,9 @@ def count_window(key):
 class TextRoute:
     def __init__(self):
         self.text_id = None
+        self.image = False
 
-    def select(self, step):
+    def select(self, step, allow_images=False):
         if self.text_id in step.finished_req_ids:
             self.text_id = None
         new = step.scheduled_new_reqs
@@ -27,19 +28,25 @@ class TextRoute:
             self.text_id = None
             if len(new) == 1:
                 req = new[0]
-                if (getattr(req, "mm_features", None) == []
+                features = getattr(req, "mm_features", None)
+                self.image = bool(allow_images and isinstance(features, list) and features
+                                  and all(getattr(f, "modality", None) == "image" for f in features))
+                if ((features == [] or self.image)
                         and getattr(req, "prompt_embeds", None) is None
                         and getattr(req, "prompt_token_ids", None) is not None
                         and getattr(req, "num_computed_tokens", None) == 0):
                     self.text_id = req.req_id
-        if getattr(step, "scheduled_encoder_inputs", None) or len(ids) > 1:
+        enc = getattr(step, "scheduled_encoder_inputs", None)
+        if (len(ids) > 1 or (enc and not (allow_images and self.image
+                and isinstance(enc, dict) and set(enc) == {self.text_id}))
+                or (self.image and not allow_images)):
             self.text_id = None
         return self.text_id is not None and len(ids) == 1 and self.text_id in ids
 
 
 @contextmanager
 def route_scope(enabled, report=None):
-    counts = dict(stock=0, attempted=0, handled=0) if report else None
+    counts = dict(stock=0, attempted=0, handled=0, paged=0) if report else None
     scope = _counts.set(counts)
     token = text_prefill.set(enabled)
     try:

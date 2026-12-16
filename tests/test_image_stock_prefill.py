@@ -92,5 +92,42 @@ class TestImageStock(unittest.TestCase):
         with route.route_scope(False, report):
             pass
         self.assertEqual(events, [
-            (False, dict(stock=1, attempted=0, handled=0)),
-            (True, dict(stock=0, attempted=1, handled=1))])
+            (False, dict(stock=1, attempted=0, handled=0, paged=0)),
+            (True, dict(stock=0, attempted=1, handled=1, paged=0))])
+
+    def test_fast_image_chunks(self):
+        r = route.TextRoute()
+        feature = NS(modality="image", data=None)
+        for count in (1, 2):
+            s = step("img", [feature]*count)
+            s.scheduled_encoder_inputs = {"img": list(range(count))}
+            self.assertFalse(route.TextRoute().select(s))
+            self.assertTrue(r.select(s, True))
+            self.assertTrue(r.image)
+            self.assertTrue(r.select(step("img"), True))
+            self.assertFalse(r.select(step("other"), True))
+            self.assertTrue(r.select(step("txt", []), True))
+            self.assertFalse(r.image)
+        for features in ([feature, NS(modality="video")], [object()], [NS(modality="audio")]):
+            self.assertFalse(r.select(step("img", features), True))
+        self.assertFalse(r.select(step("img", [feature], 100), True))
+        bad = step("img", [feature])
+        bad.scheduled_encoder_inputs = {"other":[0]}
+        self.assertFalse(r.select(bad, True))
+
+    def test_fast_launch(self):
+        base = ("--layout 4n-tp8-pp4 --head localhost --model dummy --seqs 1 "
+                "--spec 4 --draft dummy --experimental-spec-pp --marlin-situ-qdq "
+                "--pack-dsa --fused-markov --image-fast-prefill --image-route-stats ")
+        for rank in range(4):
+            for mode, graph in (("guarded","decode"),("shadow","eager")):
+                args = base + f"--rank {rank} --graph {graph} --prefill-shard {mode}-rows "
+                for paged in ("", "--prefill-paged-kv "+mode):
+                    flags = args+"--prefill-key-reuse "+paged
+                    cmd = launch.command(launch.parser().parse_args(flags.split()))
+                    self.assertNotIn("--language-model-only", cmd)
+        for opt in ("", "--prefill-key-reuse --image-stock-prefill",
+                    "--prefill-key-reuse --text-only", "--prefill-key-reuse --prefix",
+                    "--prefill-key-reuse --graph decode", "--prefill-key-reuse --seqs 2"):
+            with self.assertRaises(ValueError):
+                launch.command(launch.parser().parse_args((args+opt).split()))

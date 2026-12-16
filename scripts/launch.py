@@ -98,17 +98,24 @@ def command(a):
         raise ValueError("TP indexer sharding requires C1 TP8 PP3/4 text DSpark, no EP/pair/static PP")
     if getattr(a, "decode_direct_select", False) and not a.tp_indexer_shard.startswith("context-merge"):
         raise ValueError("--decode-direct-select requires a context-merge variant")
-    if getattr(a, "image_route_stats", False) and not getattr(a, "image_stock_prefill", False):
-        raise ValueError("--image-route-stats requires --image-stock-prefill")
+    fast = getattr(a, "image_fast_prefill", False)
+    if fast and (getattr(a, "image_stock_prefill", False) or a.text_only or a.prefix
+                 or a.prefill_shard not in ("guarded-rows", "shadow-rows")
+                 or not a.prefill_key_reuse or a.prefill_score_block or a.prefill_direct_bf16
+                 or a.prefill_dynamic_certificate or a.prefill_long_context_only
+                 or a.prefill_audit_scope is not None or a.tp_indexer_shard != "off"):
+        raise ValueError("image-fast-prefill requires vision, row mode and key reuse without prefix or decode sharding")
+    if getattr(a, "image_route_stats", False) and not fast and not getattr(a, "image_stock_prefill", False):
+        raise ValueError("--image-route-stats requires an image routing mode")
     mm_stock = getattr(a, "image_stock_prefill", False)
     if mm_stock and (a.text_only or a.prefill_shard != "guarded-rows"
                      or a.tp_indexer_shard != "off" or a.prefill_score_block
                      or a.prefill_direct_bf16 or a.prefix):
         raise ValueError("image-stock-prefill requires guarded-rows without text-only, decode sharding, streaming, direct BF16 or prefix caching")
     if a.prefill_shard != "off" and (tp != 8 or pp not in (3,4)
-            or a.seqs != 1 or (not a.text_only and not mm_stock) or a.ep or a.pp_static != "off"
+            or a.seqs != 1 or (not a.text_only and not mm_stock and not fast) or a.ep or a.pp_static != "off"
             or (a.prefill_shard.startswith("shadow") and a.graph != "eager")):
-        raise ValueError("Prefill sharding requires --text-only or --image-stock-prefill, C1 TP8 PP3/4, no EP/static PP; shadow requires eager")
+        raise ValueError("Prefill sharding requires --text-only or an image routing mode, C1 TP8 PP3/4, no EP/static PP; shadow requires eager")
     if (a.prefill_direct_bf16 or a.prefill_key_reuse) and a.prefill_shard == "off":
         raise ValueError("prefill codec/key reuse requires an explicit prefill sharding mode")
     if a.prefill_local_pair != "off" and (tp != 8 or pp not in (3,4)
@@ -162,7 +169,7 @@ def command(a):
             or a.seqs != 1 or tp != 8 or pp not in (3,4) or a.ep or a.prefill_paged_kv != "off"):
         raise ValueError("window profiling requires eager C1 text TP8 PP3/4 dense prefill")
     if a.prefill_paged_kv != "off" and (tp != 8 or pp not in (3,4)
-            or a.seqs != 1 or not a.text_only or a.ep or a.pp_static != "off"
+            or a.seqs != 1 or (not a.text_only and not fast) or a.ep or a.pp_static != "off"
             or (a.prefill_shard != "off" and (
                 a.prefill_shard != a.prefill_paged_kv + "-rows"
                 or not a.prefill_key_reuse or a.prefill_score_block
@@ -282,6 +289,8 @@ def parser():
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
     p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused","context-merge-balanced", "context-merge-balanced-offset"], default="off",
                    help="experimental DSA decode: guarded rows/context-merge preserve stock on ambiguous boundaries")
+    p.add_argument("--image-fast-prefill", action="store_true",
+                   help="experimental C1 row sharding after image embedding; unknown requests use stock")
     p.add_argument("--image-route-stats", action="store_true",
                    help="log prefill window counts per worker step without prompt data")
     p.add_argument("--decode-direct-select", action="store_true",
@@ -377,7 +386,7 @@ def main():
         env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
     env['KIMI_SM80_IMAGE_STATS']='1' if a.image_route_stats else '0'
     env['KIMI_SM80_DIRECT_SELECT']='1' if a.decode_direct_select else '0'
-    env['KIMI_SM80_IMAGE_STOCK']='1' if a.image_stock_prefill else '0'
+    env['KIMI_SM80_IMAGE_STOCK']='2' if a.image_fast_prefill else '1' if a.image_stock_prefill else '0'
     env['KIMI_SM80_PREFILL_SHARD']=a.prefill_shard
     env['KIMI_SM80_PREFILL_DIRECT_BF16']='1' if a.prefill_direct_bf16 else '0'
     env['KIMI_SM80_PREFILL_KEY_REUSE']='1' if a.prefill_key_reuse else '0'

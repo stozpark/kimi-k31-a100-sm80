@@ -1653,16 +1653,22 @@ class Worker(WorkerBase):
 
         layer_profiler = self._sm80_pp_layer_profiler
         mm_scope = nullcontext()
-        if os.environ.get("KIMI_SM80_IMAGE_STOCK") == "1":
+        policy = os.environ.get("KIMI_SM80_IMAGE_STOCK")
+        if policy in ("1", "2"):
             from vllm.v1.attention.ops.sm80_mm_route import TextRoute, route_scope
             if not hasattr(self, "_sm80_text_route"):
                 self._sm80_text_route = TextRoute()
+            eligible = self._sm80_text_route.select(scheduler_output, allow_images=policy == "2")
             report = None
             if os.environ.get("KIMI_SM80_IMAGE_STATS") == "1":
                 def report(enabled, counts):
+                    if policy == "2":
+                        logger.info("SM80 prefill rank=%s route=%s counts=%s", self.rank,
+                                    ("image" if self._sm80_text_route.image else "text") if enabled else "stock", counts)
+                        return
                     logger.info("SM80 prefill rank=%s text_eligible=%s stock=%d attempted=%d handled=%d",
                                 self.rank, enabled, counts["stock"], counts["attempted"], counts["handled"])
-            mm_scope = route_scope(self._sm80_text_route.select(scheduler_output), report)
+            mm_scope = route_scope(eligible, report)
         with (mm_scope, self.annotate_profile(scheduler_output),
               layer_profiler.observe(scheduler_output) if layer_profiler is not None else nullcontext()):
             output = self.model_runner.execute_model(

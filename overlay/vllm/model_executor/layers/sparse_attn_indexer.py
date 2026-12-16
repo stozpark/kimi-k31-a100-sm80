@@ -991,6 +991,11 @@ def sparse_attn_indexer(
             if q_scale is not None:
                 prefill_q_scale = q_scale[indices]
         paged_prefill = os.environ.get("KIMI_SM80_PREFILL_PAGED_KV", "off")
+        image_policy = os.environ.get("KIMI_SM80_IMAGE_STOCK")
+        if image_policy in ("1", "2"):
+            from vllm.v1.attention.ops.sm80_mm_route import text_prefill
+            if not text_prefill.get():
+                paged_prefill = "off"
         gather_stale = False
         if paged_prefill != "off":
             from vllm.v1.attention.ops.sm80_prefill_paged import needs_gather, run_chunk
@@ -1034,6 +1039,9 @@ def sparse_attn_indexer(
                 ):
                     # A later stock chunk may be marked skip_kv_gather.
                     # Conservatively invalidate the scratch even after shadow.
+                    if image_policy == "2":
+                        from vllm.v1.attention.ops.sm80_mm_route import count_window as paged_count
+                        paged_count("paged")
                     gather_stale = True
                     continue
             gather_needed = (not chunk.skip_kv_gather if paged_prefill == "off"
@@ -1147,7 +1155,7 @@ def sparse_attn_indexer(
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
                         prefill_shard = os.environ.get("KIMI_SM80_PREFILL_SHARD", "off")
                         count_window = None
-                        if os.environ.get("KIMI_SM80_IMAGE_STOCK") == "1":
+                        if image_policy in ("1", "2"):
                             if os.environ.get("KIMI_SM80_IMAGE_STATS") == "1":
                                 from vllm.v1.attention.ops.sm80_mm_route import count_window
                             from vllm.v1.attention.ops.sm80_mm_route import text_prefill

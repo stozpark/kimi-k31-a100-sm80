@@ -1332,10 +1332,15 @@ def sparse_attn_indexer(
                     num_positions=max_model_len,
                     direct_max_rows=dcp_direct_topk_max_rows,
                 )
+            if os.environ.get("KIMI_SM80_DIAG_DIR"):
+                from vllm.v1.worker.sm80_diagnostics import sample
+                sample("prefill_raw", topk_indices, ids=True)
             if trial is not None:
                 trial.finish(topk_indices, k_cache_prefix, chunk.max_seqlen_k)
             elif sort_prefill:
                 canonicalize_(topk_indices)
+            if os.environ.get("KIMI_SM80_DIAG_DIR"):
+                sample("prefill_published", topk_indices, ids=True)
             # Free this chunk's logits before the next chunk allocates its own.
             del logits
 
@@ -1457,6 +1462,9 @@ def sparse_attn_indexer(
                         start,
                         end,
                     )
+                if os.environ.get("KIMI_SM80_DIAG_DIR"):
+                    from vllm.v1.worker.sm80_diagnostics import sample
+                    sample("decode_ids", topk_indices_buffer[:num_decode_tokens,:topk_tokens], ids=True)
                 return topk_indices_buffer
         # With localized (DCP) seq_lens a row scores only this rank's KV
         # shard: size its logits by that, not by the whole model length.
@@ -1488,6 +1496,9 @@ def sparse_attn_indexer(
                 topk_backend, attn_metadata_narrowed.max_seq_len, get_tp_group(),
                 audit_layer=k_cache_prefix,
             ):
+                if os.environ.get("KIMI_SM80_DIAG_DIR"):
+                    from vllm.v1.worker.sm80_diagnostics import sample
+                    sample("decode_ids", topk_indices_buffer[:num_decode_tokens,:topk_tokens], ids=True)
                 return topk_indices_buffer
         if current_platform.is_xpu():
             if padded_q_scale is not None:
@@ -1623,6 +1634,9 @@ def sparse_attn_indexer(
                 topk_indices
             )
 
+        if os.environ.get("KIMI_SM80_DIAG_DIR"):
+            from vllm.v1.worker.sm80_diagnostics import sample
+            sample("decode_ids", topk_indices_buffer[:num_decode_tokens,:topk_tokens], ids=True)
     return topk_indices_buffer
 
 

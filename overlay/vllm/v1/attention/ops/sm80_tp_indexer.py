@@ -67,9 +67,13 @@ def validate_startup(config) -> None:
             ("KIMI_SM80_KDA_PREFILL_PLAN","off"),
             ("KIMI_SM80_TOPK_PROBE",""), ("KIMI_SM80_SORT_PREFILL","0"),
             ("KIMI_SM80_PROBE_SPEC","0"),
+            ("KIMI_SM80_KDA_INTEGRATED","0"), ("KIMI_SM80_DIAG_DIR",""),
+            ("KIMI_SM80_DIAG_KERNELS","0"),
         ))
         specs = [None]*world.world_size
         dist.all_gather_object(specs, pp_flags, group=world.cpu_group)
+        if any(x[11:] != specs[0][11:] for x in specs):
+            raise RuntimeError("KDA integration or diagnostic settings differ across ranks")
         if any(x[8] or x[9] != "0" for x in specs) and any(x[8:] != specs[0][8:] for x in specs):
             raise RuntimeError("top-k probe configuration differs across ranks")
         if any(x[0] != "off" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "off" for x in specs) and any(x != specs[0] for x in specs):
@@ -116,17 +120,30 @@ def validate_startup(config) -> None:
     kda_plan = os.environ.get("KIMI_SM80_KDA_PREFILL_PLAN","off")
     if kda_plan not in ("off","metadata","metadata-store"):
         raise RuntimeError("invalid KDA prefill plan mode")
+    integrated = os.environ.get("KIMI_SM80_KDA_INTEGRATED","0")
+    if integrated not in ("0","1") or (integrated == "1" and kda_plan == "off"):
+        raise RuntimeError("invalid KDA integration flag")
     if kda_plan != "off":
+        if integrated == "1":
+            from vllm.config import CUDAGraphMode
+            if (config.model_config.enforce_eager
+                    or config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+                    or prefill != "guarded-rows" or prefill_reuse != "1"
+                    or score_block != "0" or prefill_codec != "0" or mode != "off"
+                    or long_context_only != "0" or dynamic_certificate != "0"
+                    or os.environ.get("KIMI_SM80_TOPK_PROBE")
+                    or os.environ.get("KIMI_SM80_SORT_PREFILL","0") != "0"):
+                raise RuntimeError("integrated KDA requires decode-only graphs and guarded row reuse")
         from vllm.v1.worker.sm80_memory import c1_config
         if (not current_platform.is_cuda() or not current_platform.is_device_capability(80)
-                or not c1_config(config) or not config.model_config.enforce_eager
+                or not c1_config(config) or (integrated == "0" and not config.model_config.enforce_eager)
                 or getattr(config.model_config.hf_config, "model_type", None)
                     not in ("kimi_k3", "kimi_k31")
                 or config.model_config.hf_text_config.num_hidden_layers != 93
-                or prefill != "off" or local_pair != "off" or paged_prefill != "off"
+                or (integrated == "0" and prefill != "off") or local_pair != "off" or paged_prefill != "off"
                 or os.environ.get("KIMI_SM80_STATIC_PP","off") != "off"
                 or os.environ.get("VLLM_ENABLE_STARTUP_PLAN","0") != "0"):
-            raise RuntimeError("KDA prefill plan requires isolated eager Kimi C1 TP8 PP3/4")
+            raise RuntimeError("invalid KDA prefill plan configuration for Kimi C1 TP8 PP3/4")
         if not all(in_the_same_node_as(tp.cpu_group,source_rank=0)):
             raise RuntimeError("KDA prefill plan requires node-local TP8")
     tight = os.environ.get("KIMI_SM80_C1_INDEXER_WORKSPACE", "0")

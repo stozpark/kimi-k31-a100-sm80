@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton sparse MLA attention backend for CUDA SM80+ (including Ampere)."""
 
+import os
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -239,7 +240,7 @@ class TritonMLASparseImpl(SparseMLACommonImpl[TritonMLASparseMetadata]):
             q_tensor = q
 
         kv_rows, _ = flat_kv_row_view(kv_cache, block_size)
-        return triton_mla_sparse_fwd(
+        result = triton_mla_sparse_fwd(
             q_tensor,
             kv_rows,
             topk_indices,
@@ -247,3 +248,7 @@ class TritonMLASparseImpl(SparseMLACommonImpl[TritonMLASparseMetadata]):
             kv_lora_rank=self.kv_lora_rank,
             return_lse=self.need_to_return_lse_for_decode,
         )
+        if os.environ.get("KIMI_SM80_DIAG_DIR"):
+            from vllm.v1.worker.sm80_diagnostics import sample
+            sample("sparse_mla", result[0] if isinstance(result, tuple) else result)
+        return result

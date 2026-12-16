@@ -778,6 +778,10 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
         assert self.w2_scale is not None
 
         hidden_states = self._maybe_emulate_act_quant(hidden_states)
+        if os.environ.get("KIMI_SM80_DIAG_DIR"):
+            from vllm.v1.worker.sm80_diagnostics import sample
+            sample("moe_ids", topk_ids, ids=True)
+            sample("moe_weights", topk_weights)
         hooked = self._uses_post_gemm2_hook(hidden_states.shape[0])
         ctx = self._lora_context
         if hooked and (apply_router_weight_on_input or ctx is not None):

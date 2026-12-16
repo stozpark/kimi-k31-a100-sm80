@@ -7,6 +7,11 @@
   ],
   "files": [
     {
+      "path": "vllm/v1/worker/sm80_diagnostics.py",
+      "base_blob": null,
+      "origin": "Opt-in C1 sampled tensor fingerprints and kernel profiling"
+    },
+    {
       "path": "vllm/v1/attention/ops/sm80_topk_probe.py",
       "base_blob": null,
       "origin": "Opt-in prefill top-k canonical ordering and controlled A-F diagnosis"

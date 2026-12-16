@@ -631,6 +631,8 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 and current_platform.is_cuda()
                 and current_platform.is_device_capability(80)):
             from vllm.models.kimi_k3.nvidia.ops.sm80_kda_prefill_plan import build_plan
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("KDA prefill planning during graph capture")
             sm80_prefill_plan = build_plan(
                 plan_mode, non_spec_query_start_loc_cpu,
                 non_spec_query_start_loc, num_prefill_tokens)

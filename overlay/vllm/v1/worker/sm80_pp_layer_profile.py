@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Debug-only eager Kimi layer timing; no scheduling or arithmetic changes."""
 import json
+import os
 from contextlib import contextmanager
 
 import torch
@@ -54,6 +55,11 @@ class LayerProfiler:
         pp,tp = get_pp_group(),get_tp_group()
         self.stage,self.pp,self.tp_rank,self.tp = pp.rank_in_group,pp.world_size,tp.rank_in_group,tp.world_size
         self.device,self.config = device,config
+        self.diag = None
+        if directory := os.environ.get("KIMI_SM80_DIAG_DIR"):
+            from vllm.v1.worker.sm80_diagnostics import Diagnostics
+            self.diag = Diagnostics(directory, self.stage, self.tp_rank,
+                                    os.environ.get("KIMI_SM80_DIAG_KERNELS") == "1")
         self.emit = emit or (lambda x: init_logger(__name__).info(
             "SM80_PP_LAYER_PROFILE %s",json.dumps(x,sort_keys=True)))
         matches = [m for m in model.modules() if type(m).__name__ == "KimiLinearModel"
@@ -75,9 +81,9 @@ class LayerProfiler:
         self.active = None
         for i in range(self.lo,self.hi):
             self.handles.append(base.layers[i].register_forward_pre_hook(
-                lambda m,args,i=i: self._begin_layer(i)))
+                lambda m,args,i=i: self._begin_layer(i,args)))
             self.handles.append(base.layers[i].register_forward_hook(
-                lambda m,args,out,i=i: self._end_layer(i)))
+                lambda m,args,out,i=i: self._end_layer(i,out)))
             if self.component_enabled:
                 layer = base.layers[i]
                 self.mlp_types[i] = type(layer.mlp).__name__
@@ -141,23 +147,41 @@ class LayerProfiler:
         e.record(current)
         return e
 
-    def _begin_layer(self,i):
+    def _begin_layer(self,i,args=()):
         if self.active is not None:
             if i in self.active:
                 raise RuntimeError("PP layer profile duplicate layer call")
             self.active[i] = [self._event(),None]
+            if self.diag is not None:
+                from vllm.v1.worker.sm80_diagnostics import sample
+                self.diag.layer = i
+                for j,arg in enumerate(args):
+                    if isinstance(arg, torch.Tensor) and arg.is_floating_point():
+                        sample(f"input{j}",arg)
 
-    def _end_layer(self,i):
+    def _end_layer(self,i,out=None):
         if self.active is not None:
             if i not in self.active or self.active[i][1] is not None:
                 raise RuntimeError("PP layer profile missing/duplicate start")
             self.active[i][1] = self._event()
+            if self.diag is not None:
+                from vllm.v1.worker.sm80_diagnostics import sample
+                for j,x in enumerate(out if isinstance(out,(list,tuple)) else (out,)):
+                    sample(f"output{j}", x)
+                self.diag.layer = None
 
     @contextmanager
     def observe(self, scheduler_output):
         self.step += 1
         shape = scheduled_shape(scheduler_output)
         c = self.config
+        if self.diag is not None:
+            if not self.diag.select(scheduler_output,shape,c) or torch.cuda.is_current_stream_capturing():
+                yield
+                return
+            with self.diag.capture(shape), self._measure(shape,c):
+                yield
+            return
         if (shape is None or shape["phase"] != c["phase"]
                 or not c["low"] <= shape["context_after"] <= c["high"]
                 or self.samples >= c["limit"]):
@@ -167,6 +191,11 @@ class LayerProfiler:
         if (self.eligible-1)%c["every"] or torch.cuda.is_current_stream_capturing():
             yield
             return
+        with self._measure(shape,c):
+            yield
+
+    @contextmanager
+    def _measure(self,shape,c):
         self.stream_id = torch.cuda.current_stream(self.device).cuda_stream
         self.active = {}
         self.parts = {} if self.component_enabled else None
@@ -184,11 +213,15 @@ class LayerProfiler:
             if self.parts is not None:
                 for entry in layers:
                     entry["components"] = self._component_record(entry["layer"])
-            self.emit(dict(schema=1,label=c["label"],step=self.step,
+            record = dict(schema=1,label=c["label"],step=self.step,
                            component_profile=self.component_enabled,
                            stage=self.stage,pp=self.pp,tp_rank=self.tp_rank,tp=self.tp,
                            start_layer=self.lo,end_layer=self.hi,complete=complete,
-                           stage_span_ms=start.elapsed_time(end),layers=layers,**shape))
+                           stage_span_ms=start.elapsed_time(end),layers=layers,**shape)
+            if self.diag is None:
+                self.emit(record)
+            else:
+                self.diag.record = record
             # Specialized decode can bypass module hooks. Explicit incomplete
             # records are not silently turned into per-layer timing estimates.
         finally:

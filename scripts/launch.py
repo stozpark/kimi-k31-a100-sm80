@@ -13,6 +13,12 @@ LAYOUTS = {"3n-tp8-pp3": (3, 8, 3), "4n-tp8-pp4": (4, 8, 4),
 
 def command(a):
     nodes, tp, pp = LAYOUTS[a.layout]
+    if a.diagnose_kernels and not a.diagnose_dir:
+        raise ValueError("kernel collection requires --diagnose-dir")
+    if a.diagnose_dir:
+        if (not pathlib.Path(a.diagnose_dir).is_absolute() or a.prefix or a.pp_layer_profile
+                or a.pp_profile_phase != "prefill" or a.graph != "eager"):
+            raise ValueError("diagnostics need a fresh absolute directory, eager, no prefix or separate layer profile")
     if a.sort_prefill_topk or a.topk_probe:
         if (tp != 8 or pp not in (3, 4) or a.seqs != 1 or not a.text_only or a.ep
                 or a.prefix or a.pp_static != "off" or a.prefill_paged_kv != "off"
@@ -50,11 +56,17 @@ def command(a):
         raise ValueError("Markov tile tuning needs C1 fused Markov speculation")
     if a.moe_mma and tp not in (8,16):
         raise ValueError("SM80 MMA MoE is qualified for testing on TP8/16 only")
-    if a.kda_prefill_plan != "off" and (a.graph != "eager" or tp != 8
+    if a.kda_integrated and (a.kda_prefill_plan == "off" or a.graph != "decode"
+            or a.prefill_shard != "guarded-rows" or not a.prefill_key_reuse
+            or a.prefill_score_block or a.prefill_direct_bf16 or a.prefill_long_context_only
+            or a.prefill_dynamic_certificate or a.tp_indexer_shard != "off"
+            or a.prefix or a.topk_probe or a.sort_prefill_topk):
+        raise ValueError("integrated KDA requires graph decode + guarded-rows + key reuse, no other indexer experiments")
+    if a.kda_prefill_plan != "off" and ((not a.kda_integrated and a.graph != "eager") or tp != 8
             or pp not in (3,4) or a.seqs != 1 or not a.text_only or a.ep
-            or a.pp_static != "off" or a.prefill_shard != "off"
+            or a.pp_static != "off" or (not a.kda_integrated and a.prefill_shard != "off")
             or a.prefill_local_pair != "off" or a.prefill_paged_kv != "off"):
-        raise ValueError("KDA prefill plan requires isolated eager C1 TP8 PP3/4 text")
+        raise ValueError("KDA requires C1 TP8 PP3/4 text with isolated eager or explicit --kda-integrated")
     if a.native_kda and a.spec:
         raise ValueError("native fused KDA is non-speculative only")
     if a.draft_head != "none" and not a.spec:
@@ -126,7 +138,7 @@ def command(a):
             or tp != 8 or pp not in (3,4) or a.seqs != 1 or not a.text_only or a.ep
             or a.prefill_shard.startswith("shadow") or a.prefill_local_pair == "shadow"
             or a.prefill_window_profile != "off"
-            or a.pp_layer_profile or a.prefill_paged_kv != "off"):
+            or a.pp_layer_profile or a.diagnose_dir or a.prefill_paged_kv != "off"):
         raise ValueError("prefill regression trace requires isolated eager C1 TP8 PP3/4 Nsight run")
     if a.prefill_score_block and a.prefill_shard not in ("shadow-rows", "guarded-rows"):
         raise ValueError("streaming prefill selection requires strict row fallback mode")
@@ -139,9 +151,9 @@ def command(a):
     if (a.c1_indexer_workspace or a.memory_report) and (tp != 8 or pp not in (3,4)
             or a.seqs != 1 or not a.text_only or a.ep):
         raise ValueError("memory experiment requires C1 TP8 PP3/4 text, no EP")
-    if a.pp_profile_components and (not a.pp_layer_profile or a.pp_profile_phase != "prefill"):
+    if a.pp_profile_components and (not (a.pp_layer_profile or a.diagnose_dir) or a.pp_profile_phase != "prefill"):
         raise ValueError("component profiling requires a prefill layer profile")
-    if a.pp_layer_profile:
+    if a.pp_layer_profile or a.diagnose_dir:
         low, high = a.pp_profile_context
         if (a.graph != "eager" or a.seqs != 1 or not a.text_only
                 or tp != 8 or pp not in (3,4) or a.ep or a.pp_static != "off"
@@ -150,7 +162,7 @@ def command(a):
                 or a.tp_indexer_audit or a.nsys_output
                 or not 1 <= a.pp_profile_every <= 1000000
                 or not 1 <= a.pp_profile_limit <= 1000000
-                or not 0 <= low <= high <= 2**30 or len(a.pp_layer_profile)>128):
+                or not 0 <= low <= high <= 2**30 or len(a.pp_layer_profile or "")>128):
             raise ValueError("PP layer profiling requires separate eager C1 TP8 PP3/4 text run with valid sampling settings")
     if a.prefill_audit_scope is not None:
         limit, low, high = a.prefill_audit_scope
@@ -241,6 +253,9 @@ def parser():
     p.add_argument("--topk-probe", metavar="SHARED_DIR", help="isolated A-E or F diagnostics")
     p.add_argument("--memory-report", action="store_true",
                    help="debug allocator and graph memory breakdown, fresh profiling only")
+    p.add_argument("--diagnose-dir", help="fresh shared output directory for both eager phases")
+    p.add_argument("--diagnose-kernels", action="store_true", help="profile one step per phase on TP0 of each stage")
+    p.add_argument("--kda-integrated", action="store_true", help="experimental KDA + guarded-rows + decode graphs")
     p.add_argument("--pp-layer-profile", metavar="LABEL", help="debug-only layer event profile; unique label per run")
     p.add_argument("--pp-profile-components", action="store_true",
                    help="include nested attention/MLP/indexer timing in sampled prefill layer profile")
@@ -382,6 +397,13 @@ def main():
     env['KIMI_SM80_PREFILL_REGRESSION_TRACE']='1' if a.prefill_regression_trace else '0'
     env['KIMI_SM80_PREFILL_AUDIT_SCOPE']=':'.join(map(str,a.prefill_audit_scope)) if a.prefill_audit_scope is not None else 'off'
     env['KIMI_SM80_PREFILL_WINDOW_PROFILE']=a.prefill_window_profile
+    env["KIMI_SM80_DIAG_DIR"] = a.diagnose_dir or ""
+    env["KIMI_SM80_DIAG_KERNELS"] = str(int(a.diagnose_kernels))
+    env["KIMI_SM80_KDA_INTEGRATED"] = str(int(a.kda_integrated))
+    if a.diagnose_dir:
+        pathlib.Path(a.diagnose_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+        a.pp_layer_profile = "diagnostics"
+        a.pp_profile_components = True
     env['KIMI_SM80_PP_LAYER_PROFILE']=json.dumps(dict(label=a.pp_layer_profile,phase=a.pp_profile_phase,every=a.pp_profile_every,limit=a.pp_profile_limit,low=a.pp_profile_context[0],high=a.pp_profile_context[1],components=a.pp_profile_components),sort_keys=True) if a.pp_layer_profile else 'off'
     env['KIMI_SM80_PREFILL_SCORE_BLOCK']=str(a.prefill_score_block)
     env['KIMI_SM80_PREFILL_FUSED_SCORE']='1' if a.prefill_fused_score else '0'

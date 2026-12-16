@@ -94,10 +94,14 @@ def command(a):
         raise ValueError("DSpark+PP is unverified on SM80: require --experimental-spec-pp")
     fast = getattr(a, "image_fast_prefill", False)
     if getattr(a, "adaptive_spec", False) and (
-            a.spec != 4 or a.draft_mode != "greedy-standard" or a.seqs != 1
-            or a.graph != "eager" or a.fused_markov or a.pp_static != "off"
+            a.spec != 4 or a.draft_mode not in ("greedy-standard","probabilistic-standard") or a.seqs != 1
+            or a.fused_markov or a.pp_static != "off"
             or a.fused_kda_verify or tp != 8 or pp not in (3,4)):
-        raise ValueError("adaptive-spec needs synchronous eager C1 TP8 PP3/4 spec4 greedy-standard, no fused Markov/KDA or static PP")
+        raise ValueError("adaptive-spec needs synchronous C1 TP8 PP3/4 spec4 standard rejection, no fused Markov/KDA or static PP")
+    if getattr(a,"small_m_tile","auto") != "auto" and not (
+            tp == 8 and not a.ep and a.seqs == 1 and a.moe == "marlin"
+            and a.marlin_situ_qdq and not a.moe_mma and not a.fused_moe):
+        raise ValueError("small-m-tile requires TP8 C1 Marlin SiTU QDQ without EP or custom MoE")
     if getattr(a,"small_m_warps",4) != 4 and not a.marlin_route_align:
         raise ValueError("small-m-warps requires --marlin-route-align")
     if a.tp_indexer_shard != "off" and (tp != 8 or pp not in (3,4)
@@ -207,7 +211,9 @@ def command(a):
            "--enable-prefix-caching" if a.prefix else "--no-enable-prefix-caching"]
     if getattr(a,"adaptive_spec",False):
         cmd += ["--no-async-scheduling", "--scheduler-cls",
-                "vllm.v1.core.sched.sm80_budget.SM80BudgetScheduler"]
+                "vllm.v1.core.sched.sm80_budget." + (
+                    "ProbabilisticBudgetScheduler" if a.draft_mode == "probabilistic-standard"
+                    else "SM80BudgetScheduler")]
     if a.nsys_output:
         if a.nsys_delay < 0 or a.nsys_steps < 1:
             raise ValueError("invalid Nsight capture iteration bounds")
@@ -300,7 +306,9 @@ def parser():
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
     p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused","context-merge-balanced", "context-merge-balanced-offset"], default="off",
                    help="experimental DSA decode: guarded rows/context-merge preserve stock on ambiguous boundaries")
-    p.add_argument("--adaptive-spec", action="store_true", help="experimental eager greedy DSpark 2/4 budget")
+    p.add_argument("--adaptive-spec", action="store_true", help="experimental synchronous DSpark 2/4 standard rejection budget")
+    p.add_argument("--small-m-tile", choices=("auto","64x128","128x64","128x128"), default="auto",
+                   help="experimental MXFP4 GEMM thread K x N for <=8 input tokens")
     p.add_argument("--small-m-warps", type=int, choices=[1,2,4], default=4)
     p.add_argument("--image-fast-prefill", action="store_true",
                    help="experimental C1 row sharding after image embedding; unknown requests use stock")
@@ -441,6 +449,7 @@ def main():
     env['KIMI_SM80_QDQ_INPUT']=a.qdq_input_config
     env['KIMI_SM80_QDQ_EPILOGUE']=a.qdq_epilogue_config
     env['KIMI_SM80_QDQ_ROUND']=a.qdq_round
+    env['KIMI_SM80_SMALL_M_TILE']=a.small_m_tile
     env['KIMI_SM80_ALIGN_WARPS']=str(a.small_m_warps)
     env['KIMI_SM80_MARLIN_ALIGN']='1' if a.marlin_route_align else '0'
     env['KIMI_SM80_MARKOV_BLOCK']=str(a.markov_block)

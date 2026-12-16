@@ -3,6 +3,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 
 
 class SM80BudgetScheduler(Scheduler):
+    allow_sampling = False
     _owner = None
     _budget = 4
     _misses = 0
@@ -29,6 +30,12 @@ class SM80BudgetScheduler(Scheduler):
             req = self.requests.get(rid)
             if (req is not None and req is self._owner and not req.is_prefill_chunk
                     and not req.is_finished() and req.sampling_params is not None
-                    and req.sampling_params.temperature == 0 and self._budget == 2
+                    and (self.allow_sampling or req.sampling_params.temperature == 0)
+                    and self._budget == 2
                     and len(req.spec_token_ids) == 4):
                 req.spec_token_ids = req.spec_token_ids[:2]
+
+
+class ProbabilisticBudgetScheduler(SM80BudgetScheduler):
+    """Standard rejection only. Never inspect proposed values to pick the budget."""
+    allow_sampling = True

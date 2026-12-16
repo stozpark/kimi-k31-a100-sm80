@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
+from vllm import envs
 
 import vllm._custom_ops as ops
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -63,6 +64,14 @@ from vllm.scalar_type import ScalarType, scalar_types
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+
+def _sm80_tile(tile, k, n):
+    shape = {"64x128": (64, 128), "128x64": (128, 64),
+             "128x128": (128, 128)}.get(tile)
+    if shape is None or k % shape[0] or n % shape[1]:
+        return {}
+    return dict(thread_k=shape[0], thread_n=shape[1], blocks_per_sm=1)
 
 
 def _fused_marlin_moe(
@@ -125,6 +134,14 @@ def _fused_marlin_moe(
 
     intermediate_cache2 = _resize_cache(intermediate_cache2, (M * num_topk, N))
 
+    tile = os.getenv("KIMI_SM80_SMALL_M_TILE", "auto")
+    if tile != "auto" and not (
+            1 <= M <= 8 and block_size_m == 8 and expert_map is None
+            and quant_type == scalar_types.float4_e2m1f and activation == MoEActivation.SITU
+            and hidden_states.dtype == torch.bfloat16 and hidden_states.is_cuda
+            and torch.cuda.get_device_capability(hidden_states.device) == (8, 0)
+            and not envs.VLLM_BATCH_INVARIANT):
+        tile = "auto"
     intermediate_cache1 = ops.moe_wna16_marlin_gemm(
         hidden_states,
         intermediate_cache1,
@@ -148,6 +165,7 @@ def _fused_marlin_moe(
         use_atomic_add=False,
         use_fp32_reduce=True,
         is_zp_float=False,
+        **(_sm80_tile(tile, K, w13_num_shards * N) if tile != "auto" else {}),
     )
     activation_input = intermediate_cache1.view(-1, w13_num_shards * N)
     if activation_func is None:
@@ -199,6 +217,7 @@ def _fused_marlin_moe(
         use_atomic_add=False,
         use_fp32_reduce=True,
         is_zp_float=False,
+        **(_sm80_tile(tile, N, K) if tile != "auto" else {}),
     )
 
     return output

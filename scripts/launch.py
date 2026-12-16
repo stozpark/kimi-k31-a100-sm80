@@ -96,10 +96,15 @@ def command(a):
             or a.seqs != 1 or not a.spec or not a.text_only or a.ep
             or a.mqa_pair or a.pp_static != "off"):
         raise ValueError("TP indexer sharding requires C1 TP8 PP3/4 text DSpark, no EP/pair/static PP")
+    mm_stock = getattr(a, "image_stock_prefill", False)
+    if mm_stock and (a.text_only or a.prefill_shard != "guarded-rows"
+                     or a.tp_indexer_shard != "off" or a.prefill_score_block
+                     or a.prefill_direct_bf16 or a.prefix):
+        raise ValueError("image-stock-prefill requires guarded-rows without text-only, decode sharding, streaming, direct BF16 or prefix caching")
     if a.prefill_shard != "off" and (tp != 8 or pp not in (3,4)
-            or a.seqs != 1 or not a.text_only or a.ep or a.pp_static != "off"
+            or a.seqs != 1 or (not a.text_only and not mm_stock) or a.ep or a.pp_static != "off"
             or (a.prefill_shard.startswith("shadow") and a.graph != "eager")):
-        raise ValueError("Prefill sharding requires text C1 TP8 PP3/4, no EP/static PP; shadow requires eager")
+        raise ValueError("Prefill sharding requires --text-only or --image-stock-prefill, C1 TP8 PP3/4, no EP/static PP; shadow requires eager")
     if (a.prefill_direct_bf16 or a.prefill_key_reuse) and a.prefill_shard == "off":
         raise ValueError("prefill codec/key reuse requires an explicit prefill sharding mode")
     if a.prefill_local_pair != "off" and (tp != 8 or pp not in (3,4)
@@ -129,6 +134,9 @@ def command(a):
         raise ValueError("memory experiment requires C1 TP8 PP3/4 text, no EP")
     if a.pp_profile_components and (not a.pp_layer_profile or a.pp_profile_phase != "prefill"):
         raise ValueError("component profiling requires a prefill layer profile")
+    if getattr(a, "decode_components", False) and (
+            not a.pp_layer_profile or a.pp_profile_phase != "decode"):
+        raise ValueError("--decode-components requires a decode layer profile")
     if a.pp_layer_profile:
         low, high = a.pp_profile_context
         if (a.graph != "eager" or a.seqs != 1 or not a.text_only
@@ -228,6 +236,8 @@ def parser():
     p.add_argument("--memory-report", action="store_true",
                    help="debug allocator and graph memory breakdown, fresh profiling only")
     p.add_argument("--pp-layer-profile", metavar="LABEL", help="debug-only layer event profile; unique label per run")
+    p.add_argument("--decode-components", action="store_true",
+                   help="experimental eager decode module timings; missing hooks are null")
     p.add_argument("--pp-profile-components", action="store_true",
                    help="include nested attention/MLP/indexer timing in sampled prefill layer profile")
     p.add_argument("--pp-profile-phase", choices=["prefill","decode"], default="prefill")
@@ -264,6 +274,8 @@ def parser():
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
     p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused","context-merge-balanced", "context-merge-balanced-offset"], default="off",
                    help="experimental DSA decode: guarded rows/context-merge preserve stock on ambiguous boundaries")
+    p.add_argument("--image-stock-prefill", action="store_true",
+                   help="C1: keep vision enabled, shard only known text requests")
     p.add_argument("--prefill-shard", choices=["off","shadow","guarded","shadow-rows","guarded-rows"], default="off",
                    help="experimental TP8 pure-prefill row sharding; shadow returns stock, guarded requires GPU/model qualification")
     p.add_argument("--prefill-direct-bf16", action="store_true",
@@ -351,6 +363,7 @@ def main():
     if a.c1_indexer_workspace or a.memory_report:
         env['VLLM_ENABLE_STARTUP_PLAN']='0'
         env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
+    env['KIMI_SM80_IMAGE_STOCK']='1' if a.image_stock_prefill else '0'
     env['KIMI_SM80_PREFILL_SHARD']=a.prefill_shard
     env['KIMI_SM80_PREFILL_DIRECT_BF16']='1' if a.prefill_direct_bf16 else '0'
     env['KIMI_SM80_PREFILL_KEY_REUSE']='1' if a.prefill_key_reuse else '0'
@@ -360,7 +373,7 @@ def main():
     env['KIMI_SM80_PREFILL_REGRESSION_TRACE']='1' if a.prefill_regression_trace else '0'
     env['KIMI_SM80_PREFILL_AUDIT_SCOPE']=':'.join(map(str,a.prefill_audit_scope)) if a.prefill_audit_scope is not None else 'off'
     env['KIMI_SM80_PREFILL_WINDOW_PROFILE']=a.prefill_window_profile
-    env['KIMI_SM80_PP_LAYER_PROFILE']=json.dumps(dict(label=a.pp_layer_profile,phase=a.pp_profile_phase,every=a.pp_profile_every,limit=a.pp_profile_limit,low=a.pp_profile_context[0],high=a.pp_profile_context[1],components=a.pp_profile_components),sort_keys=True) if a.pp_layer_profile else 'off'
+    env['KIMI_SM80_PP_LAYER_PROFILE']=json.dumps(dict(label=a.pp_layer_profile,phase=a.pp_profile_phase,every=a.pp_profile_every,limit=a.pp_profile_limit,low=a.pp_profile_context[0],high=a.pp_profile_context[1],components=a.pp_profile_components or a.decode_components),sort_keys=True) if a.pp_layer_profile else 'off'
     env['KIMI_SM80_PREFILL_SCORE_BLOCK']=str(a.prefill_score_block)
     env['KIMI_SM80_PREFILL_FUSED_SCORE']='1' if a.prefill_fused_score else '0'
     env['KIMI_SM80_PREFILL_PAGED_KV']=a.prefill_paged_kv

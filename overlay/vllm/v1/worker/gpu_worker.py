@@ -1652,7 +1652,13 @@ class Worker(WorkerBase):
             )
 
         layer_profiler = self._sm80_pp_layer_profiler
-        with (self.annotate_profile(scheduler_output),
+        mm_scope = nullcontext()
+        if os.environ.get("KIMI_SM80_IMAGE_STOCK") == "1":
+            from vllm.v1.attention.ops.sm80_mm_route import TextRoute, route_scope
+            if not hasattr(self, "_sm80_text_route"):
+                self._sm80_text_route = TextRoute()
+            mm_scope = route_scope(self._sm80_text_route.select(scheduler_output))
+        with (mm_scope, self.annotate_profile(scheduler_output),
               layer_profiler.observe(scheduler_output) if layer_profiler is not None else nullcontext()):
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors

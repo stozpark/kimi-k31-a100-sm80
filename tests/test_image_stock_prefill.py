@@ -1,0 +1,76 @@
+import importlib.util
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def module(path):
+    spec = importlib.util.spec_from_file_location(Path(path).stem, ROOT / path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+route = module("overlay/vllm/v1/attention/ops/sm80_mm_route.py")
+launch = module("scripts/launch.py")
+
+
+def step(key, mm=None, seen=0):
+    new = [] if mm is None else [NS(req_id=key, mm_features=mm,
+                                    num_computed_tokens=seen, prompt_token_ids=[1])]
+    return NS(num_scheduled_tokens={key: 1}, scheduled_new_reqs=new,
+              finished_req_ids=set(), scheduled_encoder_inputs={})
+
+
+class TestImageStock(unittest.TestCase):
+    def test_chunks(self):
+        r = route.TextRoute()
+        for s, expected in [(step("a"), False), (step("a", []), True),
+                            (step("a"), True), (step("b", [object()]), False),
+                            (step("b"), False), (step("c", [], 5), False),
+                            (step("d", []), True)]:
+            self.assertEqual(r.select(s), expected)
+        s = step("d")
+        s.finished_req_ids.add("d")
+        self.assertFalse(r.select(s))
+
+    def test_unknown(self):
+        for k, v in [("prompt_embeds", object()), ("mm_features", None),
+                     ("prompt_token_ids", None)]:
+            s = step("a", [])
+            setattr(s.scheduled_new_reqs[0], k, v)
+            self.assertFalse(route.TextRoute().select(s))
+        s = step("a", [])
+        s.scheduled_encoder_inputs = {"a": [0]}
+        self.assertFalse(route.TextRoute().select(s))
+        s = step("a", [])
+        s.num_scheduled_tokens["b"] = 4
+        self.assertFalse(route.TextRoute().select(s))
+
+    def test_scope(self):
+        with self.assertRaises(RuntimeError), route.route_scope(True):
+            self.assertTrue(route.text_prefill.get())
+            raise RuntimeError()
+        self.assertFalse(route.text_prefill.get())
+
+    def test_launch(self):
+        opts = ("--layout 4n-tp8-pp4 --head localhost --rank 0 --model dummy "
+                "--graph decode --prefill-shard guarded-rows --prefill-key-reuse "
+                "--spec 4 --draft dummy --experimental-spec-pp --pack-dsa "
+                "--fused-markov --marlin-situ-qdq --seqs 1 ").split()
+        def render(extra):
+            return launch.command(launch.parser().parse_args(opts + extra.split()))
+        flag = "--image-stock-prefill"
+        self.assertNotIn("--language-model-only", render(flag))
+        self.assertIn("--language-model-only", render("--text-only"))
+        for extra in ["", flag+" --text-only", flag+" --prefix", flag+" --seqs 2",
+                      flag+" --prefill-shard shadow", flag+" --tp-indexer-shard rows"]:
+            with self.assertRaises(ValueError):
+                render(extra)
+        render("--text-only --graph eager --pp-layer-profile test --pp-profile-phase decode --decode-components")
+        with self.assertRaises(ValueError):
+            render("--text-only --decode-components")
+        for mode in ("off", "rows-guarded", "context-merge-balanced-offset"):
+            render("--text-only --tp-indexer-shard "+mode)

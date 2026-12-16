@@ -64,11 +64,11 @@ def validate_startup(config) -> None:
             ("KIMI_SM80_PP_PACK_SAMPLED","0"), ("KIMI_SM80_PP_FUSED_PACK","0"),
             ("KIMI_SM80_PP_LAYER_PROFILE","off"),
             ("KIMI_SM80_C1_INDEXER_WORKSPACE","0"), ("KIMI_SM80_MEMORY_REPORT","0"),
-            ("KIMI_SM80_KDA_PREFILL_PLAN","off"),
+            ("KIMI_SM80_KDA_PREFILL_PLAN","off"), ("KIMI_SM80_IMAGE_STOCK","0"),
         ))
         specs = [None]*world.world_size
         dist.all_gather_object(specs, pp_flags, group=world.cpu_group)
-        if any(x[0] != "off" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "off" for x in specs) and any(x != specs[0] for x in specs):
+        if any(x[0] != "off" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "off" or x[8] != "0" for x in specs) and any(x != specs[0] for x in specs):
             raise RuntimeError("static PP, layer profile or memory configuration differs across world ranks")
     if tp.world_size > 1:
         flags = [None] * tp.world_size

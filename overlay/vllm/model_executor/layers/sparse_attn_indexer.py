@@ -1143,6 +1143,10 @@ def sparse_attn_indexer(
                             )
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
                         prefill_shard = os.environ.get("KIMI_SM80_PREFILL_SHARD", "off")
+                        if os.environ.get("KIMI_SM80_IMAGE_STOCK") == "1":
+                            from vllm.v1.attention.ops.sm80_mm_route import text_prefill
+                            if not text_prefill.get():
+                                prefill_shard = "off"
                         local_pair = os.environ.get("KIMI_SM80_PREFILL_LOCAL_PAIR", "off")
                         trace_prefill = (os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0") == "1"
                                          and not has_decode

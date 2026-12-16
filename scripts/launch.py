@@ -92,19 +92,27 @@ def command(a):
         raise ValueError("local pinned draft path required")
     if a.spec and pp > 1 and not a.experimental_spec_pp:
         raise ValueError("DSpark+PP is unverified on SM80: require --experimental-spec-pp")
-    if a.tp_indexer_shard != "off" and (tp != 8 or pp not in (3,4)
-            or a.seqs != 1 or not a.spec or not a.text_only or a.ep
-            or a.mqa_pair or a.pp_static != "off"):
-        raise ValueError("TP indexer sharding requires C1 TP8 PP3/4 text DSpark, no EP/pair/static PP")
-    if getattr(a, "decode_direct_select", False) and not a.tp_indexer_shard.startswith("context-merge"):
-        raise ValueError("--decode-direct-select requires a context-merge variant")
     fast = getattr(a, "image_fast_prefill", False)
-    if fast and (getattr(a, "image_stock_prefill", False) or a.text_only or a.prefix
+    if getattr(a, "adaptive_spec", False) and (
+            a.spec != 4 or a.draft_mode != "greedy-standard" or a.seqs != 1
+            or a.graph != "eager" or a.fused_markov or a.pp_static != "off"
+            or a.fused_kda_verify or tp != 8 or pp not in (3,4)):
+        raise ValueError("adaptive-spec needs synchronous eager C1 TP8 PP3/4 spec4 greedy-standard, no fused Markov/KDA or static PP")
+    if getattr(a,"small_m_warps",4) != 4 and not a.marlin_route_align:
+        raise ValueError("small-m-warps requires --marlin-route-align")
+    if a.tp_indexer_shard != "off" and (tp != 8 or pp not in (3,4)
+            or a.seqs != 1 or not a.spec or (not a.text_only and not fast) or a.ep
+            or a.mqa_pair or a.pp_static != "off"):
+        raise ValueError("TP indexer sharding requires C1 TP8 PP3/4 text or image-fast DSpark, no EP/pair/static PP")
+    if getattr(a, "decode_direct_select", False) and not (a.tp_indexer_shard.startswith("context-merge") or a.tp_indexer_shard == "rows-guarded"):
+        raise ValueError("--decode-direct-select requires rows-guarded or context-merge")
+    if fast and (getattr(a, "image_stock_prefill", False) or a.text_only
                  or a.prefill_shard not in ("guarded-rows", "shadow-rows")
                  or not a.prefill_key_reuse or a.prefill_score_block or a.prefill_direct_bf16
                  or a.prefill_dynamic_certificate or a.prefill_long_context_only
-                 or a.prefill_audit_scope is not None or a.tp_indexer_shard != "off"):
-        raise ValueError("image-fast-prefill requires vision, row mode and key reuse without prefix or decode sharding")
+                 or a.prefill_audit_scope is not None or a.tp_indexer_shard not in (
+                     "off", "rows-guarded", "context-merge-balanced-offset")):
+        raise ValueError("image-fast-prefill requires vision, row mode and key reuse with supported guarded decode")
     if getattr(a, "image_route_stats", False) and not fast and not getattr(a, "image_stock_prefill", False):
         raise ValueError("--image-route-stats requires an image routing mode")
     mm_stock = getattr(a, "image_stock_prefill", False)
@@ -197,6 +205,9 @@ def command(a):
            "--additional-config", json.dumps({"decode_backend":"auto","kda_decode_backend":"native" if a.native_kda else "triton"}),
            "--tokenizer-mode", "kimi_k3", "--reasoning-parser", "kimi_k3", "--enable-auto-tool-choice", "--tool-call-parser", "kimi_k3",
            "--enable-prefix-caching" if a.prefix else "--no-enable-prefix-caching"]
+    if getattr(a,"adaptive_spec",False):
+        cmd += ["--no-async-scheduling", "--scheduler-cls",
+                "vllm.v1.core.sched.sm80_budget.SM80BudgetScheduler"]
     if a.nsys_output:
         if a.nsys_delay < 0 or a.nsys_steps < 1:
             raise ValueError("invalid Nsight capture iteration bounds")
@@ -289,6 +300,8 @@ def parser():
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
     p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused","context-merge-balanced", "context-merge-balanced-offset"], default="off",
                    help="experimental DSA decode: guarded rows/context-merge preserve stock on ambiguous boundaries")
+    p.add_argument("--adaptive-spec", action="store_true", help="experimental eager greedy DSpark 2/4 budget")
+    p.add_argument("--small-m-warps", type=int, choices=[1,2,4], default=4)
     p.add_argument("--image-fast-prefill", action="store_true",
                    help="experimental C1 row sharding after image embedding; unknown requests use stock")
     p.add_argument("--image-route-stats", action="store_true",
@@ -428,6 +441,7 @@ def main():
     env['KIMI_SM80_QDQ_INPUT']=a.qdq_input_config
     env['KIMI_SM80_QDQ_EPILOGUE']=a.qdq_epilogue_config
     env['KIMI_SM80_QDQ_ROUND']=a.qdq_round
+    env['KIMI_SM80_ALIGN_WARPS']=str(a.small_m_warps)
     env['KIMI_SM80_MARLIN_ALIGN']='1' if a.marlin_route_align else '0'
     env['KIMI_SM80_MARKOV_BLOCK']=str(a.markov_block)
     if (a.qdq_input_config != 'stock' or a.qdq_epilogue_config != 'stock'

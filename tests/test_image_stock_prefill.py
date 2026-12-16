@@ -127,7 +127,7 @@ class TestImageStock(unittest.TestCase):
                     cmd = launch.command(launch.parser().parse_args(flags.split()))
                     self.assertNotIn("--language-model-only", cmd)
         for opt in ("", "--prefill-key-reuse --image-stock-prefill",
-                    "--prefill-key-reuse --text-only", "--prefill-key-reuse --prefix",
+                    "--prefill-key-reuse --text-only", "--prefill-key-reuse --prefill-direct-bf16",
                     "--prefill-key-reuse --graph decode", "--prefill-key-reuse --seqs 2"):
             with self.assertRaises(ValueError):
                 launch.command(launch.parser().parse_args((args+opt).split()))

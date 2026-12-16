@@ -399,7 +399,10 @@ def sharded_topk(mode, q, cache, weights, lens, table, max_len, indices,
                                    max_len, indices, out=matrix)
         fallback = torch.empty((rows, k), dtype=torch.int32, device=q.device)
         topk(matrix, fallback_lens, next_n, fallback, k, max_seq_len)
-        out.copy_(torch.where(use_stock, fallback, gathered[:, :k]))
+        if os.environ.get("KIMI_SM80_DIRECT_SELECT") == "1":
+            torch.where(use_stock, fallback, gathered[:, :k], out=out)
+        else:
+            out.copy_(torch.where(use_stock, fallback, gathered[:, :k]))
     elif mode in ("context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset"):
         # Correctness-first prototype. Never change the model's FP32 scores
         # or the stock selection operator when the true cutoff is ambiguous.

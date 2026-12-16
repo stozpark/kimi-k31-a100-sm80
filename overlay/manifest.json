@@ -7,6 +7,11 @@
   ],
   "files": [
     {
+      "path": "vllm/v1/core/sched/sm80_budget.py",
+      "base_blob": null,
+      "origin": "Experimental synchronous C1 greedy verification budget"
+    },
+    {
       "path": "vllm/v1/attention/ops/sm80_mm_route.py",
       "base_blob": null,
       "origin": "C1 multimodal stock fallback for guarded text prefill"

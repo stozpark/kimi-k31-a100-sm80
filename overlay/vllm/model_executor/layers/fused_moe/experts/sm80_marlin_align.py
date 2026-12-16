@@ -5,6 +5,7 @@ Sort the (expert, route) key, find segment boundaries, and write padded
 route IDs/experts directly. No expert-sized histogram, host synchronization
 or second fill kernel. Retain stock alignment for larger batches and EP.
 """
+import os
 import torch
 
 from vllm.logger import init_logger
@@ -70,11 +71,14 @@ def try_align(topk_ids, block_size, num_experts, expert_map):
     logger.info_once("SM80 active-route-only Marlin alignment selected")
     c = topk_ids.numel()
     r = triton.next_power_of_2(c)
+    warps = int(os.environ.get("KIMI_SM80_ALIGN_WARPS", "4")) if c <= 64 else 4
+    if warps not in (1, 2, 4):
+        raise ValueError("invalid SM80 alignment warp count")
     sorted_ids = torch.empty(c * block_size, dtype=torch.int32,
                              device=topk_ids.device)
     experts = torch.empty(c, dtype=torch.int32, device=topk_ids.device)
     total = torch.empty(1, dtype=torch.int32, device=topk_ids.device)
     _align[(1,)](topk_ids, sorted_ids, experts, total, c, num_experts,
                  block_size, r, triton.next_power_of_2(c * block_size),
-                 num_warps=4)
+                 num_warps=warps)
     return sorted_ids, experts, total

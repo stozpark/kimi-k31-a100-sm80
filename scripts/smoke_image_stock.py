@@ -20,8 +20,13 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--base", required=True, help="OpenAI base URL ending in /v1")
     p.add_argument("--model", required=True)
+    p.add_argument("--check-prefix", action="store_true")
     args = p.parse_args()
-    for word, rgb in [("red", (255,0,0)), ("alpha", None), ("blue", (0,0,255)), ("beta", None)]:
+    previous = None
+    cases = [("red", (255,0,0)), ("alpha", None), ("blue", (0,0,255)), ("beta", None)]
+    if args.check_prefix:
+        cases = [cases[i] for i in (0,0,2,2,0,1,1,3)]
+    for word, rgb in cases:
         content = []
         if rgb:
             content.append(dict(type="image_url", image_url=dict(url=image(rgb))))
@@ -36,7 +41,11 @@ def main():
             result = json.load(response)
         answer = result["choices"][0]["message"]["content"] or ""
         n = result["usage"]["prompt_tokens"]
-        print(word, n, repr(answer[:80]))
+        cached = (result["usage"].get("prompt_tokens_details") or {}).get("cached_tokens")
+        print(word, n, repr(answer[:80]), "cached", cached)
+        if args.check_prefix and word == previous and (cached is None or cached <= 0):
+            raise SystemExit("No reported prefix hit; check server usage details and cache")
+        previous = word
         if n <= 4096 or answer.strip().lower().strip(".!") != word:
             raise SystemExit("Check chunk length or answer")
 

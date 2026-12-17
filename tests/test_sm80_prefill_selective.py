@@ -41,7 +41,7 @@ class Selective(unittest.TestCase):
 
     def case(self, mode='guarded-rows', rows=32, rank=0, rejected=(), ties=(),
              direct=False, repair_set_error=False, repair_bit_error=False,
-             owner_bit_error=False, unsupported=False):
+             owner_bit_error=False, unsupported=False, full=False):
         scores = torch.arange(W,dtype=torch.float32).repeat(rows,1)
         for row in ties:
             scores[row].zero_()
@@ -110,18 +110,18 @@ class Selective(unittest.TestCase):
             args = (mode,q,kv,weights,ks,ke,W,out,'bad' if unsupported else 'auto',TP())
             if repair_set_error or repair_bit_error or owner_bit_error:
                 with self.assertRaisesRegex(RuntimeError,'exact score/selection mismatch'):
-                    m.run_window(*args,direct_bf16=direct)
+                    m.run_window(*args,direct_bf16=direct,full_repair=full)
                 self.assertTrue(bool((out == -1).all()))
                 self.assertEqual(reports[-1]['status'],'FAIL_PREFILL')
                 return
-            handled = m.run_window(*args,direct_bf16=direct)
+            handled = m.run_window(*args,direct_bf16=direct,full_repair=full)
         if unsupported:
             self.assertFalse(handled)
             self.assertEqual(calls,[])
             return
         self.assertTrue(handled)
         flags = [i in rejected for i in range(rows)]
-        runs = m.fallback_runs(flags) if mode.endswith('-rows') else ([(0,rows)] if rejected else [])
+        runs = m.fallback_runs(flags) if mode.endswith('-rows') and not full else ([(0,rows)] if rejected else [])
         expected = candidate.clone()
         for lo,hi in runs:
             expected[lo:hi] = stock[lo:hi]
@@ -135,6 +135,12 @@ class Selective(unittest.TestCase):
         if not mode.startswith('shadow') or mode.endswith('-rows'):
             expected_calls += [(tuple(range(lo,hi)),False,'repair') for lo,hi in runs]
         self.assertEqual(calls,expected_calls)
+
+    def test_image_repair_geometry(self):
+        for mode in ('shadow-rows', 'guarded-rows'):
+            self.case(mode, rejected=(7,), ties=(7,), full=True)
+            self.case(mode, full=True)
+        self.case('shadow-rows', rejected=(7,), ties=(7,), full=True, repair_set_error=True)
 
     def test_fast_path_small_window(self):
         self.case(rows=8,direct=True)

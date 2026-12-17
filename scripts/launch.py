@@ -210,10 +210,10 @@ def command(a):
            "--tokenizer-mode", "kimi_k3", "--reasoning-parser", "kimi_k3", "--enable-auto-tool-choice", "--tool-call-parser", "kimi_k3",
            "--enable-prefix-caching" if a.prefix else "--no-enable-prefix-caching"]
     if getattr(a,"adaptive_spec",False):
-        cmd += ["--no-async-scheduling", "--scheduler-cls",
-                "vllm.v1.core.sched.sm80_budget." + (
-                    "ProbabilisticBudgetScheduler" if a.draft_mode == "probabilistic-standard"
-                    else "SM80BudgetScheduler")]
+        import warnings
+        warnings.warn("--adaptive-spec suspended after worker token-count failure. "
+                      "Using synchronous fixed spec4.", RuntimeWarning, stacklevel=2)
+        cmd += ["--no-async-scheduling"]
     if a.nsys_output:
         if a.nsys_delay < 0 or a.nsys_steps < 1:
             raise ValueError("invalid Nsight capture iteration bounds")
@@ -306,7 +306,7 @@ def parser():
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
     p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused","context-merge-balanced", "context-merge-balanced-offset"], default="off",
                    help="experimental DSA decode: guarded rows/context-merge preserve stock on ambiguous boundaries")
-    p.add_argument("--adaptive-spec", action="store_true", help="experimental synchronous DSpark 2/4 standard rejection budget")
+    p.add_argument("--adaptive-spec", action="store_true", help="suspended, falls back to synchronous fixed spec4")
     p.add_argument("--small-m-tile", choices=("auto","64x128","128x64","128x128"), default="auto",
                    help="experimental MXFP4 GEMM thread K x N for <=8 input tokens")
     p.add_argument("--small-m-warps", type=int, choices=[1,2,4], default=4)

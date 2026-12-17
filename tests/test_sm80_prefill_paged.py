@@ -156,6 +156,9 @@ class Paged(unittest.TestCase):
             expected[-1] = torch.arange(WIDTH-K,WIDTH,dtype=torch.int32)
         self.assertTrue(torch.equal(out,expected))
 
+    def test_unqualified_owner_bypasses_before_dispatch(self):
+        self.assertFalse(m.run_chunk('guarded', *([None]*13), row_scratch=object()))
+
     def test_guarded_skips_gather(self):
         self.case('guarded')
 

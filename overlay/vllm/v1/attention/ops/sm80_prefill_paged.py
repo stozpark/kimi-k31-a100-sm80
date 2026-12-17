@@ -52,6 +52,10 @@ def run_chunk(mode, q, cache, weights, table, cu, ks, ke, width,
     FP8 keys and FP32 scales. A rejected guarded chunk returns False without
     modifying out; the caller executes the original full-chunk path.
     """
+    # Paired page owners failed the layer-3 exact-set audit. Keep shadow
+    # available for diagnosis. Guarded callers must gather and use dense KV.
+    if row_scratch is not None and mode == "guarded":
+        return False
     from vllm.model_executor.layers.indexer_topk import get_indexer_topk
     from vllm.v1.attention.ops.mqa_logits_triton import fp8_mqa_logits_triton
     from vllm.v1.attention.ops.sm80_prefill_shard import certify

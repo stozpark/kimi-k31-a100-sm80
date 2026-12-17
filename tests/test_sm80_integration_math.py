@@ -16,10 +16,11 @@ class Integration(unittest.TestCase):
         base = "--layout 4n-tp8-pp4 --head localhost --model x --rank 0 --seqs 1 --spec 4 --draft d --experimental-spec-pp --adaptive-spec --graph decode --draft-mode "
         for mode in ("greedy-standard","probabilistic-standard"):
             args = launch["parser"]().parse_args((base+mode).split())
-            cmd = launch["command"](args)
+            with self.assertWarnsRegex(RuntimeWarning, "fixed spec4"):
+                cmd = launch["command"](args)
             self.assertIn("--no-async-scheduling",cmd)
             self.assertIn("FULL_DECODE_ONLY",str(cmd))
-            self.assertEqual("ProbabilisticBudgetScheduler" in str(cmd),mode.startswith("probabilistic"))
+            self.assertNotIn("--scheduler-cls", cmd)
         with self.assertRaises(ValueError):
             launch["command"](launch["parser"]().parse_args((base+"probabilistic-block").split()))
 
@@ -94,7 +95,7 @@ class Integration(unittest.TestCase):
             calls = []
             out = torch.full((rows,2048),-77,dtype=torch.int32)
             def window(mode, query, kv, weight, starts, ends, width, target, *args, **kw):
-                self.assertEqual(mode,"guarded-rows")
+                self.assertEqual(mode,"shadow-rows")
                 kw["paged_owner"](query,weight,ends)
                 if repair:
                     kw["ensure_kv"]()
@@ -108,7 +109,7 @@ class Integration(unittest.TestCase):
                 "vllm.v1.attention.ops.sm80_indexer_audit":NS(row_selection=None,same_bits=None),
                 "vllm.logger":NS(init_logger=None)}
             with patch.dict(sys.modules,modules), patch.object(torch.cuda,"is_current_stream_capturing",return_value=False), patch.object(paged,"paged_scores") as score:
-                ok = paged.run_chunk("guarded",q,cache,w,table,cu,ks,ke,4096,4096,8,out,
+                ok = paged.run_chunk("shadow",q,cache,w,table,cu,ks,ke,4096,4096,8,out,
                                      "auto",lambda:calls.append(1),row_scratch=(None,None))
                 self.assertEqual(ok,not fail)
                 self.assertEqual(len(calls),int(repair))

@@ -71,7 +71,8 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                *, layer_name="", direct_bf16=False, key_reuse=False,
                score_block=0, fused_score=False, long_context_only=False,
                audit_scope=None, window_stats=None,
-               dynamic_certificate=False, trace=False, paged_owner=None, ensure_kv=None):
+               dynamic_certificate=False, trace=False, paged_owner=None, ensure_kv=None,
+               full_repair=False):
     """Return whether a supported window was handled.
 
     Each owner scores its rows against the complete gathered keys. Legacy
@@ -247,6 +248,9 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
             rejected = (gathered[:, k] != 0).tolist()
             runs = fallback_runs(rejected)
             fallback = bool(runs)
+            # Preserve native selector launch geometry, including row offsets.
+            if fallback and (full_repair or paged_owner is not None):
+                runs = [(0, rows)]
         else:
             fallback = bool((gathered[:, k] != 0).any())
             rejected = None
@@ -315,6 +319,10 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
               all(candidate_valid), candidate_ties == ties, sets_ok, guard_ok,
               repair_bits_ok, repaired_ok)
     reports = _gather_objects(checks, tp)
+    names = ("replica", "weight", "score", "owner", "reference_valid",
+             "candidate_valid", "ties", "sets", "guard", "repair_bits", "repair_set")
+    failures = {rank: [name for name, passed in zip(names, report) if not passed]
+                for rank, report in enumerate(reports) if not all(report)}
     compact_reports = _gather_objects(compact_info, tp) if compact else []
     ok = all(all(x) for x in reports)
     # Report actual eligible same-start pairs across all owner partitions.
@@ -343,6 +351,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    fused_score=compact, compact_per_rank=compact_reports,
                    streamed_owner_score_bits=owner_ok if streaming else None,
                    repair_score_bits=repair_bits_ok, repair_exact_set=repaired_ok,
+                   full_window_repair=runs == [(0, rows)], failed_checks=failures,
                    stock_returned=ok, checks=reports))
     if not ok:
         raise RuntimeError("SM80 prefill audit: exact score/selection mismatch")

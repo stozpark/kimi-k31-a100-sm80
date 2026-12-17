@@ -97,9 +97,31 @@ preserves subnormals simply because the decoder does.
     python scripts/kimi_a100_address_state_checks.py --checkpoint MODEL
     python tests/inspect_sm80_e8m0.py PATH_TO_PRISTINE_VLLM --nvrtc LIBNVRTC_PATH --dump CUOBJDUMP_PATH
 
-Inspect scanned counts, unsupported tensors and index completeness before
-concluding that the default path covers a checkpoint. A scan of a partial
-directory does not qualify a model. The instruction probe isolates the
+### Choosing the decoder for a checkpoint
+
+**Keep the existing Marlin fast path if a full scan of the deployed
+checkpoint finds no E8M0 code 0 or 255.** Codes 1–254 decode identically
+in both paths. Leave `KIMI_SM80_EXACT_E8M0` unset. No rebuild is needed
+for an existing default build.
+
+Check the shard inventory against the checkpoint index and confirm that
+the scan covered every E8M0 scale tensor used by Marlin. The scanner omits
+zero-valued counters. Treat absent counters as zero only after confirming
+nonzero scan coverage and resolving any unmatched or unsupported tensors.
+
+| Scan result | Action |
+|---|---|
+| Complete, `zero_scale` and `nan_scale` both zero | Keep the default fast path. |
+| Code 0 present | Inspect `zero_scale_nonzero_weight` and test the exact build before claiming parity. |
+| Code 255 present | Investigate the checkpoint and packing before deployment. The exact decoder returns NaN. |
+| Missing shards or uncertain coverage | Mark the result inconclusive and finish the scan. |
+
+Record the checkpoint revision and scan counts. Repeat after changing
+weights or repacking scales.
+
+### Instruction probe
+
+The instruction probe isolates the
 conversion and memory I/O. NVRTC 12.9 SM80 produced 17 instructions through
 EXIT for both stock and default, versus 30 for exact. These are static
 counts for this probe, not full-kernel costs or a throughput estimate.

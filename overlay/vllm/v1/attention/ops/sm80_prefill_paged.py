@@ -48,16 +48,18 @@ def paged_scores(q, cache, weights, lengths, table, width, *, paired=False):
 
 
 def run_chunk(mode, q, cache, weights, table, cu, ks, ke, width,
-              capacity, dense_rows, out, backend, gather, *, layer_name="", row_scratch=None):
+              capacity, dense_rows, out, backend, gather, *, layer_name="", row_scratch=None,
+              owner_trial=False):
     """Try a whole chunk; publish only once all windows pass.
 
-    gather() is called only by shadow and returns the actual native gathered
+    gather() runs on shadow or first repair and returns native gathered
     FP8 keys and FP32 scales. A rejected guarded chunk returns False without
     modifying out; the caller executes the original full-chunk path.
     """
-    # Paired page owners failed the layer-3 exact-set audit. Keep shadow
-    # available for diagnosis. Guarded callers must gather and use dense KV.
-    if row_scratch is not None and mode == "guarded":
+    # Paired activation is separate from the standalone paged scorer.
+    if owner_trial and (mode != "guarded" or row_scratch is None):
+        return False
+    if row_scratch is not None and mode == "guarded" and not owner_trial:
         return False
     from vllm.model_executor.layers.indexer_topk import get_indexer_topk
     from vllm.v1.attention.ops.mqa_logits_triton import fp8_mqa_logits_triton
@@ -79,7 +81,8 @@ def run_chunk(mode, q, cache, weights, table, cu, ks, ke, width,
     if not valid_metadata(cache,table,cu,ks,ke,width,capacity):
         return False
     if row_scratch is not None:
-        if min(rows, dense_rows) < 8 or 0 < rows % dense_rows < 8:
+        if (min(rows, dense_rows) < 8 or 0 < rows % dense_rows < 8
+                or q.stride(-1) != 1 or not ks.is_contiguous() or not ke.is_contiguous()):
             return False
         from vllm.distributed import get_tp_group
         from vllm.v1.attention.ops.sm80_prefill_shard import run_window
@@ -104,6 +107,10 @@ def run_chunk(mode, q, cache, weights, table, cu, ks, ke, width,
                               ensure_kv=ensure_kv):
                 return False
         out.copy_(staged)
+        if owner_trial and tp.rank_in_group == 0:
+            init_logger(__name__).info_once(
+                "SM80 paired paged owner committed rows=%d width=%d gathered=%s",
+                rows, width, ready)
         return True
     shadow = mode == "shadow"
     kv = gather() if shadow else None

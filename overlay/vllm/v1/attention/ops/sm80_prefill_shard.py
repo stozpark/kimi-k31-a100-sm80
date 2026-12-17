@@ -84,7 +84,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                score_block=0, fused_score=False, long_context_only=False,
                audit_scope=None, window_stats=None,
                dynamic_certificate=False, trace=False, paged_owner=None, ensure_kv=None,
-               full_repair=False):
+               full_repair=False, image_window=False):
     """Return whether a supported window was handled.
 
     Each owner scores its rows against the complete gathered keys. Legacy
@@ -176,7 +176,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                 mode, bool(direct_bf16), bool(key_reuse), score_block, streaming, compact,
                 bool(long_context_only), bool(dynamic_certificate), bool(trace),
                 tuple(q.shape), tuple(weights.shape), tuple(kv[0].shape),
-                tuple(kv[1].shape))
+                tuple(kv[1].shape), bool(image_window), bool(full_repair), paged_owner is not None)
         metas = _gather_objects(meta, tp)
         if any(m != metas[0] for m in metas):
             raise RuntimeError("SM80 prefill audit: TP metadata mismatch")
@@ -256,7 +256,8 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     # The host must know whether native rank-local repair is needed.
     # Do not remove this synchronization by accepting uncertified IDs.
     with span("flag_d2h_and_plan"):
-        if row_mode:
+        if row_mode and (shadow or window_stats is not None or
+                         not (full_repair or paged_owner is not None)):
             rejected = (gathered[:, k] != 0).tolist()
             runs = fallback_runs(rejected)
             fallback = bool(runs)
@@ -285,8 +286,11 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
 
     if not shadow:
         del local
-        with span("publish"):
-            out.copy_(gathered[:, :k])
+        # A full repair overwrites every ID. Avoid copying discarded
+        # proposals into the destination (32 MiB per 4096 x 2048 window).
+        if runs != [(0, rows)]:
+            with span("publish"):
+                out.copy_(gathered[:, :k])
         with span("repair"):
             repair(out)
         if window_stats is not None:
@@ -375,7 +379,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    fallback_runs=len(runs), direct_bf16=direct_bf16,
                    key_reuse=key_reuse, long_context_only=long_context_only,
                    dynamic_certificate=dynamic_certificate,
-                   paged_owner=paged_owner is not None, reused_pairs=reused_pairs,
+                   image_window=image_window, paged_owner=paged_owner is not None, reused_pairs=reused_pairs,
                    shared_live_keys=shared_live_keys,
                    score_block=score_block, streaming=streaming,
                    fused_score=compact, compact_per_rank=compact_reports,

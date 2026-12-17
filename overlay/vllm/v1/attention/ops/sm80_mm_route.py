@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+image_prefill = ContextVar("sm80_image_prefill", default=False)
 text_prefill = ContextVar("sm80_text_prefill", default=False)
 
 
@@ -46,13 +47,15 @@ class TextRoute:
 
 
 @contextmanager
-def route_scope(enabled, report=None):
+def route_scope(enabled, report=None, *, image=False):
     counts = dict(stock=0, attempted=0, handled=0, paged=0) if report else None
     scope = _counts.set(counts)
+    image_token = image_prefill.set(bool(enabled and image))
     token = text_prefill.set(enabled)
     try:
         yield
     finally:
+        image_prefill.reset(image_token)
         text_prefill.reset(token)
         _counts.reset(scope)
     if counts and any(counts.values()):

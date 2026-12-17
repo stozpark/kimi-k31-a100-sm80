@@ -993,7 +993,7 @@ def sparse_attn_indexer(
         paged_prefill = os.environ.get("KIMI_SM80_PREFILL_PAGED_KV", "off")
         image_policy = os.environ.get("KIMI_SM80_IMAGE_STOCK")
         if image_policy in ("1", "2"):
-            from vllm.v1.attention.ops.sm80_mm_route import text_prefill
+            from vllm.v1.attention.ops.sm80_mm_route import text_prefill, image_prefill
             if not text_prefill.get():
                 paged_prefill = "off"
         gather_stale = False
@@ -1033,6 +1033,10 @@ def sparse_attn_indexer(
                     dense_logits_rows(chunk.max_seqlen_k),
                     topk_indices_buffer[row_start:row_end, :topk_tokens],
                     topk_backend, gather_reference, layer_name=k_cache_prefix,
+                    owner_trial=(os.environ.get("KIMI_SM80_PAGED_OWNER_TRIAL") == "1"
+                                 and image_policy not in ("1", "2")
+                                 and os.environ.get("KIMI_SM80_PREFILL_SHARD") == "guarded-rows"
+                                 and os.environ.get("KIMI_SM80_PREFILL_KEY_REUSE") == "1"),
                     row_scratch=((k_quant, k_scale.view(torch.float32).squeeze(-1))
                                  if os.environ.get("KIMI_SM80_PREFILL_SHARD", "off") != "off"
                                  else None),
@@ -1158,7 +1162,7 @@ def sparse_attn_indexer(
                         if image_policy in ("1", "2"):
                             if os.environ.get("KIMI_SM80_IMAGE_STATS") == "1":
                                 from vllm.v1.attention.ops.sm80_mm_route import count_window
-                            from vllm.v1.attention.ops.sm80_mm_route import text_prefill
+                            from vllm.v1.attention.ops.sm80_mm_route import text_prefill, image_prefill
                             if not text_prefill.get():
                                 prefill_shard = "off"
                         local_pair = os.environ.get("KIMI_SM80_PREFILL_LOCAL_PAIR", "off")
@@ -1217,7 +1221,8 @@ def sparse_attn_indexer(
                                 cu_seqlen_ks[rows], cu_seqlen_ke[rows],
                                 chunk.max_seqlen_k, topk_indices[rows], topk_backend,
                                 get_tp_group(), layer_name=k_cache_prefix,
-                                full_repair=image_policy == "2",
+                                full_repair=image_policy == "2" and image_prefill.get(),
+                                image_window=image_policy == "2" and image_prefill.get(),
                                 direct_bf16=os.environ.get("KIMI_SM80_PREFILL_DIRECT_BF16", "0") == "1",
                                 key_reuse=os.environ.get("KIMI_SM80_PREFILL_KEY_REUSE", "0") == "1",
                                 score_block=int(os.environ.get("KIMI_SM80_PREFILL_SCORE_BLOCK", "0")),

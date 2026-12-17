@@ -26,6 +26,7 @@ class Phase6(unittest.TestCase):
         s = cls()
         r = NS(sampling_params=NS(temperature=0), is_finished=lambda:False, is_prefill_chunk=False)
         s.requests = {"r":r}
+        s._verified_request = r
         for n, temp, expected in [(1,0,4),(1,0,4),(1,0,2),(1,1,4),(3,0,4)]:
             r.sampling_params.temperature = temp
             s._update_request_with_output(r,[7]*n)

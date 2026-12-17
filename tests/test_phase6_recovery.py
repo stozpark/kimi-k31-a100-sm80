@@ -13,6 +13,12 @@ launch = NS(**runpy.run_path(str(ROOT/"scripts/launch.py")))
 
 
 class Base:
+    def update_from_output(self, step, result):
+        return self._update_request_with_output(self.requests["r"],result.ids,result.stale)
+
+    def _update_request_with_output(self,req,ids,stale):
+        return ids, False
+
     def schedule(self, throttle_prefills=False):
         return list(self.running[0].spec_token_ids), throttle_prefills
 
@@ -52,6 +58,28 @@ class Recovery(unittest.TestCase):
                     ids.clear()
                     self.assertEqual(step.scheduled_spec_decode_tokens["r"],list(range(k)))
 
+    def test_completed_verifications_only(self):
+        s = Scheduler()
+        s.requests = {"r":NS(),"other":NS()}
+        def finish(drafts, n=1, stale=False):
+            s.update_from_output(NS(scheduled_spec_decode_tokens=drafts),
+                                 NS(ids=[7]*n, stale=stale))
+            self.assertIsNone(s._verified_request)
+        for d in ({}, {"r":[]}, {"r":[-1]*4}, {"other":[5,6]}):
+            finish(d)
+        s.update_from_output(NS(scheduled_spec_decode_tokens={"r":[1,2]}),
+            NS(ids=[7],stale=False,req_ids=["r"],num_verified_tokens_per_req=[0]))
+        finish({"r":[1,2,3,4]},stale=True)
+        self.assertEqual(s._misses,0)
+        for _ in range(2):
+            finish({"r":[1,2,3,4]})
+        self.assertEqual(s._budget,4)
+        finish({})
+        finish({"r":[1,2,3,4]})
+        self.assertEqual(s._budget,2)
+        finish({"r":[1,2]},n=3)
+        self.assertEqual(s._budget,4)
+
     def test_trial(self):
         for graph in ("eager","decode"):
             flags = f"--layout 4n-tp8-pp4 --head localhost --rank 0 --seqs 1 --model x --spec 4 --draft y --experimental-spec-pp --graph {graph} --draft-mode greedy-standard --adaptive-trial"
@@ -75,6 +103,17 @@ class Recovery(unittest.TestCase):
             bad[i][k] = v
             with self.assertRaises(ValueError):
                 prefix.check(bad,ref)
+
+    def test_image_scope_isolation(self):
+        mod = NS(**runpy.run_path(str(ROOT/"overlay/vllm/v1/attention/ops/sm80_mm_route.py")))
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with mod.route_scope(True, image=True):
+                self.assertTrue(mod.image_prefill.get())
+                with mod.route_scope(True):
+                    self.assertFalse(mod.image_prefill.get())
+                self.assertTrue(mod.image_prefill.get())
+                raise RuntimeError("abort")
+        self.assertFalse(mod.image_prefill.get())
 
     def test_preemption(self):
         route = runpy.run_path(str(ROOT/"overlay/vllm/v1/attention/ops/sm80_mm_route.py"))["TextRoute"]()

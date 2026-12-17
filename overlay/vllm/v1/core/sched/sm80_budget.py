@@ -59,6 +59,28 @@ class SM80BudgetScheduler(Scheduler):
                           scheduled, len(ids), self.num_sampled_tokens_per_step, self._budget)
         return super()._update_after_schedule(scheduler_output)
 
+    _verified_request = None
+
+    def update_from_output(self, scheduler_output, model_runner_output):
+        # PP outputs can arrive after a different step was scheduled.
+        # Read the completed step, never a global last-scheduled width.
+        drafts = scheduler_output.scheduled_spec_decode_tokens
+        self._verified_request = None
+        if len(drafts) == 1:
+            rid, ids = next(iter(drafts.items()))
+            counts = getattr(model_runner_output, "num_verified_tokens_per_req", None)
+            if counts is not None:
+                verified = any(req_id == rid and n > 0 for req_id, n in
+                               zip(model_runner_output.req_ids, counts, strict=True))
+            else:
+                verified = bool(ids) and ids[0] >= 0
+            if ids and verified:
+                self._verified_request = self.requests.get(rid)
+        try:
+            return super().update_from_output(scheduler_output, model_runner_output)
+        finally:
+            self._verified_request = None
+
     def _update_request_with_output(self, request, new_token_ids, is_stale=False):
         n = len(new_token_ids)
         result = super()._update_request_with_output(request, new_token_ids, is_stale)
@@ -67,7 +89,7 @@ class SM80BudgetScheduler(Scheduler):
         if self._owner is not request:
             self._owner = request
             self._budget, self._misses = 4, 0
-        if not is_stale and n and not result[1]:
+        if request is self._verified_request and n and not result[1]:
             self._misses = self._misses + 1 if n == 1 else 0
             if self._misses >= 3:
                 self._budget = 2

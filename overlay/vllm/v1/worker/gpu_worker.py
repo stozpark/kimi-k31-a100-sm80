@@ -1668,7 +1668,7 @@ class Worker(WorkerBase):
                         return
                     logger.info("SM80 prefill rank=%s text_eligible=%s stock=%d attempted=%d handled=%d",
                                 self.rank, enabled, counts["stock"], counts["attempted"], counts["handled"])
-            mm_scope = route_scope(eligible, report)
+            mm_scope = route_scope(eligible, report, image=self._sm80_text_route.image)
         with (mm_scope, self.annotate_profile(scheduler_output),
               layer_profiler.observe(scheduler_output) if layer_profiler is not None else nullcontext()):
             output = self.model_runner.execute_model(

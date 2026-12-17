@@ -201,27 +201,60 @@ def check_kda():
 def scan_checkpoint(path):
     files=sorted(Path(path).glob("*.safetensors"))
     if not files: raise SystemExit("No .safetensors in the specified directory")
+    def unique(pairs):
+        data = {}
+        for k,v in pairs:
+            if k in data:
+                raise ValueError("duplicate JSON key: "+k)
+            data[k]=v
+        return data
+
+    index=Path(path)/"model.safetensors.index.json"
+    expected=json.loads(index.read_text(),object_pairs_hook=unique)["weight_map"] if index.exists() else {}
     meta={}
     for p in files:
         with p.open("rb") as f:
-            n=struct.unpack("<Q",f.read(8))[0]; h=json.loads(f.read(n))
+            n=struct.unpack("<Q",f.read(8))[0]
+            if not 0 < n <= min(100_000_000,p.stat().st_size-8):
+                raise ValueError("invalid safetensors header: "+p.name)
+            h=json.loads(f.read(n),object_pairs_hook=unique)
+        size=p.stat().st_size-8-n
+        intervals=[]
         for name,info in h.items():
             if name=="__metadata__":continue
             if name in meta:raise ValueError("duplicate tensor name: "+name)
+            lo,hi=info["data_offsets"]
+            if not 0 <= lo <= hi <= size:
+                raise ValueError("invalid or truncated payload: "+name)
+            intervals.append((lo,hi))
             meta[name]=(p,n+8,info)
+        cursor=0
+        for lo,hi in sorted(intervals):
+            if lo!=cursor:
+                raise ValueError("noncontiguous payload: "+p.name)
+            cursor=hi
+        if cursor!=size:
+            raise ValueError("unaccounted bytes: "+p.name)
+    actual={name:fp.name for name,(fp,_,_) in meta.items()}
+    indexed=bool(expected) and expected==actual and set(expected.values())=={p.name for p in files}
+    paired=set()
     counts=Counter(); examples=[]; skipped=[]
     for name,(fp,base,s) in meta.items():
-        if "scale" not in name.lower():continue
+        if "scale" not in name.lower():
+            if s["dtype"] in ("F8_E8M0","F8_E8M0FNU"):
+                skipped.append(name+" [unknown scale naming]")
+            continue
         sh=s["shape"]
-        candidates=[name.replace("weight_scale_inv","weight_packed"),name.replace("weight_scale","weight_packed"),name.replace("weight_scale","weight"),name.replace(".scales",".weight")]
+        candidates=[name.replace("weight_scale_inv","weight"),name.replace("weight_scale_inv","weight_packed"),name.replace("weight_scale","weight_packed"),name.replace("weight_scale","weight"),name.replace(".scales",".weight")]
         if not (len(sh) in (2,3) and s["dtype"] in ("U8","I8","F8_E8M0","F8_E8M0FNU")):
-            if "weight_scale" in name:skipped.append(name+" [unsupported dtype/shape]")
+            if "weight_scale" in name or s["dtype"] in ("F8_E8M0","F8_E8M0FNU"):skipped.append(name+" [unsupported dtype/shape]")
             continue
         matched=[x for x in dict.fromkeys(candidates) if x!=name and x in meta and meta[x][2]["shape"]==sh[:-1]+[sh[-1]*16] and meta[x][2]["dtype"] in ("U8","I8")]
         if len(matched)!=1:skipped.append(name);continue
         wp,wbase,w=meta[matched[0]]
         sa,sb=s["data_offsets"];wa,wb=w["data_offsets"]
-        if sb-sa!=__import__("math").prod(sh) or wb-wa!=16*(sb-sa):skipped.append(name);continue
+        if sb<=sa or sb-sa!=__import__("math").prod(sh) or wb-wa!=16*(sb-sa):skipped.append(name);continue
+        paired.add(matched[0])
         with fp.open("rb") as sf,wp.open("rb") as wf,mmap.mmap(sf.fileno(),0,access=mmap.ACCESS_READ) as sm,mmap.mmap(wf.fileno(),0,access=mmap.ACCESS_READ) as wm:
             counts["matched_tensors"]+=1;counts["scale_codes"]+=sb-sa
             for byte,label in ((b"\x00","zero_scale"),(b"\xff","nan_scale")):
@@ -236,11 +269,31 @@ def scan_checkpoint(path):
                             counts["zero_scale_nonzero_weight"]+=1
                             if len(examples)<20:examples.append([name,idx//sh[-1],idx%sh[-1]])
                     pos+=1
-    return {"counts":dict(counts),"examples":examples,"unmatched_or_unsupported_scale_candidates":skipped,
-            "caution":"Only matched rank-2/3 byte-packed layouts scanned; floating scale conversion, alternate packings, missing shards/keys are not verified. Completeness requires checkpoint config/index."}
+    unpaired=sorted(name for name,(_,_,info) in meta.items()
+                    if name.endswith((".weight_packed",".weight")) and
+                    info["dtype"] in ("U8","I8") and name not in paired)
+    complete=bool(indexed and counts["scale_codes"] and not skipped and not unpaired)
+    status=("NAN_CODE_FOUND" if counts["nan_scale"] else
+            "ZERO_CODE_FOUND" if counts["zero_scale"] else
+            "NO_EXCEPTIONS_IN_MATCHED_LAYOUTS" if complete else "INCONCLUSIVE")
+    return {"status":status,"counts":dict(counts),"examples":examples,
+            "index_matches":indexed,"observed_shards":len(files),
+            "missing_shards":sorted(set(expected.values())-{p.name for p in files}),
+            "unmatched_or_unsupported_scale_candidates":skipped,
+            "unpaired_byte_weights":unpaired,
+            "caution":"Only standard rank-2/3 byte-packed layouts. Confirm model config and post-load transformations separately."}
 
 if __name__=="__main__":
-    p=argparse.ArgumentParser();p.add_argument("--checkpoint"); a=p.parse_args()
+    p=argparse.ArgumentParser()
+    p.add_argument("--checkpoint")
+    p.add_argument("--scan-only",action="store_true")
+    a=p.parse_args()
+    if a.scan_only:
+        if not a.checkpoint:
+            p.error("--scan-only needs --checkpoint")
+        result=scan_checkpoint(a.checkpoint)
+        print(json.dumps(result,indent=2))
+        raise SystemExit({"NO_EXCEPTIONS_IN_MATCHED_LAYOUTS":0,"INCONCLUSIVE":2}.get(result["status"],1))
     print("Marlin geometries, weight+scale coordinate checks:",check_marlin())
     print("DSA causal rows, KV remaps:",check_dsa())
     print("KDA acceptance paths, prefix boundary transitions:",check_kda())

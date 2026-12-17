@@ -12,7 +12,13 @@ one change at a time. Preserve all rank logs. No new GPU results are claimed.
    on any rank. Check that at least one tied window ran full repair.
    repair_exact_set is now an observation, not a gate for valid cutoff ties.
    Inspect selection_deltas_per_rank (stock A/A and repaired A/B); a component
-   PASS is not evidence of model parity. Use the stock-relative quality
+   PASS is not evidence of model parity. Run the following on a fresh isolated run.
+   Image route evidence is attached to each window, including when the same
+   server also processes text. Text-only windows keep selective repair.
+
+       python scripts/check_sm80_replay.py image image-run.log
+
+   Require PASS_COMPONENT before testing active image prefill. Use the stock-relative quality
    protocol in [STOCK_DELTA.md](STOCK_DELTA.md).
 2. After shadow passes, use --graph decode --prefill-shard guarded-rows
    --prefill-key-reuse --image-fast-prefill on both arms. Set VLLM_API_KEY.
@@ -41,8 +47,21 @@ Its scale starts at page base + 128*P + 4*(j%P). No heads are concatenated.
 Use --text-only --graph eager --prefill-shard shadow-rows --prefill-key-reuse
 --prefill-paged-kv shadow. Require layer 3 coverage including the 4096 case,
 exact scores, valid IDs and unique-cutoff repaired sets. Record valid tied-set
-changes against stock A/A. Paired guarded dispatch
-continues to fall back to dense until the GPU audit passes.
+changes against stock A/A. Check a fresh combined log with
+
+    python scripts/check_sm80_replay.py paged paged-run.log
+
+The checker exits 0 for component coverage, 1 for failure and 2 for
+inconclusive evidence. Missing windows, incomplete TP8 checks and old
+schemas cannot qualify a path. The check covers the recorded failure
+shape, not all model layers or the model-quality gate.
+
+After a passing shadow run use a separate text-only test server with
+--graph decode --prefill-shard guarded-rows --prefill-key-reuse
+--prefill-paged-kv guarded --paged-owner-trial. Look for
+`SM80 paired paged owner committed`. Without the trial flag, paired
+guarded calls still use gathered KV. The flag does not read prior logs.
+See [PAGED_ROWS.md](PAGED_ROWS.md) for rollback.
 
 ## Adaptive verification
 Use --seqs 1 --spec 4 --experimental-spec-pp --draft-mode greedy-standard
@@ -94,7 +113,7 @@ The optional mapping yields 0x0040 for 0 and 0x7fc0 for 255. A NaN scale
 is a checkpoint anomaly to investigate. Do not assume downstream arithmetic
 preserves subnormals simply because the decoder does.
 
-    python scripts/kimi_a100_address_state_checks.py --checkpoint MODEL
+    python scripts/kimi_a100_address_state_checks.py --scan-only --checkpoint MODEL
     python tests/inspect_sm80_e8m0.py PATH_TO_PRISTINE_VLLM --nvrtc LIBNVRTC_PATH --dump CUOBJDUMP_PATH
 
 ### Choosing the decoder for a checkpoint
@@ -104,7 +123,11 @@ checkpoint finds no E8M0 code 0 or 255.** Codes 1–254 decode identically
 in both paths. Leave `KIMI_SM80_EXACT_E8M0` unset. No rebuild is needed
 for an existing default build.
 
-Check the shard inventory against the checkpoint index and confirm that
+The scan-only command checks model.safetensors.index.json against all
+tensor names and shard locations. It exits 0 for clean matched layouts,
+1 for exceptional codes or execution errors, 2 for incomplete coverage.
+Inspect the JSON status. Invalid or truncated data raises an error.
+Confirm that
 the scan covered every E8M0 scale tensor used by Marlin. The scanner omits
 zero-valued counters. Treat absent counters as zero only after confirming
 nonzero scan coverage and resolving any unmatched or unsupported tensors.

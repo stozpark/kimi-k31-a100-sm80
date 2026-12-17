@@ -91,26 +91,32 @@ class Integration(unittest.TestCase):
         cu = torch.tensor([0,4096],dtype=torch.int32)
         ks = torch.zeros(rows,dtype=torch.int32)
         ke = torch.arange(4081,4097,dtype=torch.int32)
-        for repair, fail in [(False,False),(True,False),(True,True)]:
+        from itertools import product
+        from unittest.mock import Mock
+        for mode, (repair, fail) in product(("shadow","guarded"),
+                                             [(False,False),(True,False),(True,True)]):
+            logger = Mock()
             calls = []
             out = torch.full((rows,2048),-77,dtype=torch.int32)
-            def window(mode, query, kv, weight, starts, ends, width, target, *args, **kw):
-                self.assertEqual(mode,"shadow-rows")
+            def window(route, query, kv, weight, starts, ends, width, target, *args, **kw):
+                self.assertEqual(route,mode+"-rows")
                 kw["paged_owner"](query,weight,ends)
                 if repair:
                     kw["ensure_kv"]()
                 target.fill_(42)
                 return not fail or ends[-1].item()!=4096
             modules = {
-                "vllm.distributed":NS(get_tp_group=lambda:None),
+                "vllm.distributed":NS(get_tp_group=lambda:NS(rank_in_group=0)),
                 "vllm.model_executor.layers.indexer_topk":NS(get_indexer_topk=None),
                 "vllm.v1.attention.ops.mqa_logits_triton":NS(fp8_mqa_logits_triton=None),
                 "vllm.v1.attention.ops.sm80_prefill_shard":NS(certify=None,run_window=window),
                 "vllm.v1.attention.ops.sm80_indexer_audit":NS(row_selection=None,same_bits=None),
-                "vllm.logger":NS(init_logger=None)}
+                "vllm.logger":NS(init_logger=lambda _:logger)}
             with patch.dict(sys.modules,modules), patch.object(torch.cuda,"is_current_stream_capturing",return_value=False), patch.object(paged,"paged_scores") as score:
-                ok = paged.run_chunk("shadow",q,cache,w,table,cu,ks,ke,4096,4096,8,out,
-                                     "auto",lambda:calls.append(1),row_scratch=(None,None))
+                ok = paged.run_chunk(mode,q,cache,w,table,cu,ks,ke,4096,4096,8,out,
+                                     "auto",lambda:calls.append(1),row_scratch=(None,None),
+                                     owner_trial=mode=="guarded")
+                self.assertEqual(logger.info_once.called,mode=="guarded" and not fail)
                 self.assertEqual(ok,not fail)
                 self.assertEqual(len(calls),int(repair))
                 self.assertEqual(score.call_count,2)
@@ -131,6 +137,7 @@ class Integration(unittest.TestCase):
         s=cls()
         req=NS(is_prefill_chunk=False,is_finished=lambda:False,sampling_params=NS(temperature=0.7))
         s.requests={"x":req}
+        s._verified_request=req
         for _ in range(3):
             s._update_request_with_output(req,[9])
         for proposal in product(range(3),repeat=4):

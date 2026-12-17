@@ -46,6 +46,9 @@ def replay(root):
                 and ast.unparse(n.test)=="request.spec_token_ids" and "num_scheduled_spec_tokens =" in ast.unparse(n))
     select = block(sched,spec.lineno,spec.end_lineno)
     count = block(runner,1542,1549)
+    advance = block(sched,1986,1987)
+    drain = block(sched,2571,2571)
+    rollback = block(sched,2617,2628)
     chain = function(ds,"_sample_markov_chain")
     model = NS(markov_bias=lambda prev: torch.nn.functional.one_hot((prev+1)%8,8).float())
     fake = NS(model=model,num_speculative_steps=4,use_confidence_head=False,
@@ -103,11 +106,27 @@ def replay(root):
             exec(count,dict(self=NS(model_state=NS(num_new_sampled_tokens_per_step=1)),
                  num_reqs=1,num_draft_tokens_per_req=np.array([len(ids)]),
                  num_scheduled_tokens_np=np.array([n])))
-            # For every possible rejection boundary, there must be one
-            # uncomputed real token after rolling back rejected drafts.
+            # Execute the pinned advance, PP drain and rejection code.
             for accepted in range(len(ids)+1):
-                computed=r.num_computed_tokens+n-(len(ids)-accepted)
-                assert r.num_tokens+accepted+1-computed==1
+                for stale in (False,True):
+                    req=NS(**vars(r))
+                    scope=dict(self=s,request=req,num_scheduled_token=n,
+                               num_tokens_scheduled=n,output_is_stale=stale,
+                               scheduled_spec_token_ids=ids,
+                               generated_token_ids=ids[:accepted]+[7])
+                    exec(advance,scope)
+                    assert req.num_in_flight_tokens==n
+                    if stale:
+                        # Preemption reset the frontier before this output arrived.
+                        req.num_computed_tokens=11
+                    exec(drain,scope)
+                    exec(rollback,scope)
+                    assert req.num_in_flight_tokens==0
+                    assert scope["num_rejected"]==len(ids)-accepted
+                    if stale:
+                        assert req.num_computed_tokens==11
+                    else:
+                        assert req.num_tokens+accepted+1-req.num_computed_tokens==1
         return len(ids)
     try:
         trial(Base,0,4,5,1)

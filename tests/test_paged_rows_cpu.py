@@ -13,6 +13,10 @@ class PagedRows(unittest.TestCase):
                     "--prefill-shard guarded-rows "+extra)
             return launch.command(launch.parser().parse_args(args.split()))
         render("--prefill-key-reuse")
+        render("--prefill-key-reuse --paged-owner-trial")
+        for invalid in ("--prefill-paged-kv off", "--prefill-shard off", "--prefill-paged-kv shadow"):
+            with self.assertRaisesRegex(ValueError, "paged-owner-trial"):
+                render("--prefill-key-reuse --paged-owner-trial "+invalid)
         render("--prefill-key-reuse --graph eager --prefill-paged-kv shadow --prefill-shard shadow-rows")
         for extra in ["","--prefill-key-reuse --prefill-score-block 32768",
                       "--prefill-key-reuse --prefill-paged-kv shadow",

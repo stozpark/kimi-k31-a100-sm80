@@ -92,6 +92,10 @@ def command(a):
         raise ValueError("local pinned draft path required")
     if a.spec and pp > 1 and not a.experimental_spec_pp:
         raise ValueError("DSpark+PP is unverified on SM80: require --experimental-spec-pp")
+    if getattr(a, "paged_owner_trial", False) and (
+            a.prefill_paged_kv != "guarded" or a.prefill_shard != "guarded-rows"
+            or not a.prefill_key_reuse or not a.text_only):
+        raise ValueError("paged-owner-trial requires guarded paged KV, guarded-rows, key reuse and text-only")
     fast = getattr(a, "image_fast_prefill", False)
     if getattr(a, "adaptive_trial", False) and not a.adaptive_spec:
         raise ValueError("--adaptive-trial requires --adaptive-spec")
@@ -353,8 +357,10 @@ def parser():
                    help="experimental bounded exact prefill selection; active for width >= 4 blocks")
     p.add_argument("--prefill-fused-score", action="store_true",
                    help="experimental score/threshold compaction, requires score block; no paired key reuse")
+    p.add_argument("--paged-owner-trial", action="store_true",
+                   help="enable guarded paired page owners after isolated shadow validation")
     p.add_argument("--prefill-paged-kv", choices=["off","shadow","guarded"], default="off",
-                   help="experimental rank-local FP8 paged prefill; shadow returns stock; excludes prefill sharding")
+                   help="experimental rank-local FP8 paged prefill; shadow returns stock; paired guarded dispatch requires --paged-owner-trial")
     p.add_argument("--tp-indexer-audit", action="store_true", help="eager-only shadow audit; return stock indices, not candidate")
     p.add_argument("--decode-single-page", action="store_true",
                    help="experimental SM80 unpaired decode, aligned tile page lookup")
@@ -436,6 +442,7 @@ def main():
     env['KIMI_SM80_PP_LAYER_PROFILE']=json.dumps(dict(label=a.pp_layer_profile,phase=a.pp_profile_phase,every=a.pp_profile_every,limit=a.pp_profile_limit,low=a.pp_profile_context[0],high=a.pp_profile_context[1],components=a.pp_profile_components or a.decode_components),sort_keys=True) if a.pp_layer_profile else 'off'
     env['KIMI_SM80_PREFILL_SCORE_BLOCK']=str(a.prefill_score_block)
     env['KIMI_SM80_PREFILL_FUSED_SCORE']='1' if a.prefill_fused_score else '0'
+    env['KIMI_SM80_PAGED_OWNER_TRIAL']='1' if a.paged_owner_trial else '0'
     env['KIMI_SM80_PREFILL_PAGED_KV']=a.prefill_paged_kv
     env['KIMI_SM80_MQA_DIRECT_BF16']='1' if a.mqa_direct_bf16 else '0'
     if a.tp_indexer_shard != 'off' or a.mqa_direct_bf16 or a.prefill_shard != 'off' or a.prefill_paged_kv != 'off' or a.prefill_local_pair != 'off':

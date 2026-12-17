@@ -21,6 +21,15 @@ class SM80BudgetScheduler(Scheduler):
         return (req.num_in_flight_tokens == 0 and req.num_output_placeholders == 0
                 and req.num_tokens - req.num_computed_tokens == 1)
 
+    def _needs_no_more_steps(self, request):
+        # Synchronous PP may have computed speculative positions whose
+        # acceptance has not returned yet. Do not schedule a negative query
+        # or a second verification until the real-token frontier advances.
+        if (request.num_in_flight_tokens and
+                request.num_computed_tokens >= request.num_tokens + request.num_output_placeholders):
+            return True
+        return super()._needs_no_more_steps(request)
+
     def schedule(self, throttle_prefills=False):
         # Drop stale proposals BEFORE allocating slots, never shrink an
         # already dispatched query or change accepted-token accounting.

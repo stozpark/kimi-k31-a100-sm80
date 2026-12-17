@@ -193,6 +193,8 @@ def command(a):
         raise ValueError("paged prefill requires C1 TP8 PP3/4 text, no EP/static PP, standalone or matching row mode with key reuse; shadow requires eager")
     if a.tp_indexer_audit and (a.graph != "eager" or a.tp_indexer_shard not in ("rows-guarded", "context-merge", "context-merge-fused", "context-merge-balanced", "context-merge-balanced-offset")):
         raise ValueError("TP indexer audit requires eager execution and a guarded sharding mode")
+    if getattr(a, "decode_single_page", False) and (a.mqa_pair or a.tp_indexer_shard != "off"):
+        raise ValueError("single-page decode requires unpaired stock TP indexing")
     if a.mqa_direct_bf16 and (a.mqa_pair or a.tp_indexer_shard not in ("off", "rows-guarded")):
         raise ValueError("direct BF16 codec requires unpaired stock or guarded rows")
     if not 0.75 <= a.mem <= 0.97 or a.context < 1024 or a.seqs < 1 or a.batch_tokens<1:
@@ -354,6 +356,8 @@ def parser():
     p.add_argument("--prefill-paged-kv", choices=["off","shadow","guarded"], default="off",
                    help="experimental rank-local FP8 paged prefill; shadow returns stock; excludes prefill sharding")
     p.add_argument("--tp-indexer-audit", action="store_true", help="eager-only shadow audit; return stock indices, not candidate")
+    p.add_argument("--decode-single-page", action="store_true",
+                   help="experimental SM80 unpaired decode, aligned tile page lookup")
     p.add_argument("--mqa-direct-bf16", action="store_true",
                    help="opt-in exact FP8 byte to BF16 decode, rank-local or guarded rows")
     p.add_argument("--tp-ar",choices=["auto","custom","nccl"],default="auto")
@@ -408,6 +412,7 @@ def main():
     env=dict(os.environ, NCCL_SOCKET_IFNAME=a.iface, GLOO_SOCKET_IFNAME=a.iface)
     env.setdefault('VLLM_ENGINE_READY_TIMEOUT_S','3600')
     env.setdefault('NCCL_DEBUG','WARN')
+    env['KIMI_SM80_DECODE_SINGLE_PAGE']='1' if a.decode_single_page else '0'
     env['KIMI_SM80_MQA_PAIR']='1' if a.mqa_pair else '0'
     env['KIMI_SM80_TP_INDEXER_SHARD']=a.tp_indexer_shard
     env['KIMI_SM80_TP_INDEXER_AUDIT']='1' if a.tp_indexer_audit else '0'

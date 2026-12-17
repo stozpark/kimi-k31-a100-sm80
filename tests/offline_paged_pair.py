@@ -14,7 +14,7 @@ def kernels():
     src = "import triton, triton.language as tl\n"
     for file, names in [
         ("common", {"e4m3_uint8_to_f32"}),
-        ("mqa_logits_triton", {"_e4m3_to_bf16_exact"}),
+        ("mqa_logits_triton", {"_e4m3_to_bf16_exact","_fp8_paged_mqa_logits_kernel"}),
         ("sm80_prefill_key_reuse", {"_decode","_query","_key","_write","_paired","_paged_pair"}),
     ]:
         code = (ops/(file+".py")).read_text()

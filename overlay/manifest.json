@@ -7,6 +7,11 @@
   ],
   "files": [
     {
+      "path": "csrc/quantization/marlin/dequant.h",
+      "base_blob": "825a5710379697e8bd18271593f237b58238fd7a",
+      "origin": "Opt-in exact E8M0 to BF16 conversion. Original packed instructions by default"
+    },
+    {
       "path": "vllm/v1/core/sched/sm80_budget.py",
       "base_blob": null,
       "origin": "Experimental synchronous C1 greedy verification budget"

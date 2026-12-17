@@ -296,6 +296,7 @@ def _fp8_paged_mqa_logits_kernel(
     DIRECT_BF16: tl.constexpr = False,
     context_start_ptr=None,
     HAS_CONTEXT_START: tl.constexpr = False,
+    SINGLE_PAGE: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
@@ -370,11 +371,19 @@ def _fp8_paged_mqa_logits_kernel(
         offset_in_block = pos % BLOCK_SIZE
         valid_blk = valid_pos & (logical_block < max_blocks)
 
-        phys_block = tl.load(
-            bt_row_ptr + logical_block.to(tl.int64) * stride_bt_k,
-            mask=valid_blk,
-            other=-1,
-        )
+        if SINGLE_PAGE:
+            tl.static_assert(BLOCK_SIZE % BLOCK_N == 0)
+            page = tl.full((), 0, tl.int64) + (tile_id * BLOCK_N // BLOCK_SIZE) + page_start
+            # Every live key in this aligned tile shares a table entry.
+            physical = tl.load(bt_row_ptr + page * stride_bt_k,
+                               mask=(page >= 0) & (page < max_blocks), other=-1)
+            phys_block = physical + tl.full((BLOCK_N,), 0, tl.int32)
+        else:
+            phys_block = tl.load(
+                bt_row_ptr + logical_block.to(tl.int64) * stride_bt_k,
+                mask=valid_blk,
+                other=-1,
+            )
         valid_k = valid_blk & (phys_block >= 0) & (phys_block < num_blocks)
         block_base = phys_block.to(tl.int64) * kv_block_stride_bytes
 
@@ -845,6 +854,9 @@ def fp8_paged_mqa_logits_triton(
         # lengths are LOCAL effective lengths; block table stays GLOBAL.
     extra = (dict(NUM_ROWS=num_rows, PAIR=True) if pair else
              dict(DIRECT_BF16=direct_bf16,
+                  SINGLE_PAGE=(not force_unpaired and num_rows <= 8 and emulate_fp8
+                               and block_size % block_n == 0
+                               and os.environ.get("KIMI_SM80_DECODE_SINGLE_PAGE") == "1"),
                   context_start_ptr=context_lens if context_start is None else context_start,
                   HAS_CONTEXT_START=context_start is not None))
     kernel[(num_groups, num_splits)](

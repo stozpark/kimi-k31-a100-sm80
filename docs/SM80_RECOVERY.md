@@ -57,3 +57,49 @@ A missing real token before scheduling discards obsolete proposals. Any
 remaining violation stops before advancing computed counts. The worker
 assertion remains enabled. The original crash has no captured scheduler
 state, so its precise cause still needs live confirmation.
+
+## Offline extensions based on stock-delta validation
+
+Use docs/STOCK_DELTA.md for tie semantics. Correctly selected tied IDs
+can differ while producing different attention outputs. A semantic pass
+alone does not qualify the model. Run repeated stock and candidate controls.
+For the two-image suite append --multi to both check_image_prefix.py runs.
+It adds a repeated pair, a changed second image after shared text, a swap
+and a revisit. It requires two-image support and cache counters. A strict
+response-ID mismatch needs an independent A/A investigation.
+
+Run python tests/replay_sm80_scheduler.py PATH_TO_PRISTINE_VLLM at the pinned
+revision. It extracts the actual DSpark Markov loop, draft update, scheduling
+expressions and runner assertion. Synthetic token logits, request counts,
+capacity limits and a simulated PP frontier replace actual workers. The
+control schedules four draft rows without a real token and needs five logits.
+The trial drops stale drafts and defers a running request at the in-flight
+frontier. This is one reproducer, not evidence of the original PP state.
+
+The opt-in --decode-single-page uses one logical page per aligned 64-key
+tile in small unpaired SM80 decode. It leaves the reduction unchanged.
+Compare the two flags with tests/gpu_paged_pair_parity.py on A100. Run
+tests/offline_sm80_decode.py with and without TRITON_INTERPRET=1 for
+CPU parity and SM80 compilation respectively. Live token parity and speed
+are still required before changing any deployment profile.
+
+## Marlin E8M0
+
+Default builds retain the pinned code path. For codes 1 through 254 the
+BF16 scale is exact. Default code 0 maps to zero, and 255 maps to infinity.
+To test the exact decoder in a *separate clean build*, set
+NVCC_PREPEND_FLAGS=-DKIMI_SM80_EXACT_E8M0=1 for NVCC compilation of the
+Marlin extensions. Verify the actual build flags and avoid reusing binaries.
+The optional mapping yields 0x0040 for 0 and 0x7fc0 for 255. A NaN scale
+is a checkpoint anomaly to investigate. Do not assume downstream arithmetic
+preserves subnormals simply because the decoder does.
+
+    python scripts/kimi_a100_address_state_checks.py --checkpoint MODEL
+    python tests/inspect_sm80_e8m0.py PATH_TO_PRISTINE_VLLM --nvrtc LIBNVRTC_PATH --dump CUOBJDUMP_PATH
+
+Inspect scanned counts, unsupported tensors and index completeness before
+concluding that the default path covers a checkpoint. A scan of a partial
+directory does not qualify a model. The instruction probe isolates the
+conversion and memory I/O. NVRTC 12.9 SM80 produced 17 instructions through
+EXIT for both stock and default, versus 30 for exact. These are static
+counts for this probe, not full-kernel costs or a throughput estimate.

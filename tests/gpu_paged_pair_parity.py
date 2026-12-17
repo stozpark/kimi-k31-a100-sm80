@@ -20,6 +20,22 @@ def run(page, rows, n):
     dense = t.empty(rows,n)
     launch_pair(q,k,sc,w,t.zeros_like(ends),ends,dense)
     mask = t.arange(n)[None,:] < ends[:,None]
+    if rows <= 8 and page % 64 == 0:
+        import os
+        from unittest.mock import patch
+        from triton.testing import do_bench
+        from vllm.v1.attention.ops.mqa_logits_triton import fp8_paged_mqa_logits_triton
+        if t.cuda.get_device_capability() != (8,0):
+            raise RuntimeError("decode gate requires SM80")
+        query = q.view(t.float8_e4m3fn)[None]
+        for flag in ("0","1"):
+            with patch.dict(os.environ, KIMI_SM80_DECODE_SINGLE_PAGE=flag, KIMI_SM80_MQA_PAIR="0"):
+                def decode():
+                    return fp8_paged_mqa_logits_triton(query,cache,w,ends[None],table[None],n)
+                actual = decode()
+                if not t.equal(dense.view(t.int32)[mask],actual.view(t.int32)[mask]):
+                    raise RuntimeError(f"decode mismatch {page=} {rows=} {n=} {flag=}")
+                print("decode",page,rows,n,flag,"exact live scores, ms",do_bench(decode))
     for single in ([False,True] if page%64==0 else [False]):
         def score():
             return launch_paged_pair(q,cache,w,ends,table[None,:],n,single=single)
@@ -33,5 +49,5 @@ def run(page, rows, n):
 if __name__ == "__main__":
     t.manual_seed(17)
     t.set_default_device("cuda")
-    for args in [(32,3,73),(96,9,195),(640,17,1289),(640,4096,4096),(640,16,1048576)]:
+    for args in [(640,5,4096),(640,5,32768),(640,5,1048576),(32,3,73),(96,9,195),(640,17,1289),(640,4096,4096),(640,16,1048576)]:
         run(*args)

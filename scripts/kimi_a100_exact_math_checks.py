@@ -107,7 +107,7 @@ def test_scale_roundtrip():
     return 255
 
 def test_marlin_device_decode():
-    """Mirror bit extraction in upstream dequant.h:434-470,507-518.
+    """Compare stock and overlay bit extraction in dequant.h:434-470,507-518.
     Compare the mathematical code mapping before/after bit operations.
     """
     def bf16(bits):
@@ -131,7 +131,10 @@ def test_marlin_device_decode():
     assert bf16(0x0040)==math.ldexp(1.0,-127)
     # For weight=6 the expected scaled value is a normal BF16 value.
     assert bf16(0x0140)==6*math.ldexp(1.0,-127)
-    return 16, 254, differences
+    for code in range(256):
+        fixed = bf16((code << 7) | (64 if code in (0,255) else 0))
+        assert math.isnan(fixed) if code == 255 else fixed == math.ldexp(1.,code-127)
+    return 16, 256, differences
 
 
 def test_dsa():
@@ -172,7 +175,7 @@ def test_packing():
 if __name__ == "__main__":
     print("BLOCK verification: exact cases / complete token paths =", test_block_law())
     print("E8M0 -> BF16 -> E8M0: all finite scales =", test_scale_roundtrip())
-    print("Marlin device decode: E2M1 / matching E8M0 / exceptions =", test_marlin_device_decode())
+    print("Marlin device decode: E2M1 / opt-in exact E8M0 / default finite exceptions =", test_marlin_device_decode())
     print("DSA positive-scale folding / permutations / split merges =", test_dsa())
     print("Linear projection concatenation =", test_packing())
     print("All assertions passed; the E8M0 code-0 exception is an established counterexample.")

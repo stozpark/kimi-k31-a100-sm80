@@ -1,5 +1,9 @@
 """Synchronous C1 DSpark verification budget, chosen before seeing next draft."""
+import logging
+
 from vllm.v1.core.sched.scheduler import Scheduler
+
+_log = logging.getLogger(__name__)
 
 
 class SM80BudgetScheduler(Scheduler):
@@ -7,10 +11,50 @@ class SM80BudgetScheduler(Scheduler):
     _owner = None
     _budget = 4
     _misses = 0
+    _seen_widths = 0
+    _dropped = 0
+
+    @staticmethod
+    def _ready(req):
+        # A synchronous decode must consume the last real token before
+        # verifying the first proposal. PP can still have work in flight.
+        return (req.num_in_flight_tokens == 0 and req.num_output_placeholders == 0
+                and req.num_tokens - req.num_computed_tokens == 1)
+
+    def schedule(self, throttle_prefills=False):
+        # Drop stale proposals BEFORE allocating slots, never shrink an
+        # already dispatched query or change accepted-token accounting.
+        for req in self.running:
+            if req.spec_token_ids and not self._ready(req):
+                self._dropped += 1
+                if self._dropped & (self._dropped - 1) == 0:
+                    _log.warning("SM80 draft drops=%d pending=%d inflight=%d placeholders=%d",
+                                 self._dropped, req.num_tokens - req.num_computed_tokens,
+                                 req.num_in_flight_tokens, req.num_output_placeholders)
+                req.spec_token_ids = []
+        return super().schedule(throttle_prefills=throttle_prefills)
+
+    def _update_after_schedule(self, scheduler_output):
+        # Freeze this step independently of future draft/grammar updates.
+        drafts = scheduler_output.scheduled_spec_decode_tokens
+        for rid, ids in drafts.items():
+            scheduled = scheduler_output.num_scheduled_tokens.get(rid, 0)
+            if scheduled < len(ids) + self.num_sampled_tokens_per_step:
+                raise RuntimeError(
+                    f"SM80 invalid verification step: scheduled={scheduled} "
+                    f"drafts={len(ids)} bonus={self.num_sampled_tokens_per_step}")
+            drafts[rid] = list(ids)
+            if not self._seen_widths & (1 << len(ids)):
+                self._seen_widths |= 1 << len(ids)
+                _log.info("SM80 verification scheduled=%d drafts=%d bonus=%d budget=%d",
+                          scheduled, len(ids), self.num_sampled_tokens_per_step, self._budget)
+        return super()._update_after_schedule(scheduler_output)
 
     def _update_request_with_output(self, request, new_token_ids, is_stale=False):
         n = len(new_token_ids)
         result = super()._update_request_with_output(request, new_token_ids, is_stale)
+        if is_stale:
+            return result
         if self._owner is not request:
             self._owner = request
             self._budget, self._misses = 4, 0

@@ -93,6 +93,8 @@ def command(a):
     if a.spec and pp > 1 and not a.experimental_spec_pp:
         raise ValueError("DSpark+PP is unverified on SM80: require --experimental-spec-pp")
     fast = getattr(a, "image_fast_prefill", False)
+    if getattr(a, "adaptive_trial", False) and not a.adaptive_spec:
+        raise ValueError("--adaptive-trial requires --adaptive-spec")
     if getattr(a, "adaptive_spec", False) and (
             a.spec != 4 or a.draft_mode not in ("greedy-standard","probabilistic-standard") or a.seqs != 1
             or a.fused_markov or a.pp_static != "off"
@@ -209,7 +211,14 @@ def command(a):
            "--additional-config", json.dumps({"decode_backend":"auto","kda_decode_backend":"native" if a.native_kda else "triton"}),
            "--tokenizer-mode", "kimi_k3", "--reasoning-parser", "kimi_k3", "--enable-auto-tool-choice", "--tool-call-parser", "kimi_k3",
            "--enable-prefix-caching" if a.prefix else "--no-enable-prefix-caching"]
-    if getattr(a,"adaptive_spec",False):
+    if a.prefix:
+        cmd += ["--enable-prompt-tokens-details"]
+    if getattr(a, "adaptive_trial", False):
+        cls = ("ProbabilisticBudgetScheduler" if a.draft_mode == "probabilistic-standard"
+               else "SM80BudgetScheduler")
+        cmd += ["--no-async-scheduling", "--scheduler-cls",
+                "vllm.v1.core.sched.sm80_budget." + cls]
+    elif getattr(a,"adaptive_spec",False):
         import warnings
         warnings.warn("--adaptive-spec suspended after worker token-count failure. "
                       "Using synchronous fixed spec4.", RuntimeWarning, stacklevel=2)
@@ -306,6 +315,8 @@ def parser():
     p.add_argument("--mqa-pair",action="store_true",help="reuse same-request KV tile across two verify queries")
     p.add_argument("--tp-indexer-shard", choices=["off","rows","rows-compact","rows-guarded","context","context-merge","context-merge-fused","context-merge-balanced", "context-merge-balanced-offset"], default="off",
                    help="experimental DSA decode: guarded rows/context-merge preserve stock on ambiguous boundaries")
+    p.add_argument("--adaptive-trial", action="store_true",
+                   help="opt into the revised synchronous scheduler for GPU validation")
     p.add_argument("--adaptive-spec", action="store_true", help="suspended, falls back to synchronous fixed spec4")
     p.add_argument("--small-m-tile", choices=("auto","64x128","128x64","128x128"), default="auto",
                    help="experimental MXFP4 GEMM thread K x N for <=8 input tokens")

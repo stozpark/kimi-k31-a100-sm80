@@ -34,6 +34,9 @@ def valid_metadata(cache, table, cu, ks, ke, width, capacity):
 
 
 def paged_scores(q, cache, weights, lengths, table, width, *, paired=False):
+    if paired:
+        from vllm.v1.attention.ops.sm80_prefill_key_reuse import launch_paged_pair
+        return launch_paged_pair(q, cache, weights, lengths, table, width)
     from vllm.v1.attention.ops.mqa_logits_triton import fp8_paged_mqa_logits_triton
     rows = q.shape[0]
     # B=rows, next_n=1 avoids specializing on large variable next_n.
@@ -41,7 +44,7 @@ def paged_scores(q, cache, weights, lengths, table, width, *, paired=False):
     req = torch.zeros(rows,dtype=torch.int32,device=q.device)
     return fp8_paged_mqa_logits_triton(
         q.unsqueeze(1),cache,weights,lengths.reshape(rows,1),table,width,
-        req,force_unpaired=not paired, prefill_pair=paired)
+        req,force_unpaired=True, prefill_pair=False)
 
 
 def run_chunk(mode, q, cache, weights, table, cu, ks, ke, width,

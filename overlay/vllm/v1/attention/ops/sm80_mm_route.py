@@ -20,7 +20,8 @@ class TextRoute:
         self.image = False
 
     def select(self, step, allow_images=False):
-        if self.text_id in step.finished_req_ids:
+        if (self.text_id in step.finished_req_ids
+                or self.text_id in (getattr(step, "preempted_req_ids", None) or ())):
             self.text_id = None
         new = step.scheduled_new_reqs
         ids = step.num_scheduled_tokens

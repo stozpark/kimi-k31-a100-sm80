@@ -39,6 +39,7 @@ jobs:
           python -m unittest discover -s tests -p 'test_phase6*.py'
           python -m unittest discover -s tests -p 'test_stable_profile.py'
           python -m unittest discover -s tests -p 'test_paged_rows_cpu.py'
+          python -m unittest discover -s tests -p 'test_multi_seq.py'
           python -m unittest discover -s tests -p 'test_sm80_integration_math.py'
           python -m unittest discover -s tests -p 'test_sm80_replay_gate.py'
           python -m unittest discover -s tests -p 'test_sm80_scan_index.py'

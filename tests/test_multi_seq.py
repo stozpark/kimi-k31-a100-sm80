@@ -1,0 +1,70 @@
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+import torch.distributed as dist
+
+root=Path(__file__).resolve().parents[1]
+ops=root/"overlay/vllm/v1/attention/ops"
+launch=NS(**runpy.run_path(str(root/"scripts/launch.py")))
+route=NS(**runpy.run_path(str(ops/"sm80_mm_route.py")))
+validate=runpy.run_path(str(ops/"sm80_tp_indexer.py"))["validate_startup"]
+
+
+class Multi(unittest.TestCase):
+    def test_render(self):
+        for n in range(2,9):
+            for rank in range(4):
+                for policy in ("fast","stock"):
+                    args=f"""--rank {rank} --head localhost --model x --draft y --spec 4
+                    --layout 4n-tp8-pp4 --experimental-spec-pp --graph decode --pack-dsa
+                    --fused-markov --marlin-situ-qdq --seqs {n} --multi-seq-fallback
+                    --image-{policy}-prefill --prefill-shard guarded-rows --prefill-key-reuse""".split()
+                    cmd=launch.command(launch.parser().parse_args(args))
+                    self.assertEqual(cmd[cmd.index("--max-num-seqs")+1],str(n))
+                    cfg=json.loads(cmd[cmd.index("--compilation-config")+1])
+                    self.assertEqual(cfg["decode_cudagraph_capture_request_sizes"], list(range(1,n+1)))
+        for bad in ("--seqs 1","--seqs 9","--prefix","--mqa-pair","--prefill-paged-kv guarded"):
+            with self.assertRaises(ValueError):
+                launch.command(launch.parser().parse_args(args+bad.split()))
+
+    def test_worker(self):
+        tp=NS(world_size=8,cpu_group=None)
+        modules={"vllm.distributed":NS(get_tp_group=lambda:tp),
+                 "vllm.distributed.parallel_state":NS(get_world_group=lambda:tp,in_the_same_node_as=lambda *a,**k:[True]*8),
+                 "vllm.logger":NS(init_logger=lambda name:NS(info=lambda *a:None)),
+                 "vllm.platforms":NS(current_platform=NS(is_cuda=lambda:True,is_device_capability=lambda cc:cc==80))}
+        pc=NS(tensor_parallel_size=8,pipeline_parallel_size=4,data_parallel_size=1,
+              prefill_context_parallel_size=1,decode_context_parallel_size=1,enable_expert_parallel=False)
+        cfg=NS(parallel_config=pc,scheduler_config=NS(max_num_seqs=8),cache_config=NS(enable_prefix_caching=False))
+        env=dict(KIMI_SM80_MULTI_SEQ_FALLBACK="1",KIMI_SM80_IMAGE_STOCK="2",
+                 KIMI_SM80_PREFILL_SHARD="guarded-rows",KIMI_SM80_PREFILL_KEY_REUSE="1")
+        def gather(dst,item,group):
+            dst[:]=[item]*len(dst)
+        with patch.dict(sys.modules,modules),patch.dict(os.environ,env,clear=True),patch.object(dist,"all_gather_object",gather):
+            validate(cfg)
+            for key in env:
+                with patch.dict(os.environ,{key:"0"}),self.assertRaises(RuntimeError):
+                    validate(cfg)
+
+    def test_isolation(self):
+        r=route.TextRoute()
+        def step(keys,new=(),pre=(),resume=(),seen=0):
+            return NS(finished_req_ids=set(),preempted_req_ids=pre,
+                      scheduled_cached_reqs=NS(resumed_req_ids=resume),
+                      scheduled_new_reqs=[NS(req_id=k,prompt_token_ids=[1],num_computed_tokens=seen,
+                      mm_features=[NS(modality="image")] if k=="img" else []) for k in new],
+                      num_scheduled_tokens=dict.fromkeys(keys,5))
+        for n in range(2,9):
+            keys=["img"]+list(range(n-1))
+            self.assertTrue(r.select(step(["img"],["img"]),True))
+            self.assertFalse(r.select(step(keys,keys[1:]),True))
+            self.assertFalse(r.select(step(["img"]),True))
+            self.assertTrue(r.select(step([0],[0]),True))
+            self.assertFalse(r.select(step([0],resume=[0]),True))
+            self.assertFalse(r.select(step(["img"],["img"],seen=640),True))
+            self.assertFalse(r.select(step(keys,keys),True))

@@ -54,6 +54,8 @@ def validate_startup(config) -> None:
     local_pair = os.environ.get("KIMI_SM80_PREFILL_LOCAL_PAIR", "off")
     dynamic_certificate = os.environ.get("KIMI_SM80_PREFILL_DYNAMIC_CERTIFICATE", "0")
     regression_trace = os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0")
+    multi = os.environ.get("KIMI_SM80_MULTI_SEQ_FALLBACK","0")
+    limit = config.scheduler_config.max_num_seqs
     tp = get_tp_group()
     # The optional PP transport must agree across stages as well as TP lanes.
     # All SM80 PP workers join, even when their local option is off.
@@ -66,9 +68,10 @@ def validate_startup(config) -> None:
             ("KIMI_SM80_C1_INDEXER_WORKSPACE","0"), ("KIMI_SM80_MEMORY_REPORT","0"),
             ("KIMI_SM80_KDA_PREFILL_PLAN","off"), ("KIMI_SM80_IMAGE_STOCK","0"),
         ))
+        pp_flags += (multi, limit, prefill, prefill_reuse)
         specs = [None]*world.world_size
         dist.all_gather_object(specs, pp_flags, group=world.cpu_group)
-        if any(x[0] != "off" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "off" or x[8] != "0" for x in specs) and any(x != specs[0] for x in specs):
+        if any(x[0] != "off" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "off" or x[8] != "0" or x[9] != "0" for x in specs) and any(x != specs[0] for x in specs):
             raise RuntimeError("static PP, layer profile or memory configuration differs across world ranks")
     if tp.world_size > 1:
         flags = [None] * tp.world_size
@@ -108,6 +111,15 @@ def validate_startup(config) -> None:
         raise RuntimeError("invalid prefill regression trace flag")
     if prefill not in ("off", "shadow", "guarded", "shadow-rows", "guarded-rows"):
         raise RuntimeError("invalid KIMI_SM80_PREFILL_SHARD")
+    if multi not in ("0","1") or (multi == "1" and not (
+            2 <= limit <= 8 and os.environ.get("KIMI_SM80_IMAGE_STOCK") in ("1","2")
+            and prefill == "guarded-rows" and prefill_reuse == "1"
+            and mode == paged_prefill == local_pair == audit_scope == "off"
+            and pair == direct == prefill_codec == score_block == dynamic_certificate == long_context_only == "0"
+            and os.environ.get("KIMI_SM80_STATIC_PP","off") == "off"
+            and os.environ.get("KIMI_SM80_DECODE_SINGLE_PAGE","0") == "0"
+            and not config.cache_config.enable_prefix_caching)):
+        raise RuntimeError("invalid SM80 multi-sequence fallback configuration")
     pc = config.parallel_config
     kda_plan = os.environ.get("KIMI_SM80_KDA_PREFILL_PLAN","off")
     if kda_plan not in ("off","metadata","metadata-store"):
@@ -193,10 +205,10 @@ def validate_startup(config) -> None:
                 or pc.data_parallel_size != 1 or pc.enable_expert_parallel
                 or pc.prefill_context_parallel_size != 1
                 or pc.decode_context_parallel_size != 1
-                or config.scheduler_config.max_num_seqs != 1
+                or (limit != 1 and multi != "1")
                 or ((prefill.startswith("shadow") or paged_prefill == "shadow" or local_pair == "shadow")
                     and not config.model_config.enforce_eager)):
-            raise RuntimeError("Prefill sharding requires SM80 C1 TP8 PP3/4, PCP=DCP=1, no EP; shadow requires eager")
+            raise RuntimeError("Prefill sharding requires SM80 C1 or multi-sequence fallback TP8 PP3/4, PCP=DCP=1, no EP; shadow requires eager")
         if not all(in_the_same_node_as(tp.cpu_group, source_rank=0)):
             raise RuntimeError("Prefill sharding requires node-local TP8")
         init_logger(__name__).info("Experimental SM80 prefill query sharding: %s; paged: %s; local pair: %s", prefill, paged_prefill, local_pair)

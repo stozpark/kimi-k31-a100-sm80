@@ -130,10 +130,19 @@ def command(a):
                      or a.tp_indexer_shard != "off" or a.prefill_score_block
                      or a.prefill_direct_bf16 or a.prefix):
         raise ValueError("image-stock-prefill requires guarded-rows without text-only, decode sharding, streaming, direct BF16 or prefix caching")
+    multi = getattr(a, "multi_seq_fallback", False)
+    if multi and not (2 <= a.seqs <= 8 and (fast or mm_stock)
+                      and a.prefill_shard == "guarded-rows" and a.prefill_key_reuse
+                      and not a.prefix and a.prefill_paged_kv == "off"
+                      and not a.prefill_long_context_only and not a.prefill_dynamic_certificate
+                      and a.prefill_audit_scope is None and a.tp_indexer_shard == "off"
+                      and not a.mqa_pair and not a.mqa_direct_bf16
+                      and not getattr(a, "decode_single_page", False)):
+        raise ValueError("--multi-seq-fallback needs 2..8 seqs, image routing, guarded-rows + key reuse, stock decode indexing and no prefix/paged KV")
     if a.prefill_shard != "off" and (tp != 8 or pp not in (3,4)
-            or a.seqs != 1 or (not a.text_only and not mm_stock and not fast) or a.ep or a.pp_static != "off"
+            or (a.seqs != 1 and not multi) or (not a.text_only and not mm_stock and not fast) or a.ep or a.pp_static != "off"
             or (a.prefill_shard.startswith("shadow") and a.graph != "eager")):
-        raise ValueError("Prefill sharding requires --text-only or an image routing mode, C1 TP8 PP3/4, no EP/static PP; shadow requires eager")
+        raise ValueError("Prefill sharding requires --text-only or an image routing mode, C1 or --multi-seq-fallback, TP8 PP3/4, no EP/static PP; shadow requires eager")
     if (a.prefill_direct_bf16 or a.prefill_key_reuse) and a.prefill_shard == "off":
         raise ValueError("prefill codec/key reuse requires an explicit prefill sharding mode")
     if a.prefill_local_pair != "off" and (tp != 8 or pp not in (3,4)
@@ -296,6 +305,8 @@ def parser():
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--master-port", type=int, default=29501)
     p.add_argument("--context", type=int, default=36864)
+    p.add_argument("--multi-seq-fallback", action="store_true",
+                   help="experimental 2..8 sequences, only accelerate isolated fresh prefills")
     p.add_argument("--seqs", type=int, default=4)
     p.add_argument("--batch-tokens", type=int, default=4096)
     p.add_argument("--mem", type=float, default=.90)
@@ -429,6 +440,7 @@ def main():
         env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
     env['KIMI_SM80_IMAGE_STATS']='1' if a.image_route_stats else '0'
     env['KIMI_SM80_DIRECT_SELECT']='1' if a.decode_direct_select else '0'
+    env['KIMI_SM80_MULTI_SEQ_FALLBACK']='1' if a.multi_seq_fallback else '0'
     env['KIMI_SM80_IMAGE_STOCK']='2' if a.image_fast_prefill else '1' if a.image_stock_prefill else '0'
     env['KIMI_SM80_PREFILL_SHARD']=a.prefill_shard
     env['KIMI_SM80_PREFILL_DIRECT_BF16']='1' if a.prefill_direct_bf16 else '0'

@@ -1661,6 +1661,9 @@ class Worker(WorkerBase):
             eligible = self._sm80_text_route.select(scheduler_output, allow_images=policy == "2")
             report = None
             if os.environ.get("KIMI_SM80_IMAGE_STATS") == "1":
+                active = len(scheduler_output.num_scheduled_tokens)
+                if active > 1 and os.environ.get("KIMI_SM80_MULTI_SEQ_FALLBACK") == "1":
+                    logger.info_once("SM80 concurrent rank=%s scheduled=%d prefill=stock", self.rank, active)
                 def report(enabled, counts):
                     if policy == "2":
                         logger.info("SM80 prefill rank=%s route=%s counts=%s", self.rank,

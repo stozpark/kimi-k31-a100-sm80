@@ -1163,7 +1163,7 @@ def sparse_attn_indexer(
                             if os.environ.get("KIMI_SM80_IMAGE_STATS") == "1":
                                 from vllm.v1.attention.ops.sm80_mm_route import count_window
                             from vllm.v1.attention.ops.sm80_mm_route import text_prefill, image_prefill
-                            if not text_prefill.get():
+                            if not text_prefill.get() or chunk.num_reqs != 1:
                                 prefill_shard = "off"
                         local_pair = os.environ.get("KIMI_SM80_PREFILL_LOCAL_PAIR", "off")
                         trace_prefill = (os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0") == "1"

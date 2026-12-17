@@ -38,6 +38,10 @@ class TextRoute:
                         and getattr(req, "prompt_token_ids", None) is not None
                         and getattr(req, "num_computed_tokens", None) == 0):
                     self.text_id = req.req_id
+        cached = getattr(step, "scheduled_cached_reqs", None)
+        resumed = getattr(cached, "resumed_req_ids", None) or ()
+        if self.text_id in resumed or (ids and self.text_id not in ids):
+            self.text_id = None
         enc = getattr(step, "scheduled_encoder_inputs", None)
         if (len(ids) > 1 or (enc and not (allow_images and self.image
                 and isinstance(enc, dict) and set(enc) == {self.text_id}))

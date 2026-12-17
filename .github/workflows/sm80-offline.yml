@@ -47,5 +47,6 @@ jobs:
           python tests/replay_sm80_scheduler.py pinned
           python tests/offline_paged_pair.py
           TRITON_INTERPRET=1 python tests/offline_paged_pair.py
+          TRITON_INTERPRET=1 python tests/offline_multi_seq.py
           python tests/offline_sm80_decode.py
           TRITON_INTERPRET=1 python tests/offline_sm80_decode.py

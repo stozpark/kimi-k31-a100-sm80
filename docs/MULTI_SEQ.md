@@ -29,3 +29,28 @@ C1 TPOT, long TTFT, per-client latency, total output tokens/s and acceptance
 against the previous C1 profile. Verify mixed responses and model quality.
 No multi-request GPU qualification yet. Roll back with --seqs 1 and remove
 --multi-seq-fallback.
+
+## Concurrent guarded rows (experimental)
+
+Replace --multi-seq-fallback with --multi-seq-prefill in the command above.
+Keep --image-fast-prefill, --prefill-key-reuse and --image-route-stats.
+Run the same 2, 4 and 8 client waves for each arm on an isolated pool.
+
+1. Audit with --graph eager --prefill-shard shadow-rows. Inspect
+   SM80_INDEXER_AUDIT for mode shadow-rows, chunk_requests > 1, PASS,
+   exact live scores, valid selections, and no failed_checks. Separately
+   exercise mixed_decode=true. A singleton chunk does not validate a
+   multi-request chunk. Confirm reused_pairs > 0 for pair coverage.
+2. Candidate uses --graph decode --prefill-shard guarded-rows. Confirm
+   scheduled > 1 and handled > 0 in the same worker prefill record.
+   Decode rows are never sent to the prefill scorer. A batch with both
+   kinds uses only the prefill chunk's query and output slices.
+3. Compare against --multi-seq-fallback at the same limit. Disable stats
+   for timing. Restore the fallback flag if coverage or parity fails.
+
+Fresh text and image requests are tracked by ID across scheduler reordering.
+Unknown, resumed or unsupported participants cause stock fallback for that
+step. Request-local keys use the existing half-open row bounds. Adjacent
+queries share key tiles only for equal starts. Any rejected row triggers
+full-window native repair. Small or incompatible chunks may bypass sharding.
+Host verification: TRITON_INTERPRET=1 python tests/offline_multi_seq.py

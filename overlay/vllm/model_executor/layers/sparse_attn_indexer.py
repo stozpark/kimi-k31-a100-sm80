@@ -992,6 +992,7 @@ def sparse_attn_indexer(
                 prefill_q_scale = q_scale[indices]
         paged_prefill = os.environ.get("KIMI_SM80_PREFILL_PAGED_KV", "off")
         image_policy = os.environ.get("KIMI_SM80_IMAGE_STOCK")
+        batch_rows = (image_policy == "2" and os.environ.get("KIMI_SM80_MULTI_SEQ_FALLBACK") == "2")
         if image_policy in ("1", "2"):
             from vllm.v1.attention.ops.sm80_mm_route import text_prefill, image_prefill
             if not text_prefill.get():
@@ -1163,7 +1164,7 @@ def sparse_attn_indexer(
                             if os.environ.get("KIMI_SM80_IMAGE_STATS") == "1":
                                 from vllm.v1.attention.ops.sm80_mm_route import count_window
                             from vllm.v1.attention.ops.sm80_mm_route import text_prefill, image_prefill
-                            if not text_prefill.get() or chunk.num_reqs != 1:
+                            if not text_prefill.get() or not (1 <= chunk.num_reqs <= (8 if batch_rows else 1)):
                                 prefill_shard = "off"
                         local_pair = os.environ.get("KIMI_SM80_PREFILL_LOCAL_PAIR", "off")
                         trace_prefill = (os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0") == "1"
@@ -1203,7 +1204,7 @@ def sparse_attn_indexer(
                                                   cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
                                 logits = q_slice.new_empty((0, 0), dtype=torch.float32)
                                 continue
-                        if (prefill_shard != "off" and not has_decode
+                        if (prefill_shard != "off" and (not has_decode or batch_rows)
                                 and not use_pcp and prefill_dcp_world_size == 1
                                 and dcp_world_size == 1 and indices is None
                                 and deinterleave_idx is None and candidate_blocks is None
@@ -1221,7 +1222,8 @@ def sparse_attn_indexer(
                                 cu_seqlen_ks[rows], cu_seqlen_ke[rows],
                                 chunk.max_seqlen_k, topk_indices[rows], topk_backend,
                                 get_tp_group(), layer_name=k_cache_prefix,
-                                full_repair=image_policy == "2" and image_prefill.get(),
+                                full_repair=batch_rows or (image_policy == "2" and image_prefill.get()),
+                                chunk_requests=chunk.num_reqs, mixed_decode=has_decode,
                                 image_window=image_policy == "2" and image_prefill.get(),
                                 direct_bf16=os.environ.get("KIMI_SM80_PREFILL_DIRECT_BF16", "0") == "1",
                                 key_reuse=os.environ.get("KIMI_SM80_PREFILL_KEY_REUSE", "0") == "1",

@@ -111,9 +111,11 @@ def validate_startup(config) -> None:
         raise RuntimeError("invalid prefill regression trace flag")
     if prefill not in ("off", "shadow", "guarded", "shadow-rows", "guarded-rows"):
         raise RuntimeError("invalid KIMI_SM80_PREFILL_SHARD")
-    if multi not in ("0","1") or (multi == "1" and not (
+    if multi not in ("0","1","2") or (multi != "0" and not (
             2 <= limit <= 8 and os.environ.get("KIMI_SM80_IMAGE_STOCK") in ("1","2")
-            and prefill == "guarded-rows" and prefill_reuse == "1"
+            and (multi != "2" or os.environ.get("KIMI_SM80_IMAGE_STOCK") == "2")
+            and (prefill == "guarded-rows" or (multi == "2" and prefill == "shadow-rows"))
+            and prefill_reuse == "1"
             and mode == paged_prefill == local_pair == audit_scope == "off"
             and pair == direct == prefill_codec == score_block == dynamic_certificate == long_context_only == "0"
             and os.environ.get("KIMI_SM80_STATIC_PP","off") == "off"
@@ -205,7 +207,7 @@ def validate_startup(config) -> None:
                 or pc.data_parallel_size != 1 or pc.enable_expert_parallel
                 or pc.prefill_context_parallel_size != 1
                 or pc.decode_context_parallel_size != 1
-                or (limit != 1 and multi != "1")
+                or (limit != 1 and multi == "0")
                 or ((prefill.startswith("shadow") or paged_prefill == "shadow" or local_pair == "shadow")
                     and not config.model_config.enforce_eager)):
             raise RuntimeError("Prefill sharding requires SM80 C1 or multi-sequence fallback TP8 PP3/4, PCP=DCP=1, no EP; shadow requires eager")

@@ -47,6 +47,8 @@ class Multi(unittest.TestCase):
             dst[:]=[item]*len(dst)
         with patch.dict(sys.modules,modules),patch.dict(os.environ,env,clear=True),patch.object(dist,"all_gather_object",gather):
             validate(cfg)
+            with patch.dict(os.environ, KIMI_SM80_MULTI_SEQ_FALLBACK="2"):
+                validate(cfg)
             for key in env:
                 with patch.dict(os.environ,{key:"0"}),self.assertRaises(RuntimeError):
                     validate(cfg)
@@ -68,3 +70,36 @@ class Multi(unittest.TestCase):
             self.assertFalse(r.select(step([0],resume=[0]),True))
             self.assertFalse(r.select(step(["img"],["img"],seen=640),True))
             self.assertFalse(r.select(step(keys,keys),True))
+
+    def test_batch_admission(self):
+        def req(key,seen=0):
+            return NS(req_id=key,prompt_token_ids=[1],num_computed_tokens=seen,
+                      mm_features=[NS(modality="image")] if key=="i" else [])
+        for n in range(2,9):
+            r=route.BatchRoute()
+            ids=["i",*range(n-1)]
+            def call(active,new=(),gone=(),resume=(),enc=None):
+                return r.select(NS(finished_req_ids=gone,scheduled_new_reqs=new,
+                    scheduled_encoder_inputs=enc,scheduled_cached_reqs=NS(resumed_req_ids=resume),
+                    num_scheduled_tokens=dict.fromkeys(active,5)),True)
+            self.assertTrue(call(ids,list(map(req,ids)),enc={"i":[0]}))
+            self.assertTrue(r.image)
+            self.assertTrue(call(ids[::-1]))
+            self.assertFalse(call(ids,enc={0:[0]}))
+            self.assertTrue(call(ids[1:],gone=["i"]))
+            self.assertFalse(r.image)
+            self.assertFalse(call(ids))
+            self.assertFalse(call(ids,[req("i",640)]))
+            self.assertTrue(call(ids,[req("i")]))
+            self.assertFalse(call(ids,resume=["i"]))
+
+    def test_batch_launch(self):
+        for n in range(2,9):
+            for mode,graph in (("shadow","eager"),("guarded","decode")):
+                flags=f"""--layout 4n-tp8-pp4 --rank 0 --head localhost --model x --seqs {n}
+                --multi-seq-prefill --image-fast-prefill --prefill-shard {mode}-rows
+                --prefill-key-reuse --graph {graph}""".split()
+                launch.command(launch.parser().parse_args(flags))
+                for bad in ("--prefix","--multi-seq-fallback","--seqs 9","--text-only"):
+                    with self.assertRaises(ValueError):
+                        launch.command(launch.parser().parse_args(flags+[ *bad.split() ]))

@@ -1655,9 +1655,9 @@ class Worker(WorkerBase):
         mm_scope = nullcontext()
         policy = os.environ.get("KIMI_SM80_IMAGE_STOCK")
         if policy in ("1", "2"):
-            from vllm.v1.attention.ops.sm80_mm_route import TextRoute, route_scope
+            from vllm.v1.attention.ops.sm80_mm_route import BatchRoute, TextRoute, route_scope
             if not hasattr(self, "_sm80_text_route"):
-                self._sm80_text_route = TextRoute()
+                self._sm80_text_route = (BatchRoute() if os.environ.get("KIMI_SM80_MULTI_SEQ_FALLBACK") == "2" else TextRoute())
             eligible = self._sm80_text_route.select(scheduler_output, allow_images=policy == "2")
             report = None
             if os.environ.get("KIMI_SM80_IMAGE_STATS") == "1":
@@ -1666,7 +1666,7 @@ class Worker(WorkerBase):
                     logger.info_once("SM80 concurrent rank=%s scheduled=%d prefill=stock", self.rank, active)
                 def report(enabled, counts):
                     if policy == "2":
-                        logger.info("SM80 prefill rank=%s route=%s counts=%s", self.rank,
+                        logger.info("SM80 prefill rank=%s scheduled=%d route=%s counts=%s", self.rank, active,
                                     ("image" if self._sm80_text_route.image else "text") if enabled else "stock", counts)
                         return
                     logger.info("SM80 prefill rank=%s text_eligible=%s stock=%d attempted=%d handled=%d",

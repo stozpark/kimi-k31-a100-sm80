@@ -84,7 +84,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                score_block=0, fused_score=False, long_context_only=False,
                audit_scope=None, window_stats=None,
                dynamic_certificate=False, trace=False, paged_owner=None, ensure_kv=None,
-               full_repair=False, image_window=False):
+               full_repair=False, image_window=False, chunk_requests=1, mixed_decode=False):
     """Return whether a supported window was handled.
 
     Each owner scores its rows against the complete gathered keys. Legacy
@@ -176,7 +176,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                 mode, bool(direct_bf16), bool(key_reuse), score_block, streaming, compact,
                 bool(long_context_only), bool(dynamic_certificate), bool(trace),
                 tuple(q.shape), tuple(weights.shape), tuple(kv[0].shape),
-                tuple(kv[1].shape), bool(image_window), bool(full_repair), paged_owner is not None)
+                tuple(kv[1].shape), chunk_requests, mixed_decode, bool(image_window), bool(full_repair), paged_owner is not None)
         metas = _gather_objects(meta, tp)
         if any(m != metas[0] for m in metas):
             raise RuntimeError("SM80 prefill audit: TP metadata mismatch")
@@ -379,6 +379,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    fallback_runs=len(runs), direct_bf16=direct_bf16,
                    key_reuse=key_reuse, long_context_only=long_context_only,
                    dynamic_certificate=dynamic_certificate,
+                   chunk_requests=chunk_requests, mixed_decode=mixed_decode,
                    image_window=image_window, paged_owner=paged_owner is not None, reused_pairs=reused_pairs,
                    shared_live_keys=shared_live_keys,
                    score_block=score_block, streaming=streaming,

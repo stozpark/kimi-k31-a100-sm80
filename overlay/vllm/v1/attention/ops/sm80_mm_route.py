@@ -15,6 +15,41 @@ def count_window(key):
         counts[key] += 1
 
 
+class BatchRoute:
+    """Track admission by ID across reordered and chunked PP scheduler steps."""
+    def __init__(self):
+        self.known = {}
+        self.image = False
+
+    def select(self, step, allow_images=False):
+        active = set(step.num_scheduled_tokens)
+        cached = getattr(step, "scheduled_cached_reqs", None)
+        invalid = set(getattr(step, "preempted_req_ids", None) or ())
+        invalid.update(getattr(cached, "resumed_req_ids", None) or ())
+        for rid in invalid.union(step.finished_req_ids):
+            self.known.pop(rid, None)
+        self.image = False
+        for req in step.scheduled_new_reqs:
+            rid = req.req_id
+            self.known.pop(rid, None)
+            features = getattr(req, "mm_features", None)
+            if (rid not in active or rid in invalid or not isinstance(features, list)
+                    or getattr(req, "num_computed_tokens", None) != 0
+                    or getattr(req, "prompt_embeds", None) is not None
+                    or getattr(req, "prompt_token_ids", None) is None
+                    or any(getattr(f, "modality", None) != "image" for f in features)):
+                continue
+            self.known[rid] = bool(features)
+        if not active or not active.issubset(self.known):
+            return False
+        enc = getattr(step, "scheduled_encoder_inputs", None)
+        if enc and (not isinstance(enc, dict) or
+                    any(r not in active or not self.known[r] for r in enc)):
+            return False
+        self.image = any(self.known[r] for r in active)
+        return allow_images or not self.image
+
+
 class TextRoute:
     def __init__(self):
         self.text_id = None

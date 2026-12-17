@@ -54,3 +54,36 @@ step. Request-local keys use the existing half-open row bounds. Adjacent
 queries share key tiles only for equal starts. Any rejected row triggers
 full-window native repair. Small or incompatible chunks may bypass sharding.
 Host verification: TRITON_INTERPRET=1 python tests/offline_multi_seq.py
+
+## Concurrent image prefix caching and benchmark
+
+On a fresh isolated server use the launch example above with --seqs 8.
+For the reference use --multi-seq-fallback without --prefix. Restart with
+--multi-seq-prefill instead, first without --prefix and then with --prefix.
+Keep image-fast and key reuse. Prefix reuse is native vLLM. A new request
+with computed tokens causes stock scoring for the participating step,
+including other requests in that step. Cold eligible batches can still shard.
+Prefix caching is excluded from the multi-seq-fallback control.
+
+Run one command per server in order, with VLLM_API_KEY set and unique files.
+Use fresh caches, especially when replaying an identical reference nonce.
+
+    python scripts/bench_multi_seq.py --base http://127.0.0.1:8421/v1 --out control.json
+    python scripts/bench_multi_seq.py --base http://127.0.0.1:8421/v1 --reference control.json --out fast.json
+    python scripts/bench_multi_seq.py --base http://127.0.0.1:8421/v1 --reference fast.json --prefix --out cached.json
+
+Each run uses 3 rounds at each client count 1,2,4,8 with cold prompts,
+reverse-order repeats, changed images with unchanged text clients, and
+repeats of that wave. Labels precede the image. Long hits (>=4096 tokens)
+must follow the repeat pattern. A wrong answer fails. STRICT_IDS_INCONCLUSIVE
+returns nonzero but retains a semantically correct report for comparison.
+Inspect repeat_id_differences and id_differences separately. Client concurrency
+does not establish scheduler occupancy or GPU parity. Check worker logs too.
+
+Ratios are candidate/reference per matching wave. TTFT starts at request send
+and ends at the first streamed token ID, including reasoning. TPOT uses first
+to last token event divided by output length minus one. Single-event answers
+have no TPOT. total_tok_s includes prefill and uses the whole wave wall time.
+Short answers and speculative bursts limit timing precision. These are
+client observations, not isolated kernel timings. The probe requires streamed
+token IDs and final usage. Missing telemetry fails the probe.

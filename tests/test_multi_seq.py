@@ -49,6 +49,11 @@ class Multi(unittest.TestCase):
             validate(cfg)
             with patch.dict(os.environ, KIMI_SM80_MULTI_SEQ_FALLBACK="2"):
                 validate(cfg)
+                cfg.cache_config.enable_prefix_caching=True
+                validate(cfg)
+            with self.assertRaises(RuntimeError):
+                validate(cfg)
+            cfg.cache_config.enable_prefix_caching=False
             for key in env:
                 with patch.dict(os.environ,{key:"0"}),self.assertRaises(RuntimeError):
                     validate(cfg)
@@ -100,6 +105,66 @@ class Multi(unittest.TestCase):
                 --multi-seq-prefill --image-fast-prefill --prefill-shard {mode}-rows
                 --prefill-key-reuse --graph {graph}""".split()
                 launch.command(launch.parser().parse_args(flags))
-                for bad in ("--prefix","--multi-seq-fallback","--seqs 9","--text-only"):
+                cmd=launch.command(launch.parser().parse_args(flags+["--prefix"]))
+                self.assertIn("--enable-prefix-caching",cmd)
+                self.assertIn("--enable-prompt-tokens-details",cmd)
+                for bad in ("--multi-seq-fallback","--seqs 9","--text-only"):
                     with self.assertRaises(ValueError):
                         launch.command(launch.parser().parse_args(flags+[ *bad.split() ]))
+
+
+class Benchmark(unittest.TestCase):
+    def test_stream_and_cache(self):
+        with patch.object(sys,"path",[str(root/"scripts"),*sys.path]):
+            import bench_multi_seq as bench
+        lines=[b'data: {"choices":[{"delta":{"content":"red"},"token_ids":[2],"finish_reason":"stop"}]}',
+               b'data: {"choices":[],"usage":{"completion_tokens":1,"prompt_tokens":5100}}',
+               b'data: [DONE]']
+        self.assertEqual(bench.stream(lines)["ids"],[2])
+        with self.assertRaises(ValueError):
+            bench.stream(lines[:-1])
+        row=dict(answer="red",expected="red",image=True,finish="stop",ids=[2],cached=4480,
+                 n=5100,start=1,end=2,ttft_ms=12,tpot_ms=None)
+        with self.assertRaises(ValueError):
+            bench.summarize([row],"changed",True)
+        with self.assertRaises(ValueError):
+            bench.summarize([dict(row,cached=None)],"repeat",True)
+        stats=bench.summarize([row],"repeat",True,[dict(row,ids=[3])])
+        self.assertEqual(stats["id_differences"],1)
+        self.assertIsNone(stats["tpot_ms"])
+        self.assertEqual(bench.summarize([dict(row,answer="blue")],"repeat",True)["image_accuracy"],0)
+
+    def test_concurrent_replay(self):
+        import tempfile
+        with patch.object(sys,"path",[str(root/"scripts"),*sys.path]):
+            import bench_multi_seq as bench
+        from io import BytesIO, StringIO
+        from contextlib import redirect_stdout
+        from threading import Lock
+        cache=set()
+        lock=Lock()
+        colors={bench.image(rgb):word for word,rgb in bench.CASES if rgb}
+        def fake(req,timeout):
+            content=json.loads(req.data)["messages"][0]["content"]
+            answer=(colors[content[1]["image_url"]["url"]] if len(content)==3
+                    else content[-1]["text"].split()[-1])
+            with lock:
+                hit=4480 if "--prefix" in sys.argv and req.data in cache else 0
+                cache.add(req.data)
+            events=[dict(choices=[dict(delta={},token_ids=[1])]),
+                    dict(choices=[dict(delta=dict(content=answer),token_ids=[2],finish_reason="stop")]),
+                    dict(choices=[],usage=dict(completion_tokens=2,prompt_tokens=5100,
+                         prompt_tokens_details=dict(cached_tokens=hit)))]
+            return BytesIO(b"".join(b"data: "+json.dumps(e).encode()+b"\n" for e in events)+b"data: [DONE]\n")
+        with tempfile.TemporaryDirectory() as d, patch.object(bench,"urlopen",fake), \
+                patch.dict(os.environ,VLLM_API_KEY="test"), redirect_stdout(StringIO()):
+            for arm in ("off","on"):
+                cache.clear()
+                args=["bench","--base","http://localhost/v1","--repeats","1","--out",d+"/"+arm]
+                if arm=="on":
+                    args+=["--prefix","--reference",d+"/off"]
+                with patch.object(sys,"argv",args):
+                    bench.main()
+            report=json.loads(Path(d+"/on").read_text())
+            self.assertEqual(report["waves"]["8/0/changed"]["stats"]["long_hits"],4)
+            self.assertEqual(report["waves"]["8/0/repeat"]["stats"]["long_hits"],8)

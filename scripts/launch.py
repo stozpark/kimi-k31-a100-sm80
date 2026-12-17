@@ -136,16 +136,16 @@ def command(a):
         raise ValueError("--multi-seq-prefill requires image-fast and excludes --multi-seq-fallback")
     if (batch or multi) and not (2 <= a.seqs <= 8 and (fast or mm_stock)
                       and (a.prefill_shard == "guarded-rows" or (batch and a.prefill_shard == "shadow-rows")) and a.prefill_key_reuse
-                      and not a.prefix and a.prefill_paged_kv == "off"
+                      and (batch or not a.prefix) and a.prefill_paged_kv == "off"
                       and not a.prefill_long_context_only and not a.prefill_dynamic_certificate
                       and a.prefill_audit_scope is None and a.tp_indexer_shard == "off"
                       and not a.mqa_pair and not a.mqa_direct_bf16
                       and not getattr(a, "decode_single_page", False)):
-        raise ValueError("multi-sequence routing needs 2..8 seqs, image routing, guarded-rows + key reuse, stock decode indexing and no prefix/paged KV")
+        raise ValueError("multi-sequence routing needs 2..8 seqs, image routing, guarded-rows + key reuse, stock decode indexing and no paged KV, prefix only with --multi-seq-prefill")
     if a.prefill_shard != "off" and (tp != 8 or pp not in (3,4)
             or (a.seqs != 1 and not (multi or batch)) or (not a.text_only and not mm_stock and not fast) or a.ep or a.pp_static != "off"
             or (a.prefill_shard.startswith("shadow") and a.graph != "eager")):
-        raise ValueError("Prefill sharding requires --text-only or an image routing mode, C1 or --multi-seq-fallback, TP8 PP3/4, no EP/static PP; shadow requires eager")
+        raise ValueError("Prefill sharding requires --text-only or an image routing mode, C1 or a multi-sequence mode, TP8 PP3/4, no EP/static PP; shadow requires eager")
     if (a.prefill_direct_bf16 or a.prefill_key_reuse) and a.prefill_shard == "off":
         raise ValueError("prefill codec/key reuse requires an explicit prefill sharding mode")
     if a.prefill_local_pair != "off" and (tp != 8 or pp not in (3,4)

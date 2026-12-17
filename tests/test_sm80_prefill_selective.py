@@ -41,7 +41,9 @@ class Selective(unittest.TestCase):
 
     def case(self, mode='guarded-rows', rows=32, rank=0, rejected=(), ties=(),
              direct=False, repair_set_error=False, repair_bit_error=False,
-             owner_bit_error=False, unsupported=False, full=False):
+             owner_bit_error=False, unsupported=False, full=False,
+             invalid_repair=False, wrong_unique_repair=False, aa_set_variation=False,
+             aa_order_variation=False):
         scores = torch.arange(W,dtype=torch.float32).repeat(rows,1)
         for row in ties:
             scores[row].zero_()
@@ -73,10 +75,22 @@ class Selective(unittest.TestCase):
                 return packets
 
         class Selector:
+            reference_calls = 0
             def forward_prefill(self, logits, starts, ends, out, k):
                 indices,_,kind = calls[-1]
-                base = candidate if kind == 'owner' or (kind == 'repair' and repair_set_error) else stock
+                repeat = kind == 'reference' and self.reference_calls > 0
+                if kind == 'reference':
+                    self.reference_calls += 1
+                base = candidate if (kind == 'owner' or
+                                     (kind == 'repair' and repair_set_error) or
+                                     (repeat and aa_set_variation)) else stock
                 out.copy_(base[list(indices)])
+                if repeat and aa_order_variation:
+                    out.copy_(out.flip(1))
+                if kind == 'repair' and invalid_repair:
+                    out[0,0] = out[0,1]
+                if kind == 'repair' and wrong_unique_repair:
+                    out[0,0] = 0
 
         def scorer(q,kv,weights,ks,ke,width,*,direct_bf16=False):
             indices = tuple(weights[:,0].long().tolist())
@@ -108,7 +122,7 @@ class Selective(unittest.TestCase):
         }
         with patch.dict(sys.modules,modules), patch.object(m,'certify',side_effect=cert), patch.object(torch.cuda,'is_current_stream_capturing',return_value=False):
             args = (mode,q,kv,weights,ks,ke,W,out,'bad' if unsupported else 'auto',TP())
-            if repair_set_error or repair_bit_error or owner_bit_error:
+            if invalid_repair or wrong_unique_repair or repair_bit_error or owner_bit_error:
                 with self.assertRaisesRegex(RuntimeError,'exact score/selection mismatch'):
                     m.run_window(*args,direct_bf16=direct,full_repair=full)
                 self.assertTrue(bool((out == -1).all()))
@@ -128,6 +142,17 @@ class Selective(unittest.TestCase):
         if mode.startswith('shadow'):
             expected = stock
             self.assertEqual(reports[-1]['status'],'PASS')
+            report = reports[-1]
+            self.assertTrue(report['repair_semantic_selection'])
+            self.assertEqual(report['model_quality_gate'], 'NOT_EVALUATED')
+            census = report['selection_deltas_per_rank'][rank]
+            if repair_set_error:
+                self.assertFalse(report['repair_exact_set'])
+                self.assertEqual(census['candidate_ab']['tied_set_changed'], len(ties))
+            if aa_set_variation:
+                self.assertEqual(census['stock_aa']['tied_set_changed'], len(ties))
+            if aa_order_variation:
+                self.assertEqual(census['stock_aa']['order_only'], rows)
         self.assertTrue(torch.equal(out,expected))
         expected_calls = [(tuple(range(first,last)),direct,'owner')] if first < last else []
         if mode.startswith('shadow'):
@@ -160,8 +185,19 @@ class Selective(unittest.TestCase):
     def test_shadow_strict_pass(self):
         self.case(mode='shadow-rows',rejected=(1,30),ties=(1,30),direct=True)
 
-    def test_shadow_rejects_alternative_tied_set(self):
+    def test_shadow_records_alternative_valid_tied_set(self):
         self.case(mode='shadow-rows',rejected=(1,),ties=(1,),repair_set_error=True)
+
+    def test_shadow_records_native_aa_tie_and_order_variation(self):
+        self.case(mode='shadow-rows',rejected=(1,),ties=(1,),full=True,
+                  aa_set_variation=True,repair_set_error=True)
+        self.case(mode='shadow-rows',aa_order_variation=True)
+
+    def test_shadow_rejects_invalid_repair_at_tie(self):
+        self.case(mode='shadow-rows',rejected=(1,),ties=(1,),invalid_repair=True)
+
+    def test_shadow_rejects_wrong_unique_repair(self):
+        self.case(mode='shadow-rows',rejected=(1,),wrong_unique_repair=True)
 
     def test_shadow_rejects_repair_bit_difference(self):
         self.case(mode='shadow-rows',rejected=(1,),repair_bit_error=True)

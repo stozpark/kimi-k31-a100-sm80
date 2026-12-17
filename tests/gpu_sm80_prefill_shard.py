@@ -12,7 +12,7 @@ from vllm.distributed import (
 )
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 from vllm.v1.attention.ops.mqa_logits_triton import fp8_mqa_logits_triton as score
-from vllm.v1.attention.ops.sm80_prefill_shard import run_window, certify, long_context_shape
+from vllm.v1.attention.ops.sm80_prefill_shard import run_window, certify, long_context_shape, selection_delta
 from vllm.v1.attention.ops.sm80_prefill_local_pair import run_local_pair, eligible_shape
 from vllm.v1.attention.ops.sm80_indexer_audit import row_selection, unique_sets_equal
 from vllm.v1.worker.workspace import init_workspace_manager
@@ -90,26 +90,33 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
         gate(all(torch.equal(full[i,:n].view(torch.int32),actual[i,:n].view(torch.int32))
                  for i,n in enumerate(lengths)), "candidate scorer live FP32 bits")
         del actual
-    if selective:
-        # Stock A/A must itself have an identical selected set. A different
-        # valid tied set is not acceptable evidence of mathematical parity.
-        for _ in range(2):
-            full_aa,ids_aa = stock()
-            gate(all(torch.equal(full[i,:n].view(torch.int32),full_aa[i,:n].view(torch.int32))
-                     for i,n in enumerate(lengths)), "stock A/A score bits")
-            gate(unique_sets_equal(ids,ids_aa,[False]*rows), "stock A/A tied set")
-            del full_aa,ids_aa
-    compare_ties = [False]*rows if selective else boundary_ties
+    aa_deltas = []
+    for _ in range(max(2, repeats)):
+        full_aa,ids_aa = stock()
+        gate(all(torch.equal(full[i,:n].view(torch.int32),full_aa[i,:n].view(torch.int32))
+                 for i,n in enumerate(lengths)), "stock A/A score bits")
+        aa_valid, aa_ties = row_selection(full,lengths,ids_aa)
+        gate(all(aa_valid) and aa_ties == boundary_ties and
+             unique_sets_equal(ids,ids_aa,boundary_ties), "stock A/A selection")
+        aa_deltas.append(selection_delta(ids,ids_aa,boundary_ties))
+        del full_aa,ids_aa
+    compare_ties = boundary_ties
     guarded_mode = "guarded-rows" if selective else "guarded"
     if shadow:
         candidate("shadow-rows" if selective else "shadow")
         good, t = row_selection(full,lengths,out)
         gate(all(good) and t == boundary_ties and unique_sets_equal(ids,out,compare_ties),
              "shadow selection")
-    candidate(guarded_mode)
-    good, t = row_selection(full,lengths,out)
-    gate(all(good) and t == boundary_ties and unique_sets_equal(ids,out,compare_ties),
-         "guarded selection")
+    ab_deltas = []
+    for _ in range(max(2, repeats)):
+        candidate(guarded_mode)
+        good, t = row_selection(full,lengths,out)
+        gate(all(good) and t == boundary_ties and unique_sets_equal(ids,out,compare_ties),
+             "guarded selection")
+        ab_deltas.append(selection_delta(ids,out,boundary_ties))
+    per_rank = [None] * tp.world_size
+    dist.all_gather_object(per_rank, dict(stock_aa=aa_deltas, candidate_ab=ab_deltas),
+                           group=tp.cpu_group)
     del full, ids
 
     def timed(fn):
@@ -146,7 +153,8 @@ def run(tp, rows, width, repeats, shadow, ties=False, *, selective=False, direct
                    speedup=base/new,
                    incremental_speedup=dense/new,
                    component_gate=("PASS_STOCK_BYPASS" if not expected_dispatch else
-                                   ("PASS_STRICT_SET" if selective else "PASS_EXACT_SET")),
+                                   "PASS_SCORE_SELECTION"),
+                   selection_deltas_per_rank=per_rank,
                    deployment_gate="PENDING_REAL_MODEL"),flush=True)
 
 
@@ -158,7 +166,7 @@ def main():
     p.add_argument("--repeats",type=int,default=3)
     p.add_argument("--shadow",action="store_true")
     p.add_argument("--ties",action="store_true")
-    p.add_argument("--selective",action="store_true",help="strict tied-set parity; stock A/A must pass")
+    p.add_argument("--selective",action="store_true",help="selective native repair; record valid tied-set variation separately")
     p.add_argument("--direct-bf16",action="store_true")
     p.add_argument("--key-reuse",action="store_true")
     p.add_argument("--score-block",type=int,choices=[0,8192,16384,32768,65536,131072],default=0)

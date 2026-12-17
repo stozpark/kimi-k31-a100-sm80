@@ -66,6 +66,7 @@ def run_local_pair(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     from vllm.v1.attention.ops.sm80_indexer_audit import (
         _emit, _gather_objects, same_bits, row_selection, unique_sets_equal,
     )
+    from vllm.v1.attention.ops.sm80_prefill_shard import selection_delta
     starts, lengths = ks.tolist(),ends.tolist()
     meta=(str(layer_name),rows,width,backend,starts,lengths)
     metas=_gather_objects(meta,tp)
@@ -84,14 +85,23 @@ def run_local_pair(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    for i,n in enumerate(lengths))
     valid,ties = row_selection(reference,lengths,out)
     proposed_valid,proposed_ties = row_selection(reference,lengths,proposed)
-    sets_ok = unique_sets_equal(out,proposed,[False]*rows)
-    checks=(score_ok,all(valid),all(proposed_valid),ties==proposed_ties,sets_ok)
+    sets_ok = unique_sets_equal(out,proposed,ties)
+    # Same native selector, identical reference scores and launch geometry.
+    # A tie can change identities without changing any selected score.
+    aa = torch.full_like(out,-1)
+    selector.forward_prefill(reference,None,ends,aa,2048)
+    aa_valid,aa_ties = row_selection(reference,lengths,aa)
+    aa_ok = all(aa_valid) and aa_ties == ties and unique_sets_equal(out,aa,ties)
+    checks=(score_ok,all(valid),all(proposed_valid),ties==proposed_ties,sets_ok,aa_ok)
     reports=_gather_objects(checks,tp)
     ok=all(all(x) for x in reports)
+    deltas=_gather_objects(dict(stock_aa=selection_delta(out,aa,ties),
+                               candidate_ab=selection_delta(out,proposed,ties)),tp)
     _emit(tp,dict(kind="prefill_local_pair",layer=str(layer_name),mode=mode,
                   status="PASS" if ok else "FAIL_PREFILL_LOCAL_PAIR",
                   rows=rows,width=width,cutoff_ties=sum(ties),
-                  checks=reports,stock_returned=ok))
+                  checks=reports,stock_returned=ok,selection_deltas_per_rank=deltas,
+                  model_quality_gate="NOT_EVALUATED"))
     if not ok:
         raise RuntimeError("rank-local pair shadow score or native selected set mismatch")
     status("shadow","local_pair_audited")

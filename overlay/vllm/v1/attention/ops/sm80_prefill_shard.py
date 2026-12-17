@@ -67,6 +67,18 @@ def certify(scores, ends, ids):
             ((ends > k) & ((counts[:, 0] != k) | (counts[:, 2] != k))))
 
 
+def selection_delta(reference, other, ties):
+    """Shadow-only census; callers must independently validate both outputs."""
+    ordered = (reference == other).all(dim=1).tolist()
+    same_set = (reference.sort(dim=1).values ==
+                other.sort(dim=1).values).all(dim=1).tolist()
+    return dict(ordered_equal=sum(ordered),
+                order_only=sum(s and not o for s, o in zip(same_set, ordered)),
+                tied_set_changed=sum(t and not s for t, s in zip(ties, same_set)),
+                unique_set_changed=sum(not t and not s for t, s in zip(ties, same_set)))
+
+
+
 def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                *, layer_name="", direct_bf16=False, key_reuse=False,
                score_block=0, fused_score=False, long_context_only=False,
@@ -259,7 +271,7 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     def repair(target, reference=None):
         # Preserve the rank-local native selection rule on rejected rows.
         # Native ties may still be nondeterministic (including stock A/A).
-        # Shadow requires exact tied-set parity for this new mode.
+        # A valid tied-set difference is recorded, not a score/selection failure.
         bits_ok = True
         for lo, hi in runs:
             logits, chosen = stock(lo, hi)
@@ -307,22 +319,40 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
     sets_ok = unique_sets_equal(result, proposed, ties)
     guard_ok = all(not tie or bool(gathered[row, k])
                    for row,tie in enumerate(ties))
+    # Repeat the native selector on the identical stock tensor and geometry.
+    # This isolates selector A/A from score recomputation and does not change
+    # the stock output that is returned. Never execute on the guarded path.
+    aa = torch.full_like(result, -1)
+    selector.forward_prefill(full, None, ends, aa, k)
+    aa_valid, aa_ties = row_selection(full, lengths, aa)
+    aa_ok = (all(aa_valid) and aa_ties == ties and
+             unique_sets_equal(result, aa, ties))
+    aa_delta = selection_delta(result, aa, ties)
+    del aa
     repaired_ok = True
     repair_bits_ok = True
+    # Legacy full-window fallback returns native stock. Row modes must audit
+    # the actual repaired IDs, not just the pre-repair owner proposal.
+    repaired = None if fallback and not row_mode else proposed
     if row_mode:
         repaired = proposed.clone()
         repair_bits_ok = repair(repaired, reference=full)
-        # No tie exemption here: an alternative valid tied set can change
-        # downstream attention. Reject on observed set mismatch.
-        repaired_ok = unique_sets_equal(result, repaired, [False]*rows)
+        repaired_valid, repaired_ties = row_selection(full, lengths, repaired)
+        repaired_ok = (all(repaired_valid) and repaired_ties == ties and
+                       unique_sets_equal(result, repaired, ties))
+    ab_delta = selection_delta(result, repaired, ties) if repaired is not None else None
+    repaired_exact = (not (ab_delta["tied_set_changed"] or
+                           ab_delta["unique_set_changed"]) if ab_delta is not None else None)
     checks = (replica_ok, weight_ok, score_ok, owner_ok, all(valid),
               all(candidate_valid), candidate_ties == ties, sets_ok, guard_ok,
-              repair_bits_ok, repaired_ok)
+              repair_bits_ok, repaired_ok, aa_ok)
     reports = _gather_objects(checks, tp)
     names = ("replica", "weight", "score", "owner", "reference_valid",
-             "candidate_valid", "ties", "sets", "guard", "repair_bits", "repair_set")
+             "candidate_valid", "ties", "sets", "guard", "repair_bits", "repair_selection", "stock_aa_selection")
     failures = {rank: [name for name, passed in zip(names, report) if not passed]
                 for rank, report in enumerate(reports) if not all(report)}
+    del repaired
+    deltas = _gather_objects(dict(stock_aa=aa_delta, candidate_ab=ab_delta), tp)
     compact_reports = _gather_objects(compact_info, tp) if compact else []
     ok = all(all(x) for x in reports)
     # Report actual eligible same-start pairs across all owner partitions.
@@ -350,7 +380,12 @@ def run_window(mode, q, kv, weights, ks, ke, width, out, backend, tp,
                    score_block=score_block, streaming=streaming,
                    fused_score=compact, compact_per_rank=compact_reports,
                    streamed_owner_score_bits=owner_ok if streaming else None,
-                   repair_score_bits=repair_bits_ok, repair_exact_set=repaired_ok,
+                   repair_score_bits=repair_bits_ok, repair_exact_set=repaired_exact,
+                   repair_semantic_selection=repaired_ok if repaired_exact is not None else None,
+                   selection_deltas_per_rank=deltas,
+                   tie_replay_scope=("full" if runs == [(0, rows)] else
+                                     "partial" if runs else "none"),
+                   model_quality_gate="NOT_EVALUATED",
                    full_window_repair=runs == [(0, rows)], failed_checks=failures,
                    stock_returned=ok, checks=reports))
     if not ok:

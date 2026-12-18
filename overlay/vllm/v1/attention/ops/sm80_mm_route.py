@@ -1,4 +1,4 @@
-"""CPU-only C1 request routing. Unknown requests always use stock prefill."""
+"""CPU-only request routing. Unknown requests always use stock prefill."""
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -15,25 +15,33 @@ def count_window(key):
         counts[key] += 1
 
 
+def _track_preemptions(blocked, step):
+    # Pinned vLLM can re-send a preempted request as NewRequestData
+    # on a later step with zero computed tokens and no resumed_req_ids.
+    blocked.difference_update(step.finished_req_ids)
+    blocked.update(getattr(step, "preempted_req_ids", None) or ())
+    cached = getattr(step, "scheduled_cached_reqs", None)
+    blocked.update(getattr(cached, "resumed_req_ids", None) or ())
+
+
 class BatchRoute:
     """Track admission by ID across reordered and chunked PP scheduler steps."""
     def __init__(self):
+        self.blocked = set()
         self.known = {}
         self.image = False
 
     def select(self, step, allow_images=False):
         active = set(step.num_scheduled_tokens)
-        cached = getattr(step, "scheduled_cached_reqs", None)
-        invalid = set(getattr(step, "preempted_req_ids", None) or ())
-        invalid.update(getattr(cached, "resumed_req_ids", None) or ())
-        for rid in invalid.union(step.finished_req_ids):
+        _track_preemptions(self.blocked, step)
+        for rid in self.blocked.union(step.finished_req_ids):
             self.known.pop(rid, None)
         self.image = False
         for req in step.scheduled_new_reqs:
             rid = req.req_id
             self.known.pop(rid, None)
             features = getattr(req, "mm_features", None)
-            if (rid not in active or rid in invalid or not isinstance(features, list)
+            if (rid not in active or rid in self.blocked or not isinstance(features, list)
                     or getattr(req, "num_computed_tokens", None) != 0
                     or getattr(req, "prompt_embeds", None) is not None
                     or getattr(req, "prompt_token_ids", None) is None
@@ -52,10 +60,12 @@ class BatchRoute:
 
 class TextRoute:
     def __init__(self):
+        self.blocked = set()
         self.text_id = None
         self.image = False
 
     def select(self, step, allow_images=False):
+        _track_preemptions(self.blocked, step)
         if (self.text_id in step.finished_req_ids
                 or self.text_id in (getattr(step, "preempted_req_ids", None) or ())):
             self.text_id = None
@@ -73,9 +83,7 @@ class TextRoute:
                         and getattr(req, "prompt_token_ids", None) is not None
                         and getattr(req, "num_computed_tokens", None) == 0):
                     self.text_id = req.req_id
-        cached = getattr(step, "scheduled_cached_reqs", None)
-        resumed = getattr(cached, "resumed_req_ids", None) or ()
-        if self.text_id in resumed or (ids and self.text_id not in ids):
+        if self.text_id in self.blocked or (ids and self.text_id not in ids):
             self.text_id = None
         enc = getattr(step, "scheduled_encoder_inputs", None)
         if (len(ids) > 1 or (enc and not (allow_images and self.image

@@ -34,3 +34,13 @@ class Gate(unittest.TestCase):
                      dict(failed_checks={"2":["owner"]}),dict(rejected_rows=0)):
             self.assertEqual(self.result("image",**args)["status"],"FAIL")
         self.assertEqual(assess(["FAIL_PREFILL"],"image")["status"],"FAIL")
+
+    def test_mixed_and_multi_are_independent(self):
+        fields=dict(paged_owner=False,chunk_requests=2,mixed_decode=False,width=5096)
+        self.assertEqual(self.result("multi",**fields)["status"],"PASS_COMPONENT")
+        self.assertEqual(self.result("mixed",**fields)["status"],"INCONCLUSIVE")
+        fields.update(chunk_requests=1,mixed_decode=True)
+        self.assertEqual(self.result("mixed",**fields)["status"],"PASS_COMPONENT")
+        self.assertEqual(self.result("multi",**fields)["status"],"INCONCLUSIVE")
+        self.assertEqual(self.result("mixed",layer="",**fields)["status"],"INCONCLUSIVE")
+        self.assertEqual(self.result("mixed",repair_score_bits=False,**fields)["status"],"FAIL")

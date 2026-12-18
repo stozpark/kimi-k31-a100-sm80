@@ -136,3 +136,51 @@ of the live scheduler limit. This bypasses scheduler and metadata creation.
 Keep live coverage pending until worker audit records show mixed_decode=true
 with PASS, no failed checks, and a real image window. Roll back by removing
 --prefix or redeploying the unchanged stable C1 profile.
+
+## CPU review after d86665c
+
+Pinned scheduler a6e87997 resets num_computed_tokens on preemption, sends
+preempted_req_ids, and later sends a full NewRequestData. Both routers now
+keep the ID ineligible until finished_req_ids. Other fresh IDs can qualify.
+This addresses unintended dispatch. No observed corrupt output was attributed
+to the old behavior. Run from the overlay repository with PYTHONPATH=overlay.
+
+    python -m unittest discover -s tests -p test_multi_seq.py
+    python tests/replay_prefix_hash.py pinned
+    python tests/replay_sm80_scheduler.py pinned
+    TRITON_INTERPRET=1 python tests/offline_mixed_decode.py
+    TRITON_INTERPRET=1 python tests/offline_sm80_decode.py
+
+The 10,000 randomized steps exercise the real routers with synthetic scheduler
+outputs including finish/cancel, preemption, re-admission and reordered IDs.
+The separate scheduler replay checks pinned speculative scheduling fragments.
+The 432 image substitutions execute pinned block extra-key and parent hash
+functions with synthetic identifiers, fixed tokens and a test digest. They
+check which blocks may match before and after a changed image, assuming
+distinct accurate image IDs. They do not exercise encoder hashing, eviction,
+KV transfers, or physical memory. The mixed replay extracts indexer slice
+assignments and runs both Triton scorers on CPU (14 compact layouts).
+It uses a score buffer in place of the top-k destination. The TP8 synthetic
+GPU test is still needed for native top-k, repair, and collectives.
+
+    python scripts/check_sm80_replay.py multi worker*.log
+    python scripts/check_sm80_replay.py mixed worker*.log
+    python scripts/compare_multi_seq.py off.json on.json
+
+The two log gates require model-layer shadow audits, respectively two or more
+prefill participants and an actual mixed_decode flag. Neither establishes
+per-row image provenance. image_window in batch routing means an image was
+present in the scheduled batch, possibly in another chunk or decode.
+
+Compare distinct bench_multi_seq runs with identical nonce, model and round
+count. Generate B with --reference A. AA compares each control phase with
+its paired repeat, AB matches the same phase across servers and BB compares
+candidate repeats. With cache enabled BB includes cache-state effects.
+Counts use full sequence IDs. The exploratory interval resamples complete
+rounds within each concurrency, phase and modality. Below ten rounds or
+without variability it reports INCONCLUSIVE. REVIEW_EXCESS means the lower
+95% bootstrap endpoint exceeds zero (exit 2). No multiplicity correction.
+Inspect the reports for inconclusive strata even on exit 0. No outcome
+proves distributional equivalence. Use stock_delta.py for fixed-prefix
+next-token logprob analysis on supported text requests. Use a separate
+image-stock control when studying absolute differences from stock.

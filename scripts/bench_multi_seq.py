@@ -127,7 +127,7 @@ def main():
     if ref is not None and (ref["model"] != a.model or ref["prefix"] or
                             ref["repeats"] != a.repeats or not ref["valid"]):
         p.error("incompatible reference")
-    result = dict(model=a.model, repeats=a.repeats, prefix=a.prefix, valid=True,
+    result = dict(run_id=secrets.token_hex(16), model=a.model, repeats=a.repeats, prefix=a.prefix, valid=True,
                   nonce=ref["nonce"] if ref is not None else secrets.token_hex(12), waves={})
     differences = 0
     for count in (1,2,4,8):

@@ -63,7 +63,6 @@ class Multi(unittest.TestCase):
                     validate(cfg)
 
     def test_isolation(self):
-        r=route.TextRoute()
         def step(keys,new=(),pre=(),resume=(),seen=0):
             return NS(finished_req_ids=set(),preempted_req_ids=pre,
                       scheduled_cached_reqs=NS(resumed_req_ids=resume),
@@ -71,6 +70,7 @@ class Multi(unittest.TestCase):
                       mm_features=[NS(modality="image")] if k=="img" else []) for k in new],
                       num_scheduled_tokens=dict.fromkeys(keys,5))
         for n in range(2,9):
+            r=route.TextRoute()
             keys=["img"]+list(range(n-1))
             self.assertTrue(r.select(step(["img"],["img"]),True))
             self.assertFalse(r.select(step(keys,keys[1:]),True))
@@ -172,6 +172,27 @@ class Benchmark(unittest.TestCase):
             report=json.loads(Path(d+"/on").read_text())
             self.assertEqual(report["waves"]["8/0/changed"]["stats"]["long_hits"],4)
             self.assertEqual(report["waves"]["8/0/repeat"]["stats"]["long_hits"],8)
+            with patch.object(sys,"path",[str(root/"scripts"),*sys.path]):
+                from compare_multi_seq import compare
+            control=json.loads(Path(d+"/off").read_text())
+            key="C8/repeat/image"
+            self.assertEqual(compare(control,report)[key]["status"],"INCONCLUSIVE")
+            with self.assertRaises(ValueError):
+                compare(control,control)
+            import copy
+            for run in (control,report):
+                run["repeats"]=12
+                for wave,group in list(run["waves"].items()):
+                    for j in range(1,12):
+                        run["waves"][wave.replace("/0/",f"/{j}/")]=copy.deepcopy(group)
+            for j in range(1,12):
+                report["waves"][f"8/{j}/repeat"]["rows"][0]["ids"]=[9]
+            stats=compare(control,report)[key]
+            self.assertEqual((stats["aa"],stats["ab"],stats["bb"]),(0,11,11))
+            self.assertEqual(stats["status"],"REVIEW_EXCESS")
+            report["waves"]["8/0/changed"]["rows"][0]["cached"]=5000
+            with self.assertRaises(ValueError):
+                compare(control,report)
 
 
 class PrefixWorkloads(unittest.TestCase):
@@ -224,3 +245,58 @@ class PrefixWorkloads(unittest.TestCase):
             args[-1]._base[0].zero_()
         with self.assertRaises(AssertionError):
             exercise(2,5,4096,"cpu",corrupt)
+
+
+class Lifecycle(unittest.TestCase):
+    def test_random_steps(self):
+        import random
+        for seed in range(20):
+            rng=random.Random(seed)
+            batch, single = route.BatchRoute(),route.TextRoute()
+            live, blocked = {},set()
+            singleton=None
+            for _ in range(500):
+                finished=set(rng.sample(list(live),rng.randint(0,len(live))))
+                for rid in finished:
+                    del live[rid]
+                blocked-=finished
+                preempt={i for i in live if rng.random()<.18}
+                blocked|=preempt
+                active=rng.sample(range(8),rng.randrange(1,9))
+                active=[i for i in active if i not in preempt]
+                new=[]
+                for i in active:
+                    if i not in live or i in blocked:
+                        image=rng.choice([False,True])
+                        seen=rng.choice([0,0,0,640])
+                        new.append(NS(req_id=i,mm_features=[NS(modality="image")] if image else [],
+                                      num_computed_tokens=seen,prompt_token_ids=[1]))
+                        live[i]=(image,seen==0 and i not in blocked)
+                step=NS(finished_req_ids=finished,preempted_req_ids=preempt,
+                        scheduled_new_reqs=new,num_scheduled_tokens=dict.fromkeys(active,5))
+                expected=bool(active) and all(live[i][1] for i in active)
+                self.assertEqual(batch.select(step,True),expected)
+                if expected:
+                    self.assertEqual(batch.image,any(live[i][0] for i in active))
+                if singleton in finished|preempt:
+                    singleton=None
+                if new or len(active)>1:
+                    singleton=active[0] if len(active)==1 and expected else None
+                if active and singleton not in active:
+                    singleton=None
+                self.assertEqual(single.select(step,True),bool(active) and singleton is not None)
+                self.assertEqual(batch.blocked,blocked)
+                self.assertEqual(single.blocked,blocked)
+
+    def test_resend(self):
+        for router in (route.TextRoute(),route.BatchRoute()):
+            def call(new=False,finished=False,pre=False):
+                return router.select(NS(finished_req_ids={"x"} if finished else set(),
+                    preempted_req_ids={"x"} if pre else set(),
+                    scheduled_new_reqs=[NS(req_id="x",mm_features=[],prompt_token_ids=[1],
+                                            num_computed_tokens=0)] if new else [],
+                    num_scheduled_tokens={"x":1} if new else {}),True)
+            self.assertTrue(call(new=True))
+            self.assertFalse(call(pre=True))
+            self.assertFalse(call(new=True))
+            self.assertTrue(call(new=True,finished=True))

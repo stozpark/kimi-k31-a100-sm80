@@ -184,3 +184,14 @@ Inspect the reports for inconclusive strata even on exit 0. No outcome
 proves distributional equivalence. Use stock_delta.py for fixed-prefix
 next-token logprob analysis on supported text requests. Use a separate
 image-stock control when studying absolute differences from stock.
+
+### TP8 replica input reproducibility
+
+The original mixed-layout harness used each worker's ambient RNG. An operator
+observed replica mismatches on ranks 1–7 at count 2, decode 1. A diagnostic
+rerun with a shared seed of 2027 passed all 42 synthetic A100 cases (21
+shadow audits and 21 guarded selections). The repository harness now starts
+a private device generator at 2027 for each exercise, including both modes.
+This differs from seeding once per process. The reported GPU run used the
+diagnostic script. A rerun of this revision and live scheduler coverage
+remain separate checks.

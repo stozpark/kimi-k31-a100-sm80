@@ -300,3 +300,23 @@ class Lifecycle(unittest.TestCase):
             self.assertFalse(call(pre=True))
             self.assertFalse(call(new=True))
             self.assertTrue(call(new=True,finished=True))
+
+
+class MixedReplicas(unittest.TestCase):
+    def test_rank_rng_independence(self):
+        import torch
+        exercise = runpy.run_path(str(root/"tests/mixed_window.py"))["exercise"]
+        replicas = []
+        def capture(q, kv, weights, starts, ends, out):
+            replicas.append(tuple(x.view(torch.uint8).clone()
+                                  for x in (q, *kv, weights, starts, ends)))
+            out.copy_(torch.arange(2048).expand_as(out))
+
+        with torch.random.fork_rng(devices=[]):
+            for rank in range(8):
+                torch.random.default_generator.manual_seed(9000 + rank)
+                state = torch.get_rng_state()
+                exercise(2, 1, 4096, "cpu", capture)
+                self.assertTrue(torch.equal(state, torch.get_rng_state()))
+                for ref, actual in zip(replicas[0], replicas[-1], strict=True):
+                    self.assertTrue(torch.equal(ref, actual), f"rank {rank}")

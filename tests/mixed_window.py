@@ -5,10 +5,12 @@ import torch
 def exercise(count, decode, width, device, evaluate):
     # Odd request boundaries exercise adjacent queries from different requests.
     rows = count * 9
-    q = torch.randn(decode + rows + 1, 32, 128, device=device).to(torch.float8_e4m3fn)
-    w = torch.rand(len(q), 32, device=device)
-    keys = torch.randn(count * width, 128, device=device).to(torch.float8_e4m3fn)
-    scales = torch.rand(len(keys), device=device)
+    # Each TP replica must score identical inputs regardless of prior RNG use.
+    rng = torch.Generator(device=device).manual_seed(2027)
+    q = torch.randn(decode + rows + 1, 32, 128, device=device, generator=rng).to(torch.float8_e4m3fn)
+    w = torch.rand(len(q), 32, device=device, generator=rng)
+    keys = torch.randn(count * width, 128, device=device, generator=rng).to(torch.float8_e4m3fn)
+    scales = torch.rand(len(keys), device=device, generator=rng)
     ix = torch.arange(rows, device=device, dtype=torch.int32)
     starts = (ix // 9) * width
     ends = starts + width - 8 + ix % 9

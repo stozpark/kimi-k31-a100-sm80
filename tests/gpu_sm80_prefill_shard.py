@@ -165,6 +165,8 @@ def main():
     p.add_argument("--widths",type=int,nargs="+",default=[32768,262144])
     p.add_argument("--repeats",type=int,default=3)
     p.add_argument("--shadow",action="store_true")
+    p.add_argument("--mixed-layout", action="store_true",
+                   help="run standalone synthetic decode-prefix isolation checks only")
     p.add_argument("--ties",action="store_true")
     p.add_argument("--selective",action="store_true",help="selective native repair; record valid tied-set variation separately")
     p.add_argument("--direct-bf16",action="store_true")
@@ -202,6 +204,25 @@ def main():
             init_workspace_manager(device)
             tp = get_tp_group()
             check_certificate(device)
+            if a.mixed_layout:
+                from mixed_window import exercise
+                for count in range(2, 9):
+                    for decode in (1, 5, 35):
+                        for mode in ("shadow-rows", "guarded-rows"):
+                            def evaluate(q, kv, weights, ks, ke, out):
+                                if not run_window(mode, q, kv, weights, ks, ke, 4096,
+                                                  out, "auto", tp, key_reuse=True,
+                                                  full_repair=True, mixed_decode=True,
+                                                  chunk_requests=count, image_window=True):
+                                    raise RuntimeError("mixed layout was bypassed")
+                                full = score(q, kv, weights, ks, ke, 4096)
+                                valid, _ = row_selection(full, (ke-ks).tolist(), out)
+                                if not all(valid):
+                                    raise AssertionError("invalid mixed selection")
+                            exercise(count, decode, 4096, device, evaluate)
+                if rank == 0:
+                    print("PASS_SYNTHETIC_MIXED_LAYOUT")
+                return
             for width in a.widths:
                 for rows in a.rows:
                     run(tp,rows,width,a.repeats,a.shadow,selective=a.selective,direct=a.direct_bf16,reuse=a.key_reuse,score_block=a.score_block,fused_score=a.fused_score,long_context_only=a.long_context_only,dynamic_certificate=a.dynamic_certificate,local_pair=a.local_pair)

@@ -18,7 +18,7 @@ Start with --seqs 2, repeat at 4 and 8. Use the same limit for the client.
 The limit is scheduler capacity. It does not reserve eight million tokens.
 A mixed step invalidates singleton acceleration for its participants. A
 later fresh singleton can qualify again. Stock prefill still uses the same
-configured decode stack. No prefix cache, paged owners, or decode sharding.
+configured decode stack. Prefix is optional. Paged owners and decode sharding are excluded.
 Use --image-stock-prefill instead of --image-fast-prefill for a control
 with stock image prefill and eligible singleton text acceleration.
 
@@ -27,7 +27,7 @@ does not prove batching. Verify route=image and handled > 0 on the isolated
 requests, then repeat with stats off for timing. Compare startup KV capacity,
 C1 TPOT, long TTFT, per-client latency, total output tokens/s and acceptance
 against the previous C1 profile. Verify mixed responses and model quality.
-No multi-request GPU qualification yet. Roll back with --seqs 1 and remove
+For partial GPU coverage see below. Roll back with --seqs 1 and remove
 --multi-seq-fallback.
 
 ## Concurrent guarded rows (experimental)
@@ -63,7 +63,7 @@ For the reference use --multi-seq-fallback without --prefix. Restart with
 Keep image-fast and key reuse. Prefix reuse is native vLLM. A new request
 with computed tokens causes stock scoring for the participating step,
 including other requests in that step. Cold eligible batches can still shard.
-Prefix caching is excluded from the multi-seq-fallback control.
+The fallback control above runs cache-off to isolate the change.
 
 Run one command per server in order, with VLLM_API_KEY set and unique files.
 Use fresh caches, especially when replaying an identical reference nonce.
@@ -87,3 +87,52 @@ have no TPOT. total_tok_s includes prefill and uses the whole wave wall time.
 Short answers and speculative bursts limit timing precision. These are
 client observations, not isolated kernel timings. The probe requires streamed
 token IDs and final usage. Missing telemetry fails the probe.
+
+## Prefix release candidate
+
+The operator reported the following on 4d39d16, TP8 PP4, spec4, graph decode.
+Fallback C8 delivered 87.9 total output tokens/s with 2,376,108 KV tokens.
+Concurrent guarded rows lost 4.5% C8 throughput against fallback. Adding native
+prefix reuse to concurrent guarded rows gave 45/45 long hits on repeat waves
+and 2.15–3.32x repeat throughput versus concurrent guarded rows without cache.
+All sampled answers passed. Strict IDs were inconclusive. Eager shadow covered
+two prefill requests in a chunk. C8 clients do not imply eight in one chunk.
+Live mixed decode coverage is pending.
+
+The new fallback plus prefix combinations have no GPU results yet. Keep the
+stable C1 wrapper unchanged. Use isolated servers and the launch example at
+the top, removing --image-route-stats for timing. Run this matrix separately
+for --image-fast-prefill and --image-stock-prefill. Keep --multi-seq-fallback
+and --seqs 8 in both arms. Use a fresh cache per replay and separate output
+directories per policy. Set BASE to the current server URL ending in /v1.
+
+    # Without --prefix
+    python scripts/bench_multi_seq.py --base "$BASE" --out off.json
+    python scripts/bench_prefix_workloads.py image --base "$BASE" --out image-off.json
+    python scripts/bench_prefix_workloads.py coding --base "$BASE" --out code-off.json
+    # Restart with --prefix
+    python scripts/bench_multi_seq.py --base "$BASE" --prefix --reference off.json --out on.json
+    python scripts/bench_prefix_workloads.py image --base "$BASE" --prefix --reference image-off.json --out image-on.json
+    python scripts/bench_prefix_workloads.py coding --base "$BASE" --prefix --reference code-off.json --out code-on.json
+
+Image probes target 131072 and 262144 tokens (5% tolerance), with first,
+repeat, image substitution and repeat after substitution. Coding replays
+a synthetic 1024-function file and four cumulative turns with fixed correct
+assistant history. Warm reuse must cover at least 90% and 4096 tokens.
+Failure is a probe result, not proof of corruption (check eviction and
+tokenization). Inspect actual prompt lengths, cached counts and TTFT.
+STRICT_IDS_INCONCLUSIVE preserves JSON. Review answers and ID differences
+separately. For C1 stock omit --multi-seq-fallback and use --seqs 1.
+
+## Forced mixed layout
+
+    torchrun --standalone --nproc-per-node=8 tests/gpu_sm80_prefill_shard.py --mixed-layout
+
+Use an isolated TP8 A100 host with the overlay installed. This component
+test puts 1, 5 or 35 sentinel decode rows before 2–8 prefill requests, runs
+shadow and guarded windows, checks native selection validity and verifies
+the untouched decode and tail rows. Counts stress offsets independently
+of the live scheduler limit. This bypasses scheduler and metadata creation.
+Keep live coverage pending until worker audit records show mixed_decode=true
+with PASS, no failed checks, and a real image window. Roll back by removing
+--prefix or redeploying the unchanged stable C1 profile.

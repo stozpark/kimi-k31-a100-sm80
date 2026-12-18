@@ -65,7 +65,8 @@ class TestImageStock(unittest.TestCase):
         flag = "--image-stock-prefill"
         self.assertNotIn("--language-model-only", render(flag))
         self.assertIn("--language-model-only", render("--text-only"))
-        for extra in ["", flag+" --text-only", flag+" --prefix", flag+" --seqs 2",
+        self.assertIn("--enable-prefix-caching", render(flag+" --prefix"))
+        for extra in ["", flag+" --text-only", flag+" --seqs 2",
                       flag+" --prefill-shard shadow", flag+" --tp-indexer-shard rows"]:
             with self.assertRaises(ValueError):
                 render(extra)

@@ -28,7 +28,10 @@ class Multi(unittest.TestCase):
                     self.assertEqual(cmd[cmd.index("--max-num-seqs")+1],str(n))
                     cfg=json.loads(cmd[cmd.index("--compilation-config")+1])
                     self.assertEqual(cfg["decode_cudagraph_capture_request_sizes"], list(range(1,n+1)))
-        for bad in ("--seqs 1","--seqs 9","--prefix","--mqa-pair","--prefill-paged-kv guarded"):
+                    pref=launch.command(launch.parser().parse_args(args+["--prefix"]))
+                    self.assertIn("--enable-prompt-tokens-details",pref)
+                    self.assertIn("--enable-prefix-caching",pref)
+        for bad in ("--seqs 1","--seqs 9","--mqa-pair","--prefill-paged-kv guarded"):
             with self.assertRaises(ValueError):
                 launch.command(launch.parser().parse_args(args+bad.split()))
 
@@ -51,7 +54,8 @@ class Multi(unittest.TestCase):
                 validate(cfg)
                 cfg.cache_config.enable_prefix_caching=True
                 validate(cfg)
-            with self.assertRaises(RuntimeError):
+            validate(cfg)
+            with patch.dict(os.environ,KIMI_SM80_IMAGE_STOCK="1"):
                 validate(cfg)
             cfg.cache_config.enable_prefix_caching=False
             for key in env:
@@ -168,3 +172,55 @@ class Benchmark(unittest.TestCase):
             report=json.loads(Path(d+"/on").read_text())
             self.assertEqual(report["waves"]["8/0/changed"]["stats"]["long_hits"],4)
             self.assertEqual(report["waves"]["8/0/repeat"]["stats"]["long_hits"],8)
+
+
+class PrefixWorkloads(unittest.TestCase):
+    def test_replay(self):
+        import tempfile
+        from io import StringIO
+        from contextlib import redirect_stdout
+        with patch.object(sys,"path",[str(root/"scripts"),*sys.path]):
+            import bench_prefix_workloads as bench
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(StringIO()):
+            for kind in ("image","coding"):
+                for cached in (False, True):
+                    path = d+"/"+kind
+                    args=["bench",kind,"--base","http://localhost","--out",path+str(cached),"--repeats","1"]
+                    if cached:
+                        args+=["--reference",path+"False","--prefix"]
+                    expected = iter(bench.workloads(kind,"test"))
+                    def reply(a, messages):
+                        key, _, answer, size, warm = next(expected)
+                        if kind == "coding":
+                            self.assertEqual(len(messages), 2+2*int(key.split("/")[-1]))
+                        n = max(12000,size)
+                        return dict(n=n,answer=answer,finish="stop",ids=[1,2],ttft_ms=100,
+                                    cached=n-512 if warm and a.prefix else 0)
+                    with patch.object(sys,"argv",args),patch.object(bench,"request",reply):
+                        bench.main()
+                    data=json.loads(Path(path+str(cached)).read_text())
+                    self.assertEqual(len(data["rows"]),8 if kind=="image" else 4)
+                row = dict(n=131072,answer="red",finish="stop",cached=131000)
+                with self.assertRaises(ValueError):
+                    bench.check(row,"red",131072,False,True)
+                with self.assertRaises(ValueError):
+                    bench.check(row,"blue",131072,True,True)
+                with self.assertRaises(ValueError):
+                    bench.check(dict(row,cached=4096),"red",131072,True,True)
+
+    def test_mixed_layout_bounds(self):
+        import torch
+        exercise=runpy.run_path(str(root/"tests/mixed_window.py"))["exercise"]
+        def fill(q,kv,w,ks,ke,out):
+            self.assertEqual(len(q),len(ks))
+            self.assertEqual(len(q),len(out))
+            self.assertTrue(torch.all(ke <= len(kv[0])))
+            out.copy_(torch.arange(2048).expand_as(out))
+        for n in range(2,9):
+            for decode in (1,5,35):
+                exercise(n,decode,4096,"cpu",fill)
+        def corrupt(*args):
+            fill(*args)
+            args[-1]._base[0].zero_()
+        with self.assertRaises(AssertionError):
+            exercise(2,5,4096,"cpu",corrupt)

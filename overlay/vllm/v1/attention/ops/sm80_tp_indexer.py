@@ -119,8 +119,7 @@ def validate_startup(config) -> None:
             and mode == paged_prefill == local_pair == audit_scope == "off"
             and pair == direct == prefill_codec == score_block == dynamic_certificate == long_context_only == "0"
             and os.environ.get("KIMI_SM80_STATIC_PP","off") == "off"
-            and os.environ.get("KIMI_SM80_DECODE_SINGLE_PAGE","0") == "0"
-            and (multi == "2" or not config.cache_config.enable_prefix_caching))):
+            and os.environ.get("KIMI_SM80_DECODE_SINGLE_PAGE","0") == "0")):
         raise RuntimeError("invalid SM80 multi-sequence fallback configuration")
     pc = config.parallel_config
     kda_plan = os.environ.get("KIMI_SM80_KDA_PREFILL_PLAN","off")

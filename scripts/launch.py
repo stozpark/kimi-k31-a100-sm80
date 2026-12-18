@@ -128,20 +128,20 @@ def command(a):
     mm_stock = getattr(a, "image_stock_prefill", False)
     if mm_stock and (a.text_only or a.prefill_shard != "guarded-rows"
                      or a.tp_indexer_shard != "off" or a.prefill_score_block
-                     or a.prefill_direct_bf16 or a.prefix):
-        raise ValueError("image-stock-prefill requires guarded-rows without text-only, decode sharding, streaming, direct BF16 or prefix caching")
+                     or a.prefill_direct_bf16):
+        raise ValueError("image-stock-prefill requires guarded-rows without text-only, decode sharding, streaming or direct BF16")
     multi = getattr(a, "multi_seq_fallback", False)
     batch = getattr(a, "multi_seq_prefill", False)
     if batch and (multi or not fast):
         raise ValueError("--multi-seq-prefill requires image-fast and excludes --multi-seq-fallback")
     if (batch or multi) and not (2 <= a.seqs <= 8 and (fast or mm_stock)
                       and (a.prefill_shard == "guarded-rows" or (batch and a.prefill_shard == "shadow-rows")) and a.prefill_key_reuse
-                      and (batch or not a.prefix) and a.prefill_paged_kv == "off"
+                      and a.prefill_paged_kv == "off"
                       and not a.prefill_long_context_only and not a.prefill_dynamic_certificate
                       and a.prefill_audit_scope is None and a.tp_indexer_shard == "off"
                       and not a.mqa_pair and not a.mqa_direct_bf16
                       and not getattr(a, "decode_single_page", False)):
-        raise ValueError("multi-sequence routing needs 2..8 seqs, image routing, guarded-rows + key reuse, stock decode indexing and no paged KV, prefix only with --multi-seq-prefill")
+        raise ValueError("multi-sequence routing needs 2..8 seqs, image routing, guarded-rows + key reuse, stock decode indexing and no paged KV")
     if a.prefill_shard != "off" and (tp != 8 or pp not in (3,4)
             or (a.seqs != 1 and not (multi or batch)) or (not a.text_only and not mm_stock and not fast) or a.ep or a.pp_static != "off"
             or (a.prefill_shard.startswith("shadow") and a.graph != "eager")):

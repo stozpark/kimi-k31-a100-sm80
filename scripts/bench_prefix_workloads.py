@@ -12,7 +12,18 @@ from smoke_image_stock import image
 
 
 def workloads(kind, nonce):
-    if kind == "image":
+    if kind == "paired":
+        for size in (131072, 262144):
+            for mode in ("text", "image"):
+                parts = [dict(type="text", text=f"Ignore label {nonce}-{size}-{mode}.")]
+                if mode == "image":
+                    parts.append(dict(type="image_url", image_url=dict(url=image((255,0,0)))))
+                    task = "Name the image color in one English word."
+                else:
+                    task = "Reply only with red."
+                parts.append(dict(type="text",text="Ignore padding:"+" x"*size+"\n"+task))
+                yield f"{size}/{mode}", [dict(role="user",content=parts)], "red", size, False
+    elif kind == "image":
         for size in (131072, 262144):
             for phase, word, rgb in (("cold","red",(255,0,0)), ("repeat","red",(255,0,0)),
                                      ("changed","blue",(0,0,255)), ("changed_repeat","blue",(0,0,255))):
@@ -21,6 +32,15 @@ def workloads(kind, nonce):
                          dict(type="text", text="Ignore padding:"+" x"*size+
                               "\nName the image color in one English word.")]
                 yield f"{size}/{phase}", [dict(role="user",content=parts)], word, size, phase.endswith("repeat")
+    elif kind == "soak":
+        code = "".join(f"def f{i}(x): return x + {i}\n" for i in range(1024))
+        history = [dict(role="system",content=f"Session {nonce}. Reply with only the integer result.")]
+        for i in range(64):
+            index = (i*137+19)%1024
+            answer = str(index+i)
+            history.append(dict(role="user",content=(code if i==0 else "")+f"What is f{index}({i})?"))
+            yield f"turn/{i}", list(history), answer, 4096, i>0
+            history.append(dict(role="assistant",content=answer))
     else:
         code = "".join(f"def f{i}(x): return x + {i}\n" for i in range(1024))
         history = [dict(role="system",content=f"Session {nonce}. Reply with only the integer result."),
@@ -66,7 +86,7 @@ def check(row, answer, size, warm, prefix):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("kind", choices=["image","coding"])
+    p.add_argument("kind", choices=["image","coding","paired","soak"])
     p.add_argument("--base", required=True)
     p.add_argument("--model", default="kimi-k31")
     p.add_argument("--out", type=Path, required=True)
@@ -86,8 +106,14 @@ def main():
     for j in range(a.repeats):
         for name, messages, answer, size, warm in workloads(a.kind, f"{nonce}-{j}"):
             key = f"{j}/{name}"
+            print("START",key,flush=True)
             row = request(a, messages)
             check(row, answer, size, warm, a.prefix)
+            if a.kind=="paired" and name.endswith("/image"):
+                text = rows[key.rsplit("/",1)[0]+"/text"]
+                if abs(text["n"]-row["n"])>size*.01:
+                    raise ValueError("paired prompts differ by more than 1%")
+                row["image_over_text"] = row["ttft_ms"]/text["ttft_ms"]
             if ref is not None:
                 base = ref["rows"][key]
                 if base["n"] != row["n"]:

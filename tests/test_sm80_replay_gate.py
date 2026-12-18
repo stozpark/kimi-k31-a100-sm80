@@ -44,3 +44,12 @@ class Gate(unittest.TestCase):
         self.assertEqual(self.result("multi",**fields)["status"],"INCONCLUSIVE")
         self.assertEqual(self.result("mixed",layer="",**fields)["status"],"INCONCLUSIVE")
         self.assertEqual(self.result("mixed",repair_score_bits=False,**fields)["status"],"FAIL")
+
+    def test_partial_image_repair(self):
+        args=dict(image_window=True,paged_owner=False,chunk_requests=1,mixed_decode=False,
+                  rejected_rows=1,recomputed_rows=1,tie_replay_scope="partial")
+        self.assertEqual(self.result("selective",**args)["status"],"PASS_COMPONENT")
+        self.assertEqual(self.result("selective",repair_score_bits=False,**args)["status"],"FAIL")
+        self.assertEqual(self.result("selective",full_window_repair=True,**args)["status"],"FAIL")
+        args["rejected_rows"]=0
+        self.assertEqual(self.result("selective",**args)["status"],"INCONCLUSIVE")

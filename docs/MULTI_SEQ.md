@@ -195,3 +195,51 @@ a private device generator at 2027 for each exercise, including both modes.
 This differs from seeding once per process. The reported GPU run used the
 diagnostic script. A rerun of this revision and live scheduler coverage
 remain separate checks.
+
+## Long cold image experiment (development only)
+
+Operator report for a3b9ce2: repository mixed-layout test passed on A100.
+With fallback, prefix enabled and eight slots, 131K/262K cold TTFT was
+28.5/84.0 s for image-stock and 26.3/73.1–74.6 s for image-fast. Repeat
+latency was approximately 0.38/1.25 s for both. All sampled answers passed,
+strict IDs inconclusive. Keep image-stock + fallback + prefix as the
+operational candidate. The earlier 18/36 s text numbers used another setup.
+
+Hypothesis: one rejected row forces the default image-fast window to replay
+in full. --image-selective-repair reuses the existing guarded text repair
+planner for singleton image windows. Every rejected run uses native scoring
+and selection. More than eight runs still trigger full repair. Launch geometry
+and tied IDs can change. Multi-request fallback remains stock. No paged owner,
+decode sharding or --multi-seq-prefill. Do not use for production yet.
+
+On an isolated test pool retain the documented TP8 PP4 spec4 flags. For
+diagnosis set --seqs 8 --multi-seq-fallback --image-fast-prefill
+--prefill-key-reuse --image-route-stats without prefix. Compare the default
+and trial. Add --image-selective-repair only to the trial. First audit trial
+with --graph eager --prefill-shard shadow-rows using the image smoke test.
+If no partial repair was seen, use longer prompts. Check all worker logs.
+
+    python scripts/check_sm80_replay.py selective worker*.log
+
+Require PASS_COMPONENT including at least one partial repair. Inspect
+handled_rows, rejected_rows, recomputed_rows, full_windows, stock_rows per
+worker step. Missing counters are zero. Compare the same ranks across runs.
+Stats can force host synchronization. Disable stats for all latency runs.
+
+Use --graph decode --prefill-shard guarded-rows. Start each arm separately,
+run one client, and keep prefix off. Repeat at --seqs 1 without fallback to
+isolate graph capacity. Use fresh output names per configuration.
+
+    python scripts/bench_prefix_workloads.py paired --base "$BASE" --out full.json
+    python scripts/bench_prefix_workloads.py paired --base "$BASE" --reference full.json --out trial.json
+
+Each round compares text and image on one server. Actual prompt lengths
+must match within 1%. Compare TTFT and image_over_text. Also replay image
+workloads including changed images before considering promotion. For longer
+synthetic cumulative coding tests use a fresh server per arm (off then on).
+
+    python scripts/bench_prefix_workloads.py soak --base "$BASE" --out off64.json
+    python scripts/bench_prefix_workloads.py soak --base "$BASE" --prefix --reference off64.json --out on64.json
+
+Each round uses 64 fixed-history turns. This does not measure live agent
+tool calls or establish long-term reliability. ID differences remain visible.

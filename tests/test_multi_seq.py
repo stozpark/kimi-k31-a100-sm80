@@ -50,6 +50,11 @@ class Multi(unittest.TestCase):
             dst[:]=[item]*len(dst)
         with patch.dict(sys.modules,modules),patch.dict(os.environ,env,clear=True),patch.object(dist,"all_gather_object",gather):
             validate(cfg)
+            with patch.dict(os.environ,KIMI_SM80_IMAGE_SELECTIVE_REPAIR="1"):
+                validate(cfg)
+                for key,value in (("KIMI_SM80_MULTI_SEQ_FALLBACK","2"),("KIMI_SM80_IMAGE_STOCK","1")):
+                    with patch.dict(os.environ,{key:value}),self.assertRaises(RuntimeError):
+                        validate(cfg)
             with patch.dict(os.environ, KIMI_SM80_MULTI_SEQ_FALLBACK="2"):
                 validate(cfg)
                 cfg.cache_config.enable_prefix_caching=True
@@ -203,7 +208,7 @@ class PrefixWorkloads(unittest.TestCase):
         with patch.object(sys,"path",[str(root/"scripts"),*sys.path]):
             import bench_prefix_workloads as bench
         with tempfile.TemporaryDirectory() as d, redirect_stdout(StringIO()):
-            for kind in ("image","coding"):
+            for kind in ("image","coding","paired","soak"):
                 for cached in (False, True):
                     path = d+"/"+kind
                     args=["bench",kind,"--base","http://localhost","--out",path+str(cached),"--repeats","1"]
@@ -212,7 +217,7 @@ class PrefixWorkloads(unittest.TestCase):
                     expected = iter(bench.workloads(kind,"test"))
                     def reply(a, messages):
                         key, _, answer, size, warm = next(expected)
-                        if kind == "coding":
+                        if kind in ("coding","soak"):
                             self.assertEqual(len(messages), 2+2*int(key.split("/")[-1]))
                         n = max(12000,size)
                         return dict(n=n,answer=answer,finish="stop",ids=[1,2],ttft_ms=100,
@@ -220,7 +225,7 @@ class PrefixWorkloads(unittest.TestCase):
                     with patch.object(sys,"argv",args),patch.object(bench,"request",reply):
                         bench.main()
                     data=json.loads(Path(path+str(cached)).read_text())
-                    self.assertEqual(len(data["rows"]),8 if kind=="image" else 4)
+                    self.assertEqual(len(data["rows"]),8 if kind=="image" else 64 if kind=="soak" else 4)
                 row = dict(n=131072,answer="red",finish="stop",cached=131000)
                 with self.assertRaises(ValueError):
                     bench.check(row,"red",131072,False,True)
@@ -320,3 +325,13 @@ class MixedReplicas(unittest.TestCase):
                 self.assertTrue(torch.equal(state, torch.get_rng_state()))
                 for ref, actual in zip(replicas[0], replicas[-1], strict=True):
                     self.assertTrue(torch.equal(ref, actual), f"rank {rank}")
+
+    def test_image_selective_options(self):
+        base="--rank 0 --head localhost --model x --layout 4n-tp8-pp4 --prefill-key-reuse --image-selective-repair".split()
+        for graph,mode in (("eager","shadow-rows"),("decode","guarded-rows")):
+            args=base+["--graph",graph,"--prefill-shard",mode]
+            for policy in ("--seqs 1","--seqs 8 --multi-seq-fallback --prefix"):
+                launch.command(launch.parser().parse_args(args+["--image-fast-prefill"]+policy.split()))
+            for policy in ("--image-stock-prefill","--seqs 8 --image-fast-prefill --multi-seq-prefill"):
+                with self.assertRaises(ValueError):
+                    launch.command(launch.parser().parse_args(args+policy.split()))

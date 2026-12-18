@@ -55,6 +55,7 @@ def validate_startup(config) -> None:
     dynamic_certificate = os.environ.get("KIMI_SM80_PREFILL_DYNAMIC_CERTIFICATE", "0")
     regression_trace = os.environ.get("KIMI_SM80_PREFILL_REGRESSION_TRACE", "0")
     multi = os.environ.get("KIMI_SM80_MULTI_SEQ_FALLBACK","0")
+    selective_image = os.environ.get("KIMI_SM80_IMAGE_SELECTIVE_REPAIR","0")
     limit = config.scheduler_config.max_num_seqs
     tp = get_tp_group()
     # The optional PP transport must agree across stages as well as TP lanes.
@@ -68,10 +69,10 @@ def validate_startup(config) -> None:
             ("KIMI_SM80_C1_INDEXER_WORKSPACE","0"), ("KIMI_SM80_MEMORY_REPORT","0"),
             ("KIMI_SM80_KDA_PREFILL_PLAN","off"), ("KIMI_SM80_IMAGE_STOCK","0"),
         ))
-        pp_flags += (multi, limit, prefill, prefill_reuse, config.cache_config.enable_prefix_caching if multi != "0" else None)
+        pp_flags += (multi, limit, prefill, prefill_reuse, config.cache_config.enable_prefix_caching if multi != "0" else None, selective_image)
         specs = [None]*world.world_size
         dist.all_gather_object(specs, pp_flags, group=world.cpu_group)
-        if any(x[0] != "off" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "off" or x[8] != "0" or x[9] != "0" for x in specs) and any(x != specs[0] for x in specs):
+        if any(x[0] != "off" or x[4] != "off" or x[5] != "0" or x[6] != "0" or x[7] != "off" or x[8] != "0" or x[9] != "0" or x[-1] != "0" for x in specs) and any(x != specs[0] for x in specs):
             raise RuntimeError("static PP, layer profile or memory configuration differs across world ranks")
     if tp.world_size > 1:
         flags = [None] * tp.world_size
@@ -111,10 +112,15 @@ def validate_startup(config) -> None:
         raise RuntimeError("invalid prefill regression trace flag")
     if prefill not in ("off", "shadow", "guarded", "shadow-rows", "guarded-rows"):
         raise RuntimeError("invalid KIMI_SM80_PREFILL_SHARD")
+    if selective_image not in ("0","1") or (selective_image == "1" and not (
+            os.environ.get("KIMI_SM80_IMAGE_STOCK") == "2" and multi in ("0","1")
+            and prefill in ("shadow-rows","guarded-rows") and prefill_reuse == "1"
+            and mode == paged_prefill == "off")):
+        raise RuntimeError("invalid image selective repair profile")
     if multi not in ("0","1","2") or (multi != "0" and not (
             2 <= limit <= 8 and os.environ.get("KIMI_SM80_IMAGE_STOCK") in ("1","2")
             and (multi != "2" or os.environ.get("KIMI_SM80_IMAGE_STOCK") == "2")
-            and (prefill == "guarded-rows" or (multi == "2" and prefill == "shadow-rows"))
+            and (prefill == "guarded-rows" or ((multi == "2" or selective_image == "1") and prefill == "shadow-rows"))
             and prefill_reuse == "1"
             and mode == paged_prefill == local_pair == audit_scope == "off"
             and pair == direct == prefill_codec == score_block == dynamic_certificate == long_context_only == "0"

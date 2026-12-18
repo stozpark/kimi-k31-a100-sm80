@@ -48,7 +48,21 @@ def assess(lines, case):
                     if (any(type(v) is not int or v<0 for v in values)
                             or sum(values)!=rows or values[2]>ties or values[3]):
                         raise ValueError("inconsistent selection census")
-            if case in ("multi","mixed"):
+            if case=="selective":
+                if not (report["image_window"] is True and report["paged_owner"] is False
+                        and report["key_reuse"] is True and report["chunk_requests"]==1
+                        and report["mixed_decode"] is False and report["width"]>=4096
+                        and report["layer"] and rejected>0):
+                    continue
+                if report["full_window_repair"] is True:
+                    if report["recomputed_rows"]!=rows:
+                        failures+=1
+                    continue
+                if (report["full_window_repair"] is not False or
+                        report["tie_replay_scope"]!="partial" or report["recomputed_rows"]!=rejected):
+                    failures+=1
+                    continue
+            elif case in ("multi","mixed"):
                 # Require an actual model layer. Synthetic run_window calls lack one.
                 if not (re.search(r"(?:^|[.])layers?[.]?[0-9]+(?:[.]|$)",report["layer"])
                         and 8 <= rows <= 12288 and report["width"]>=4096
@@ -70,7 +84,7 @@ def assess(lines, case):
                     continue
             elif case=="paged" and (report["paged_owner"] is not True or report["image_window"] is not False or ties):
                 continue
-            if rejected and (report["full_window_repair"] is not True or
+            if case!="selective" and rejected and (report["full_window_repair"] is not True or
                              report["recomputed_rows"]!=rows):
                 failures += 1
                 continue
@@ -88,7 +102,7 @@ def assess(lines, case):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
-    p.add_argument("case",choices=["image","paged","multi","mixed"])
+    p.add_argument("case",choices=["image","paged","multi","mixed","selective"])
     p.add_argument("logs",type=Path,nargs="+")
     a=p.parse_args()
     def lines():

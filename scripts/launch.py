@@ -116,6 +116,10 @@ def command(a):
         raise ValueError("TP indexer sharding requires C1 TP8 PP3/4 text or image-fast DSpark, no EP/pair/static PP")
     if getattr(a, "decode_direct_select", False) and not (a.tp_indexer_shard.startswith("context-merge") or a.tp_indexer_shard == "rows-guarded"):
         raise ValueError("--decode-direct-select requires rows-guarded or context-merge")
+    if getattr(a, "image_selective_repair", False) and (
+            not fast or getattr(a, "multi_seq_prefill", False)
+            or a.prefill_paged_kv != "off" or a.tp_indexer_shard != "off"):
+        raise ValueError("--image-selective-repair requires image-fast singleton or fallback, stock decode and no paged owner")
     if fast and (getattr(a, "image_stock_prefill", False) or a.text_only
                  or a.prefill_shard not in ("guarded-rows", "shadow-rows")
                  or not a.prefill_key_reuse or a.prefill_score_block or a.prefill_direct_bf16
@@ -135,7 +139,7 @@ def command(a):
     if batch and (multi or not fast):
         raise ValueError("--multi-seq-prefill requires image-fast and excludes --multi-seq-fallback")
     if (batch or multi) and not (2 <= a.seqs <= 8 and (fast or mm_stock)
-                      and (a.prefill_shard == "guarded-rows" or (batch and a.prefill_shard == "shadow-rows")) and a.prefill_key_reuse
+                      and (a.prefill_shard == "guarded-rows" or ((batch or getattr(a, "image_selective_repair", False)) and a.prefill_shard == "shadow-rows")) and a.prefill_key_reuse
                       and a.prefill_paged_kv == "off"
                       and not a.prefill_long_context_only and not a.prefill_dynamic_certificate
                       and a.prefill_audit_scope is None and a.tp_indexer_shard == "off"
@@ -345,6 +349,8 @@ def parser():
     p.add_argument("--small-m-warps", type=int, choices=[1,2,4], default=4)
     p.add_argument("--image-fast-prefill", action="store_true",
                    help="experimental C1 row sharding after image embedding; unknown requests use stock")
+    p.add_argument("--image-selective-repair", action="store_true",
+                   help="experimental native repair of rejected runs in singleton image windows")
     p.add_argument("--image-route-stats", action="store_true",
                    help="log prefill window counts per worker step without prompt data")
     p.add_argument("--decode-direct-select", action="store_true",
@@ -443,6 +449,7 @@ def main():
     if a.c1_indexer_workspace or a.memory_report:
         env['VLLM_ENABLE_STARTUP_PLAN']='0'
         env['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS']='1'
+    env['KIMI_SM80_IMAGE_SELECTIVE_REPAIR']='1' if a.image_selective_repair else '0'
     env['KIMI_SM80_IMAGE_STATS']='1' if a.image_route_stats else '0'
     env['KIMI_SM80_DIRECT_SELECT']='1' if a.decode_direct_select else '0'
     env['KIMI_SM80_MULTI_SEQ_FALLBACK']='2' if a.multi_seq_prefill else '1' if a.multi_seq_fallback else '0'

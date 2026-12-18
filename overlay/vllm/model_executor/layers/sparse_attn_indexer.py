@@ -1177,7 +1177,7 @@ def sparse_attn_indexer(
                                           and forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE)
                         outcome = (dict(route="stock", reason="mode_off"
                                         if prefill_shard == local_pair == "off"
-                                        else "outer_gate") if profile_active else None)
+                                        else "outer_gate") if profile_active or count_window else None)
                         if profile_active:
                             from vllm.v1.attention.ops.sm80_prefill_telemetry import record_window
                         if (local_pair != "off" and not has_decode
@@ -1222,7 +1222,8 @@ def sparse_attn_indexer(
                                 cu_seqlen_ks[rows], cu_seqlen_ke[rows],
                                 chunk.max_seqlen_k, topk_indices[rows], topk_backend,
                                 get_tp_group(), layer_name=k_cache_prefix,
-                                full_repair=batch_rows or (image_policy == "2" and image_prefill.get()),
+                                full_repair=batch_rows or (image_policy == "2" and image_prefill.get()
+                                    and os.environ.get("KIMI_SM80_IMAGE_SELECTIVE_REPAIR", "0") != "1"),
                                 chunk_requests=chunk.num_reqs, mixed_decode=has_decode,
                                 image_window=image_policy == "2" and image_prefill.get(),
                                 direct_bf16=os.environ.get("KIMI_SM80_PREFILL_DIRECT_BF16", "0") == "1",
@@ -1237,6 +1238,10 @@ def sparse_attn_indexer(
                             ):
                                 if count_window:
                                     count_window("handled")
+                                    count_window("handled_rows", rows.stop-rows.start)
+                                    count_window("rejected_rows", outcome["rejected_rows"])
+                                    count_window("recomputed_rows", outcome["recomputed_rows"])
+                                    count_window("full_windows", int(outcome["recomputed_rows"] == rows.stop-rows.start))
                                 if profile_active:
                                     record_window(k_cache_prefix, rows.stop-rows.start, chunk.max_seqlen_k,
                                                   cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
@@ -1248,6 +1253,7 @@ def sparse_attn_indexer(
                                           cu_seqlen_ks[rows], cu_seqlen_ke[rows], outcome, profile_mode)
                         if count_window:
                             count_window("stock")
+                            count_window("stock_rows", rows.stop-rows.start)
                         with (torch.cuda.nvtx.range("SM80_PREFILL/stock_score")
                               if trace_prefill else nullcontext()):
                             logits = fp8_mqa_logits_triton(

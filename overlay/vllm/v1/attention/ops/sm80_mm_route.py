@@ -9,10 +9,10 @@ text_prefill = ContextVar("sm80_text_prefill", default=False)
 _counts = ContextVar("sm80_window_counts", default=None)
 
 
-def count_window(key):
+def count_window(key, amount=1):
     counts = _counts.get()
     if counts is not None:
-        counts[key] += 1
+        counts[key] = counts.get(key, 0) + amount
 
 
 def _track_preemptions(blocked, step):

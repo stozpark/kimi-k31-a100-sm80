@@ -40,9 +40,17 @@ def parse_response(body, n):
     lp = choices[0]["logprobs"]
     if not all(len(lp[key]) == 1 for key in ("tokens", "token_logprobs", "top_logprobs")):
         raise ValueError("expected next-token-only logprobs")
-    selected = token_id(lp["tokens"][0])
-    scores = {token_id(key): float(value) for key, value in lp["top_logprobs"][0].items()}
-    value = float(lp["token_logprobs"][0])
+    return parse_step(lp["tokens"][0], lp["token_logprobs"][0], lp["top_logprobs"][0])
+
+
+def parse_step(token, logprob, top):
+    selected = token_id(token)
+    if not isinstance(top, dict) or any(type(v) not in (int,float) for v in [logprob,*top.values()]):
+        raise ValueError("missing/nonnumeric logprob")
+    scores = {token_id(key): float(value) for key, value in top.items()}
+    if len(scores) != len(top):
+        raise ValueError("duplicate canonical token ID")
+    value = float(logprob)
     if selected in scores and abs(scores[selected] - value) > 1e-6:
         raise ValueError("inconsistent selected-token logprob")
     scores[selected] = value
@@ -55,7 +63,7 @@ def validate_scores(selected, scores):
         raise ValueError("missing selected token or top-2 logprobs")
     if any(not isinstance(k, str) or not k.isdecimal() or str(int(k)) != k or
            not isinstance(v, (int, float)) or isinstance(v, bool) or
-           not math.isfinite(v) or v > 1e-5 for k, v in scores.items()):
+           not math.isfinite(v) or v <= -9999.0 or v > 1e-5 for k, v in scores.items()):
         raise ValueError("invalid token id/logprob")
     if scores[selected] < max(scores.values()) - 1e-5:
         raise ValueError("temperature=0 returned a non-maximal token")
@@ -171,6 +179,47 @@ def pair_metrics(pairs, anchor, stable):
                 stable_logprob_abs_max=max(stable_abs, default=None))
 
 
+def screen_samples(aa, bb, min_repeats=5, margin_nat=0., rate_margin=0.):
+    """Compare logprobs only after the caller establishes identical history."""
+    if not aa or not bb:
+        raise ValueError("both arms require observed samples")
+    # Stable anchor, independent of candidate. Compare raw logprob changes
+    # and the gap of these same two token IDs even if their ranks reverse.
+    anchor = sorted(aa[0]["logprobs"], key=lambda k: (-aa[0]["logprobs"][k], int(k)))[:2]
+    stable = sorted(set.intersection(*(set(x["logprobs"]) for x in aa)), key=int)
+    # The top-2 anchor covers the empty-intersection case too.
+    stable = stable or anchor
+    AA = pair_metrics(itertools.combinations(aa, 2), anchor, stable)
+    AB = pair_metrics(itertools.product(aa, bb), anchor, stable)
+    BB = pair_metrics(itertools.combinations(bb, 2), anchor, stable)
+    excess, incomplete = [], []
+    if min(len(aa), len(bb)) < min_repeats:
+        incomplete.append("too_few_repeats")
+    if any(x["anchor_pairs"] != x["pairs"] or not x["pairs"] for x in (AA, AB, BB)):
+        incomplete.append("missing_anchor_logprobs")
+    if any(x["stable_pairs"] != x["pairs"] for x in (AA, AB, BB)):
+        incomplete.append("missing_stable_stock_logprobs")
+    novel = sorted({x["selected"] for x in bb} - {x["selected"] for x in aa}, key=int)
+    if novel:
+        excess.append("candidate_top1_not_observed_in_stock")
+    if AA["pairs"] and AB["pairs"]:
+        for label, other in (("ab", AB), ("bb", BB)):
+            for metric in ("gap_abs_max", "anchor_logprob_abs_max", "stable_logprob_abs_max"):
+                if (AA[metric] is not None and other[metric] is not None
+                        and other[metric] > AA[metric] + margin_nat + 1e-12):
+                    excess.append(label + "_" + metric)
+            if other["pairs"] and other["top1_mismatch_rate"] > AA["top1_mismatch_rate"] + rate_margin + 1e-12:
+                excess.append(label + "_top1_mismatch_rate")
+            if other["pairs"] and other["support_distance_max"] > AA["support_distance_max"] + 1e-12:
+                excess.append(label + "_top_support_distance_max")
+    status = ("EXCEEDS_OBSERVED_AA" if excess else
+              "INCONCLUSIVE" if incomplete else "NO_EXCESS_OBSERVED")
+    return dict(status=status, stock_samples=len(aa), candidate_samples=len(bb),
+        anchor=anchor, stable_stock_token_ids=stable, novel_candidate_top1=novel,
+        stock_aa=AA, stock_candidate_ab=AB, candidate_bb=BB,
+        excess=excess, incomplete=incomplete)
+
+
 def compare(stock, candidate, min_repeats=5, margin_nat=0., rate_margin=0.):
     if min_repeats < 2 or not math.isfinite(margin_nat) or margin_nat < 0 or not 0 <= rate_margin <= 1:
         raise ValueError("invalid repeat/measurement margins")
@@ -191,42 +240,10 @@ def compare(stock, candidate, min_repeats=5, margin_nat=0., rate_margin=0.):
         aa, bb = list(a.values()), list(b.values())
         if (a[0]["prompt_sha256"], a[0]["prompt_tokens"]) != (b[0]["prompt_sha256"], b[0]["prompt_tokens"]):
             raise ValueError("prefix mismatch: " + name)
-        # Stable anchor, independent of candidate. Compare raw logprob changes
-        # and the gap of these same two token IDs even if their ranks reverse.
-        anchor = sorted(a[0]["logprobs"], key=lambda k: (-a[0]["logprobs"][k], int(k)))[:2]
-        stable = sorted(set.intersection(*(set(x["logprobs"]) for x in aa)), key=int)
-        # The top-2 anchor covers the empty-intersection case too.
-        stable = stable or anchor
-        AA = pair_metrics(itertools.combinations(aa, 2), anchor, stable)
-        AB = pair_metrics(itertools.product(aa, bb), anchor, stable)
-        BB = pair_metrics(itertools.combinations(bb, 2), anchor, stable)
-        excess, incomplete = [], []
-        if len(a) < min_repeats:
-            incomplete.append("too_few_repeats")
-        if any(x["anchor_pairs"] != x["pairs"] or not x["pairs"] for x in (AA, AB, BB)):
-            incomplete.append("missing_anchor_logprobs")
-        if any(x["stable_pairs"] != x["pairs"] for x in (AA, AB, BB)):
-            incomplete.append("missing_stable_stock_logprobs")
-        novel = sorted({x["selected"] for x in bb} - {x["selected"] for x in aa}, key=int)
-        if novel:
-            excess.append("candidate_top1_not_observed_in_stock")
-        if AA["pairs"] and AB["pairs"]:
-            for label, other in (("ab", AB), ("bb", BB)):
-                for metric in ("gap_abs_max", "anchor_logprob_abs_max", "stable_logprob_abs_max"):
-                    if (AA[metric] is not None and other[metric] is not None
-                            and other[metric] > AA[metric] + margin_nat + 1e-12):
-                        excess.append(label + "_" + metric)
-                if other["top1_mismatch_rate"] > AA["top1_mismatch_rate"] + rate_margin + 1e-12:
-                    excess.append(label + "_top1_mismatch_rate")
-                if other["support_distance_max"] > AA["support_distance_max"] + 1e-12:
-                    excess.append(label + "_top_support_distance_max")
-        status = ("EXCEEDS_OBSERVED_AA" if excess else
-                  "INCONCLUSIVE" if incomplete else "NO_EXCESS_OBSERVED")
-        report["cases"][name] = dict(status=status, repeats=len(a),
-            prompt_sha256=a[0]["prompt_sha256"], prompt_tokens=a[0]["prompt_tokens"],
-            anchor=anchor, stable_stock_token_ids=stable, novel_candidate_top1=novel,
-            stock_aa=AA, stock_candidate_ab=AB, candidate_bb=BB,
-            excess=excess, incomplete=incomplete)
+        report["cases"][name] = dict(
+            screen_samples(aa, bb, min_repeats, margin_nat, rate_margin),
+            repeats=len(a), prompt_sha256=a[0]["prompt_sha256"],
+            prompt_tokens=a[0]["prompt_tokens"])
     statuses = {c["status"] for c in report["cases"].values()}
     report["status"] = ("EXCEEDS_OBSERVED_AA" if "EXCEEDS_OBSERVED_AA" in statuses else
                         "INCONCLUSIVE" if "INCONCLUSIVE" in statuses else "NO_EXCESS_OBSERVED")

@@ -229,8 +229,12 @@ def command(a):
            "--additional-config", json.dumps({"decode_backend":"auto","kda_decode_backend":"native" if a.native_kda else "triton"}),
            "--tokenizer-mode", "kimi_k3", "--reasoning-parser", "kimi_k3", "--enable-auto-tool-choice", "--tool-call-parser", "kimi_k3",
            "--enable-prefix-caching" if a.prefix else "--no-enable-prefix-caching"]
-    if a.prefix:
+    if a.prefix or a.decode_qualification:
         cmd += ["--enable-prompt-tokens-details"]
+    if a.decode_qualification:
+        if a.bind not in ("127.0.0.1","::1"):
+            raise ValueError("decode qualification is restricted to a private loopback test server")
+        cmd += ["--logprobs-mode","raw_logprobs","--per-request-spec-decode-metrics","detailed","--cudagraph-metrics"]
     if getattr(a, "adaptive_trial", False):
         cls = ("ProbabilisticBudgetScheduler" if a.draft_mode == "probabilistic-standard"
                else "SM80BudgetScheduler")
@@ -295,6 +299,8 @@ def parser():
     p.add_argument("--memory-report", action="store_true",
                    help="debug allocator and graph memory breakdown, fresh profiling only")
     p.add_argument("--pp-layer-profile", metavar="LABEL", help="debug-only layer event profile; unique label per run")
+    p.add_argument("--decode-qualification",action="store_true",
+                   help="diagnostic only: pinned scheduler trace and detailed request metrics")
     p.add_argument("--decode-components", action="store_true",
                    help="experimental eager decode module timings; missing hooks are null")
     p.add_argument("--pp-profile-components", action="store_true",
@@ -423,7 +429,13 @@ def main():
     print(shlex.join(cmd), flush=True)
     if not a.run: return
     from verify_runtime import check_overlay, check_gpu
-    check_overlay()
+    verified = check_overlay()
+    if a.decode_qualification:
+        from install_decode_trace import SCHEDULER, TRACE_SHA256
+        import hashlib
+        scheduler = pathlib.Path(verified["source"])/SCHEDULER
+        if hashlib.sha256(scheduler.read_bytes()).hexdigest() != TRACE_SHA256:
+            p.error("install exact decode scheduler trace in the disposable serving environment first")
     check_gpu()
     if not a.iface: p.error("--iface required for actual run")
     if not pathlib.Path('/sys/class/net', a.iface).exists(): p.error("network interface not present")
@@ -434,6 +446,7 @@ def main():
     env=dict(os.environ, NCCL_SOCKET_IFNAME=a.iface, GLOO_SOCKET_IFNAME=a.iface)
     env.setdefault('VLLM_ENGINE_READY_TIMEOUT_S','3600')
     env.setdefault('NCCL_DEBUG','WARN')
+    env['KIMI_SM80_DECODE_TRACE']='1' if a.decode_qualification else '0'
     env['KIMI_SM80_DECODE_SINGLE_PAGE']='1' if a.decode_single_page else '0'
     env['KIMI_SM80_MQA_PAIR']='1' if a.mqa_pair else '0'
     env['KIMI_SM80_TP_INDEXER_SHARD']=a.tp_indexer_shard

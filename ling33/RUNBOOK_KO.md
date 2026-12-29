@@ -1,0 +1,329 @@
+# Ling 3.3 Flash · A100 80GB × 16 구동 및 검증
+
+두 대의 Linux 서버에 각각 A100 80GB 8장, 노드 내부 TP8, 노드 사이 PP2, MoE EP를 사용한다. 텍스트 단일 요청(C1), eager, chunked prefill 기준이다. GPU 실측 전의 실험 절차다. 기존 Kimi 바이너리, 모델, PP4 환경변수, 그래프·spec 옵션은 사용하지 않는다. 두 노드를 전용으로 확보하고 같은 사용자 경로에서 실행한다. 각 단계 오류 시 멈추고 로그를 확인한다.
+
+## 1. 양쪽 노드 준비
+
+예시는 Ubuntu, Python 3.12, CUDA 13.0 개발 툴킷(nvcc 포함), 호환 드라이버, uv 기준이다. nvidia-smi의 CUDA 표시는 드라이버 지원 범위다. 실제 툴킷은 nvcc로 확인한다. 홈 디렉터리가 공유되면 아래 ROOT는 노드별 로컬 디스크의 동일 절대 경로로 바꾼다. 모델은 공유 스토리지 또는 각 노드 로컬 NVMe에 같은 경로로 둔다. 모델에 약 600GB 이상 여유를 잡고 빌드 및 캐시 공간도 별도로 확보한다.
+
+~~~bash
+sudo apt-get update
+sudo apt-get install -y git git-lfs curl build-essential ninja-build cmake pkg-config libnuma-dev
+nvidia-smi
+nvidia-smi topo -m
+ip -br addr
+df -h /dev/shm "$HOME"
+free -h
+command -v uv || python3 -m pip install --user uv
+export PATH="$HOME/.local/bin:$PATH"
+uv --version
+~~~
+
+각 노드의 로그인 셸에서 다음 파일을 만든다. **HEAD_IP와 VLLM_HOST_IP를 실제 사설 IP로 수정**한다. 워커의 VLLM_HOST_IP에는 워커 자신의 IP를 쓴다. Ray와 NCCL이 양방향으로 통신할 수 있는 격리망을 쓴다. 멀티 NIC면 노드마다 해당 망의 인터페이스를 지정한다.
+
+~~~bash
+cat > "$HOME/ling-env.sh" <<'ENV'
+export ROOT="$HOME/ling-a100"
+export SRC="$ROOT/vllm" MODEL=/models/Ling-3.3-flash
+export APP="$ROOT/repo/ling33" RUN="$ROOT/results"
+export CUDA_HOME=/usr/local/cuda-13.0
+export PATH="$ROOT/venv/bin:$HOME/.local/bin:$CUDA_HOME/bin:$PATH"
+export VIRTUAL_ENV="$ROOT/venv"
+export HEAD_IP=10.0.0.11
+export VLLM_HOST_IP=10.0.0.11
+# export NCCL_SOCKET_IFNAME=ens5
+export VLLM_PP_LAYER_PARTITION=38,34 VLLM_USE_DEEP_GEMM=0
+export LING_PORT=8300 LING_CUSTOM_AR=0
+export TORCH_CUDA_ARCH_LIST=8.0 MAX_JOBS=8
+mkdir -p "$RUN"
+ENV
+source "$HOME/ling-env.sh"
+nvcc --version
+nvidia-smi --query-gpu=index,name,memory.total --format=csv
+git clone --single-branch --branch ling33-sm80 https://github.com/stozpark/kimi-k31-a100-sm80.git "$ROOT/repo"
+cd "$APP"
+git rev-parse HEAD | tee "$RUN/repo.sha"
+git merge-base --is-ancestor eb3f9551d7675abe9bc52019f22ff7eb2e7c3d40 HEAD
+test -f bench.py
+~~~
+
+비공개 저장소는 접근 가능한 Git 계정으로 인증한다. 두 노드의 repo.sha가 같아야 한다. 다르면 워커에서 헤드의 SHA를 fetch한 후 detached checkout한다. 이후 새 터미널마다 다음 두 줄을 실행한다.
+
+~~~bash
+source "$HOME/ling-env.sh"
+cd "$APP"
+~~~
+
+## 2. 양쪽에서 vLLM 병합 및 소스 빌드
+
+[고정 main](https://github.com/vllm-project/vllm/commit/e48a6315fb225a65fdf0c48f84c0754207944c97)에 [#77379](https://github.com/vllm-project/vllm/pull/77379)가 포함됐는지 확인하고 [#68633](https://github.com/vllm-project/vllm/pull/68633)의 f73692fd를 병합한다. prepare.sh가 예상 충돌을 해결하고 결과 트리를 검사한 뒤 Ling SM80과 인덱스 보호 패치를 적용한다. SRC는 아직 없는 경로여야 한다.
+
+~~~bash
+set -o pipefail
+export GIT_AUTHOR_NAME="Ling local build" GIT_AUTHOR_EMAIL="build@localhost"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+bash prepare.sh "$SRC" 2>&1 | tee "$RUN/prepare.log"
+git -C "$SRC" rev-parse 'HEAD^{tree}' | tee "$RUN/tree.sha"
+uv venv --python 3.12 "$VIRTUAL_ENV"
+source "$VIRTUAL_ENV/bin/activate"
+uv pip install --torch-backend=cu130 -e "$SRC" 'ray[default]' pytest 2>&1 | tee "$RUN/build.log"
+uv pip check
+uv pip freeze | sort > "$RUN/packages.txt"
+python - <<'PY'
+import torch, ray, vllm, triton, os
+print(torch.__version__, torch.version.cuda, ray.__version__, vllm.__file__, triton.__version__)
+assert os.path.realpath(vllm.__file__).startswith(os.environ["SRC"] + "/")
+assert torch.cuda.device_count() == 8
+assert all(torch.cuda.get_device_capability(i) == (8,0) for i in range(8))
+PY
+~~~
+
+양쪽 tree.sha와 패키지 버전을 대조한다. 로컬 커밋 시각 때문에 HEAD 해시는 달라도 된다. 빌드 중 호스트 RAM 부족 시 MAX_JOBS=2로 낮춘다. PR SHA fetch가 불가능하면 **새 경로**에 고정 main을 checkout하고 이 디렉터리의 68633.patch → ling.patch → guards.patch를 순서대로 git apply --index로 적용한다. git write-tree로 양쪽 결과를 대조한다. [vLLM 설치 문서](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)도 참고한다.
+
+## 3. 체크포인트 고정 및 사전 검사
+
+[공식 저장소](https://huggingface.co/inclusionAI/Ling-3.3-flash)의 코드와 revision을 검토한다. serve.sh는 trust-remote-code를 사용한다. MODEL은 쓰기 가능한 새 경로로 준비한다. 헤드에서 한 번만 revision을 정하고 로컬 디스크 구성이라면 워커에도 같은 model.sha를 복사한다.
+
+~~~bash
+python -c 'from huggingface_hub import model_info; print(model_info("inclusionAI/Ling-3.3-flash").sha)' | tee "$RUN/model.sha"
+~~~
+
+공유 디스크는 한 번, 로컬 디스크는 양쪽에서 다운로드한다. 다운로드가 끝난 후 각 노드에서 헤더를 검사한다.
+
+~~~bash
+mkdir -p "$MODEL"
+hf download inclusionAI/Ling-3.3-flash --revision "$(cat "$RUN/model.sha")" --local-dir "$MODEL"
+du -sh "$MODEL"
+python checkpoint.py "$MODEL"
+~~~
+
+68개 MoE 층 × 512개 expert의 gate/up/down과 역스케일 이름·형상을 검사한다. 텐서 값과 CUDA Marlin 재패킹은 실기동 때 추가 확인한다. 불일치하면 모델 버전과 fused/separate 형식을 먼저 확인한다.
+
+한 노드에서 CPU 회귀를 실행한다. 아래 명령은 각각 성공해야 한다.
+
+~~~bash
+(
+set -e
+python test_serve.py
+python test_bench.py
+python test_checkpoint.py
+python audit.py "$SRC"
+python policy_cpu.py "$SRC"
+python check.py "$SRC"
+TRITON_INTERPRET=1 python check.py "$SRC" --interpret
+for f in kda_cpu.py remap_cpu.py; do
+  python "$f" "$SRC"
+  TRITON_INTERPRET=1 python "$f" "$SRC"
+done
+OMP_NUM_THREADS=1 python distributed_cpu.py "$SRC" --shared
+)
+~~~
+
+기존 CPU 결과와 격리 테스트의 한계는 [README](README.md)에 있다. GPU 빌드의 Triton 버전에서 인터프리터 동작이 다를 수 있다. 양쪽에서 Ray 시작 전에 단일 GPU 커널을 확인한다.
+
+~~~bash
+CUDA_VISIBLE_DEVICES=0 python gpu_check.py
+~~~
+
+## 4. Ray 구성
+
+기존 클러스터와 포트 충돌이 없는지 확인한다. Ray는 신뢰된 사설망 내부에서만 실행한다. 헤드에서 먼저 실행한다.
+
+~~~bash
+ray start --head --node-ip-address="$HEAD_IP" --port=6379 --num-gpus=8 --include-dashboard=false
+~~~
+
+워커에서 실행한다.
+
+~~~bash
+test "$VLLM_HOST_IP" != "$HEAD_IP" && ray start --address="$HEAD_IP:6379" --node-ip-address="$VLLM_HOST_IP" --num-gpus=8
+~~~
+
+헤드에서 검증한다. 이후 서버 기동과 요청은 헤드에서만 한다.
+
+~~~bash
+ray status
+python - <<'PY'
+import ray
+ray.init(address="auto")
+nodes = [(n["NodeManagerAddress"], n["Resources"].get("GPU",0)) for n in ray.nodes() if n["Alive"]]
+print(nodes, ray.available_resources())
+assert len(nodes)==2 and all(g==8 for _,g in nodes)
+assert ray.available_resources().get("GPU",0)==16
+PY
+~~~
+
+## 5. 서버 기동과 실가중치 검증
+
+헤드 터미널 A에서 실행 함수를 만든다. 각 실험은 포그라운드로 실행한다. 다음 실험 전 Ctrl+C로 서버를 종료하고 ray status에서 16장 반환을 확인한다. 로그를 보존하려면 재실행마다 태그를 바꾼다.
+
+~~~bash
+cat > "$ROOT/start.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HOME/ling-env.sh"
+cd "$APP"
+tag=$1
+export LING_MAX_LEN=$2 LING_BATCHED_TOKENS=$3 LING_PREFIX=$4
+shift 4
+export RAY_ADDRESS="$HEAD_IP:6379"
+bash serve.sh "$MODEL" --host 127.0.0.1 "$@" 2>&1 | tee "$RUN/$tag.log"
+SH
+bash "$ROOT/start.sh" dummy 8192 2048 0 --load-format dummy
+~~~
+
+헤드 터미널 B에서 환경 파일을 불러오고 아래를 실행한다. 서버 준비 전에는 health가 실패할 수 있다.
+
+~~~bash
+source "$HOME/ling-env.sh"
+cd "$APP"
+export URL="http://127.0.0.1:$LING_PORT"
+curl -fsS "$URL/health" && curl -fsS "$URL/v1/models"
+curl -fsS "$URL/v1/completions" -H 'Content-Type: application/json' \
+  -d '{"model":"ling33","prompt":"Hello","max_tokens":2,"temperature":0}'
+~~~
+
+dummy는 분산 초기화와 forward 확인용이다. 응답 품질은 평가하지 않는다. A에서 종료 후 다음 명령으로 **실제 가중치**를 로드한다.
+
+~~~bash
+bash "$ROOT/start.sh" real 8192 2048 0
+~~~
+
+B에서 실행한다.
+
+~~~bash
+curl -fsS "$URL/health" && curl -fsS "$URL/v1/models"
+grep -Ei 'rank|marlin|kda|triton_mla_sparse|loading weights|cache size|maximum concurrency|available kv' "$RUN/real.log" | tail -80
+curl -fsS "$URL/v1/chat/completions" -H 'Content-Type: application/json' \
+  -d '{"model":"ling33","messages":[{"role":"user","content":"한국어로 서울의 위치를 한 문장으로 설명해 줘."}],"temperature":0,"max_tokens":256}' | python -m json.tool
+python smoke.py
+~~~
+
+- TP 그룹당 8개 rank가 같은 호스트에 있고 PP가 두 노드를 잇는지 Ray worker 로그와 양쪽 nvidia-smi로 대조한다. PP 38/34는 routed 층을 34/34로 맞춘다. FP8 routed 가중치만 GPU당 약 31.875 GiB다.
+- FP8 W8A16 Marlin linear/MoE, EP, Triton KDA prefill/decode, sparse 층의 TRITON_MLA_SPARSE 선택을 확인한다. 로그가 부족하면 Ray 시작 전 양쪽에 VLLM_LOGGING_LEVEL=DEBUG를 설정해 재기동한다. 전역 attention backend를 강제하지 않는다.
+- smoke.py는 512~8,160 입력과 2,048 전후 경계에서 16토큰 생성을 확인한다. 길이 통과 후에도 깨진 출력, 반복, NaN 여부와 신뢰 가능한 Ling 서버의 동일 입력 결과를 대조한다.
+
+## 6. Prefix caching 검증
+
+초기 smoke는 APC를 꺼서 로더·커널 오류와 KDA 상태 복원 문제를 분리한다. reuse 프로필은 APC를 켠다. 아래에서는 길이와 예산을 같게 두고 APC만 바꾼다. 긴 공통 시스템 프롬프트가 반복되는 서비스에 특히 유용하다.
+
+1. A에서 기존 서버를 종료하고 아래 서버를 시작한다.
+
+~~~bash
+bash "$ROOT/start.sh" apc-off 32768 8192 0
+~~~
+
+2. B에서 준비 후 기준값을 저장한다. 기존 파일을 덮어쓰지 않으므로 매 실험마다 새 경로를 사용한다.
+
+~~~bash
+export BASELINE="$RUN/off-$(date +%s).json"
+python prefix_probe.py record "$BASELINE"
+~~~
+
+3. A에서 종료 후 다음 서버를 시작한다.
+
+~~~bash
+bash "$ROOT/start.sh" apc-on 32768 8192 1
+~~~
+
+4. 같은 B에서 다른 트래픽 없이 실행한다.
+
+~~~bash
+curl -fsS "$URL/metrics" | grep -E 'prefix_cache|kv_cache_usage'
+python prefix_probe.py compare "$BASELINE"
+curl -fsS "$URL/metrics" | grep -E 'prefix_cache|kv_cache_usage'
+~~~
+
+공통 4,096토큰에 두 suffix를 붙인 A→B→A 요청에서 B의 hit 증가량이 양수이고, 세 요청 모두 OFF와 32개 greedy ID가 일치해야 한다. 두 번째 A만 빨라져도 B가 미적중이면 보류한다. 메트릭 반영 지연은 요청 후 다시 확인하고, 불일치는 OFF/OFF 반복으로 재현성을 먼저 확인한다. hit가 없으면 실제 APC 및 Mamba/KDA 캐시 모드, 블록 정렬, eviction을 확인한다. 실패 시 APC를 끈 채로 다음 실험을 진행한다. 이 검사는 장문·동시 요청의 정확성까지 보증하지 않는다.
+
+## 7. Batched tokens 비교
+
+max-num-batched-tokens는 스케줄러가 한 번에 처리할 전체 토큰 예산이다. max-model-len은 요청당 입력과 출력을 합한 상한이다. 기본 smoke의 2,048은 임시 메모리를 줄이고, reuse의 8,192는 긴 prefill을 덜 쪼개려는 시작값이다. Kimi 전용 엔진과 청크 처리 방식이 달라 최적값을 그대로 옮길 근거는 없다.
+
+두 노드의 별도 터미널에서 측정 구간 동안 GPU별 샘플을 남긴다. 공유 경로를 쓰면 호스트명이 구분된다. 종료는 Ctrl+C다.
+
+~~~bash
+source "$HOME/ling-env.sh"
+nvidia-smi --query-gpu=timestamp,index,memory.used,utilization.gpu,power.draw --format=csv -l 1 > "$RUN/gpu-$(hostname)-$(date +%s).csv"
+~~~
+
+아래 표의 각 행마다 **A에서 서버 재시작 → B에서 측정 완료 → A 종료**를 반복한다. 양쪽 터미널에서 b를 같은 값으로 바꾼다. APC는 항상 OFF로 둔다. 동일 프롬프트를 반복하므로 ON이면 두 번째부터 prefill 비용이 사라질 수 있다.
+
+~~~bash
+# A
+b=2048
+bash "$ROOT/start.sh" "budget-$b" 32768 "$b" 0
+~~~
+
+~~~bash
+# B
+set -o pipefail
+b=2048
+grep "context=32768 budget=$b prefix=0" "$RUN/budget-$b.log" &&
+curl -fsS "$URL/health" &&
+python bench.py "$RUN/b$b.csv" --prompt 24576 --output 128 --warmup 1 --repeat 5 | tee "$RUN/b$b.txt"
+~~~
+
+| b | prefill 최소 횟수 | int32 인덱스 2176개/토큰 | TTFT 중앙값·p95 (ms) | decode tok/s 중앙값 | E2E 중앙값 (s) | GPU별 최대 사용량 |
+|---:|---:|---:|---|---|---|---|
+| 2048 | 12 | 17 MiB | 미측정 | 미측정 | 미측정 | 미측정 |
+| 4096 | 6 | 34 MiB | 미측정 | 미측정 | 미측정 | 미측정 |
+| 8192 | 3 | 68 MiB | 미측정 | 미측정 | 미측정 | 미측정 |
+| 16384 | 2 | 136 MiB | 미측정 | 미측정 | 미측정 | 미측정 |
+
+횟수는 올림(24576/b)이고 인덱스는 버퍼 하나의 논리 크기다. 실제 메모리에는 추가 workspace와 KV 풀이 포함된다. 1초 샘플은 순간 피크를 놓칠 수 있으니 서버 로그의 사용 가능 KV 용량과 OOM도 확인한다.
+
+- bench.py는 고정 길이 ID를 보내고 워밍업을 제외한다. 첫 생성 ID 수신까지 TTFT, 마지막 ID까지의 간격으로 TPOT와 decode tok/s, DONE까지 E2E를 기록한다. input_per_ttft는 클라이언트에서 본 근사치다. 토큰 수·완료 사유·스트림 종료를 검사한다.
+- CSV의 output_sha256이 달라지면 동일 설정 재시도와 최초 불일치 비교 후 판단한다. 5회 p95는 최댓값이므로 최종 두 후보는 순서를 바꿔 20회 이상 재측정한다. CSV 파일명은 새로 지정한다.
+- OOM이나 출력 이상이 없는 후보에서 TTFT와 E2E가 짧고 decode가 유지되는 값을 고른다. 차이가 작으면 KV 여유가 큰 쪽을 쓴다. C1 결과로 동시 처리량을 추정하지 않는다.
+- APC 검증을 통과했다면 선정한 예산으로 6절을 다시 실행한다. 동일 조건의 재사용 성능은 별도 APC ON 서버에서 bench.py --warmup 0 --repeat 6으로 첫 요청과 이후 요청을 분리해 본다. 모두 동일 입력이므로 최대 재사용에 가까운 조건이다.
+
+## 8. 1M 가능성 및 단계별 시험
+
+[모델 설정](https://huggingface.co/inclusionAI/Ling-3.3-flash/blob/main/config.json)의 max_position_embeddings는 1,048,576이다. C1, APC OFF에서 시도할 가치는 있다. 1M 입력에 추가로 출력까지 붙일 수는 없다.
+
+| PP 단계 | CSA / KDA 층 | 1M에서 GPU당 MLA + 압축 인덱스 논리 크기 |
+|---|---:|---:|
+| 0 | 4 / 34 | 4.63 GiB |
+| 1 | 5 / 29 | 5.79 GiB |
+
+BF16 MLA는 토큰·층당 (512+64)×2 B, 인덱스는 4토큰당 132 B로 잡았다. TP8에서 이를 다시 8로 나누지 않는다. KDA는 FP32 recurrent와 BF16 convolution 가정 시 상태 슬롯·층당 8×128×128×4 + 3×3072×2 = 542,720 B다. 저장 슬롯 수는 캐시 정책에 따라 달라진다. 이 표에는 KDA 체크포인트, hybrid cache 그룹의 패딩·풀 할당, 비전, 공유 expert, 활성화, NCCL, Marlin workspace가 빠져 있다. 사용률 0.85는 GPU당 명목상 약 68 GiB의 전체 엔진 예산이다. 최종 판단에는 가장 여유가 작은 rank의 실제 할당량을 사용한다.
+
+특히 [CSA 구현](https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/vllm/models/bailing_v3/nvidia/ops/csa.py)의 SM80 fallback은 후보 블록 점수를 계산하고 stable argsort로 선택한다. 1M 끝에서는 후보가 약 262,144개이며 32헤드 기준 타일이 한 행까지 줄어든다. sparse attention에 들어가는 토큰 수가 작아도 선택 비용은 계속 커진다. 예산을 키워도 이 병목은 남는다.
+
+32K 검증 후 아래 순서로 **한 단계씩** 진행한다. 각 단계에서 A와 B에 같은 n을 넣는다. 예산 8,192가 불안정하면 4,096으로 낮추고 기록한다.
+
+| n | 입력 n−4096 | 출력 | 목적 |
+|---:|---:|---:|---|
+| 131072 | 126976 | 128 | 첫 장문 기준 |
+| 262144 | 258048 | 128 | TTFT 증가율 확인 |
+| 524288 | 520192 | 128 | KV 용량과 시간 재평가 |
+| 1048576 | 1044480 | 128 | 1M 설정의 근접 부하 |
+
+~~~bash
+# A
+n=131072
+bash "$ROOT/start.sh" "long-$n" "$n" 8192 0
+~~~
+
+~~~bash
+# B
+n=131072
+grep -Ei 'cache size|maximum concurrency|available kv' "$RUN/long-$n.log"
+curl -fsS "$URL/health" &&
+python bench.py "$RUN/long-$n.csv" --prompt "$((n-4096))" --output 128 --warmup 0 --repeat 1 --timeout 14400
+~~~
+
+서버 초기화가 성공하고 해당 길이 1요청 이상이 수용되며 실제 생성이 완료돼야 다음 단계로 간다. timeout은 소켓 읽기 대기 한도다. TTFT가 서비스 허용 시간을 넘거나 OOM, 반복 preemption, NCCL timeout이 생기면 직전 단계로 돌아간다. 1M 근접 통과 후 정확히 상한까지 시험하려면 같은 서버에서 입력 1,048,448과 출력 128로 새 CSV를 만든다. 반복 문장 부하는 의미 검증을 대신할 수 없다. 실제 문서의 앞·중간·끝에 서로 다른 임의 코드를 넣고 위치별로 회수되는지 확인한다. 이후 APC ON도 해당 길이에서 별도로 검증한다.
+
+## 9. 운영 후보와 종료
+
+첫 운영 후보는 32K, C1, eager, 예산 8,192다. 6절을 통과한 경우에만 아래처럼 APC를 켠다. 7절 실측값이 있으면 예산을 교체한다.
+
+~~~bash
+bash "$ROOT/start.sh" candidate 32768 8192 1
+~~~
+
+- 로딩 OOM은 실제 PP 배치, 다른 프로세스, FP8 경로와 재패킹 피크부터 확인한다. prefill OOM은 예산을 낮춘다. KV 용량 부족은 최대 길이를 줄이고 APC OFF와 비교한다.
+- Ray 대기나 NCCL 정지는 양쪽 IP, NIC, 방화벽, GPU 반환, 버전과 rank 배치를 확인한다. 필요하면 양쪽 Ray 시작 전 NCCL_DEBUG=INFO를 설정한다.
+- 종료는 A에서 Ctrl+C 후 전용 클러스터인 경우에만 워커와 헤드 순으로 ray stop을 실행한다. 두 노드에서 nvidia-smi로 반환을 확인한다. 공유 Ray는 종료하지 않는다.

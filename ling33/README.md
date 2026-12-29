@@ -1,5 +1,7 @@
 # Ling 3.3 Flash on two 8 × A100 80 GB nodes
 
+[한국어 구동 및 성능 검증 매뉴얼](RUNBOOK_KO.md)
+
 Experimental, CPU checked. This directory lives alongside the independent Kimi
 CUDA engine. The Kimi binary cannot load Ling's hybrid KDA/CSA architecture.
 Use the upstream vLLM model implementation, its FP8 W8A16 Marlin path and Ray.

@@ -37,7 +37,7 @@ Use a dedicated environment and the same CUDA toolkit, PyTorch, Triton, vLLM
 source and Ray version on both nodes. Build on both or distribute one matching
 wheel. Use a trusted local checkpoint and the same absolute model path.
 The launcher enables remote model code. Keep the endpoint on a private network.
-Set the port to a free one if Kimi is already running on 8200, including in smoke.py.
+Export LING_PORT in both terminals if Kimi is already running on 8200.
 
 ```bash
 export TORCH_CUDA_ARCH_LIST=8.0
@@ -82,3 +82,50 @@ The GitHub connector supplied the changed files and diff. A local three-way
 merge on that file subset and a replay with substitute local refs gave identical
 files. The full network fetch, vLLM installation, GPU tests, FP8 weight loading,
 distributed execution and real generation have yet to run.
+
+## CPU qualification before allocating GPUs
+
+Run these commands from ling33 on Linux using the checkout produced above.
+Use the same Python environment as check.py. Keep assertions enabled.
+
+```bash
+python audit.py /work/vllm-ling33
+python kda_cpu.py /work/vllm-ling33
+TRITON_INTERPRET=1 python kda_cpu.py /work/vllm-ling33
+python distributed_cpu.py /work/vllm-ling33 --shared
+python test_checkpoint.py
+python checkpoint.py /models/Ling-3.3-flash
+```
+
+The last command reads config.json and local safetensors headers only. It
+expects separate gate/up/down and weight_scale_inv tensors for 68 × 512
+routed experts. A mismatch can indicate a different checkpoint schema.
+Header checks cannot detect incorrect tensor values or validate CUDA repacking.
+The local snapshot was unavailable during development.
+
+The launcher uses VLLM_PP_LAYER_PARTITION=38,34 and explicitly selects Triton
+for both KDA paths. Export the same partition on both nodes before starting
+Ray workers. To compare the equal-layer control, set 36,36 on both nodes and
+the launcher. Check the effective split in the worker logs.
+
+| Split | Routed layers | KDA layers | CSA layers | Routed FP8 GiB per rank |
+| --- | --- | --- | --- | --- |
+| 36,36 | 32 / 36 | 32 / 31 | 4 / 5 | 30 / 33.75 |
+| 38,34 | 34 / 34 | 34 / 29 | 4 / 5 | 31.875 / 31.875 |
+
+These counts exclude scales, shared experts, dense layers, vision and runtime
+memory. Benchmark both splits before deciding which to deploy. Keep automatic
+MLA selection so KDA and CSA can use their respective backends.
+
+See audit.log for results. The tests extract pinned upstream definitions with
+AST or source slicing. They use synthetic weights and selected functions in
+isolation. Marlin validates input bytes up to the CUDA repack boundary and
+inverts the scale permutation. The KDA interpreter uses module-qualified FLA
+math aliases and FP32 output to isolate recurrent state math. SM80 compilation
+uses BF16 output. The cache test covers slot mapping and strided MLA views.
+It does not allocate a full vLLM hybrid cache or test the scheduler.
+
+The 16-process test executes the model's PP forward with synthetic layers
+and shared-memory collectives. Remove --shared for a separate local Gloo test.
+Gloo socket creation was denied in the development environment. Neither mode
+qualifies Ray placement, NCCL, model quality or GPU memory capacity.

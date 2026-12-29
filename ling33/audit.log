@@ -1,0 +1,14 @@
+PASS full-size FP8 routed expert, W13/W2, block scales, Marlin input bytes (CUDA repack stubbed)
+PASS shared expert gate/up/fused/down TP8 weight + scale padding
+PP 0 layers 0 35 KDA 32 CSA 4 MoE 32 routed FP8 GiB/rank 30.0
+PP 1 layers 36 71 KDA 31 CSA 5 MoE 36 routed FP8 GiB/rank 33.75
+PP 0 layers 0 37 KDA 34 CSA 4 MoE 34 routed FP8 GiB/rank 31.875
+PP 1 layers 38 71 KDA 29 CSA 5 MoE 34 routed FP8 GiB/rank 31.875
+PASS TP8 KDA conv loader and DS/SD state geometry
+PASS split MLA checkpoint projection merge
+PASS 2 requests x 8192, 5 block sizes, ring wrap/null, compressed slots and strided MLA
+PASS SM80 BF16 packed KDA decode, cubin bytes 129024
+PASS KDA recurrence vs torch, 3 steps, 8 heads, slot reorder, null, pad, strided state
+PASS 16 shared-memory ranks, TP8 reductions, EP8 map/all-to-all, PP2 forward 36,36
+PASS 16 shared-memory ranks, TP8 reductions, EP8 map/all-to-all, PP2 forward 38,34
+PASS header validation fixtures (6 positive, 18 negative); launcher mock (38/34, 36/36 and invalid PP4 rejected)

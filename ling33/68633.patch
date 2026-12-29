@@ -1,0 +1,3363 @@
+diff --git a/docs/design/attention_backends.md b/docs/design/attention_backends.md
+index a7e8ce9a7cd6ae98ef8f6fd64c9e8a3cb396f5ef..7a50aaaf8916b1c13fa3a3f6c847092f12980495 100644
+--- a/docs/design/attention_backends.md
++++ b/docs/design/attention_backends.md
+@@ -244,7 +244,16 @@ hardware and configuration.
+ ### Decode Backends
+ 
+ MLA decode backends are selected using the standard
+-`-ac.backend=<BACKEND>` argument (e.g., `FLASHMLA`, `TRITON_MLA`).
++`-ac.backend=<BACKEND>` argument (e.g., `FLASHMLA`, `TRITON_MLA`,
++`TRITON_MLA_SPARSE`).
++
++For sparse MLA (DeepSeek Sparse Attention / DSA, used by DeepSeek-V3.2 and
++GLM-5.x), `TRITON_MLA_SPARSE` provides a Triton fallback on NVIDIA SM 8.x+
++(including Ampere A100/A800) with FP16/BF16 KV cache. It pairs with a Triton
++FP8 MQA logits fallback in the sparse indexer on GPUs where DeepGEMM cannot
++run (SM 8.x, or SM 9.0/12.x without the `deep_gemm` package). It is the last
++entry in every NVIDIA sparse MLA priority list, so it is only auto-selected
++when no other sparse MLA backend validates (e.g. on SM 8.x).
+ 
+ --8<-- "gen:table-mla-decode"
+ 
+diff --git a/tests/v1/attention/test_sparse_mla_kv_cache_layout.py b/tests/v1/attention/test_sparse_mla_kv_cache_layout.py
+index 81aa22fb932c903836b58aaf71c3f7356a656521..6100649a2549525edb9011d775361c9595a7e6fd 100644
+--- a/tests/v1/attention/test_sparse_mla_kv_cache_layout.py
++++ b/tests/v1/attention/test_sparse_mla_kv_cache_layout.py
+@@ -61,6 +61,7 @@ pytestmark = pytest.mark.skip_global_cleanup
+         (AttentionBackendEnum.FLASHMLA_SPARSE, "fp8_ds_mla", False, MultipleOf(64)),
+         (AttentionBackendEnum.FLASHMLA_SPARSE, "fp8_ds_mla", True, 656),
+         (AttentionBackendEnum.FLASHMLA_SPARSE, "nvfp4_ds_mla", True, 352),
++        (AttentionBackendEnum.TRITON_MLA_SPARSE, "auto", False, 1152),
+     ],
+ )
+ def test_allocation_and_warmup_follow_addressing_mode(
+diff --git a/tests/v1/attention/test_triton_mla_sparse.py b/tests/v1/attention/test_triton_mla_sparse.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc8db6c688c9f6f0483cbe27440ee18f27bfce4c
+--- /dev/null
++++ b/tests/v1/attention/test_triton_mla_sparse.py
+@@ -0,0 +1,1429 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Tests for the TRITON_MLA_SPARSE backend and SM80+ Triton MQA logits fallback."""
++
++import ast
++import contextlib
++import inspect
++import textwrap
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from vllm.config import (
++    AttentionConfig,
++    CacheConfig,
++    DeviceConfig,
++    VllmConfig,
++    set_current_vllm_config,
++)
++from vllm.config.parallel import ParallelConfig
++from vllm.config.scheduler import SchedulerConfig
++from vllm.forward_context import set_forward_context
++from vllm.model_executor.layers import sparse_attn_indexer as sai_mod
++from vllm.models.deepseek_v32.common import kernels as dsv32_kernels
++from vllm.platforms import current_platform
++from vllm.platforms.interface import DeviceCapability
++from vllm.triton_utils import tl, triton
++from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
++from vllm.v1.attention.backends.mla import indexer as indexer_mod
++from vllm.v1.attention.backends.mla.triton_mla_sparse import (
++    TritonMLASparseBackend,
++    TritonMLASparseMetadataBuilder,
++)
++from vllm.v1.attention.backends.registry import AttentionBackendEnum
++from vllm.v1.attention.ops import triton_mla_sparse as mla_sparse_ops
++from vllm.v1.attention.ops.common import e4m3_uint8_to_f32, f32_to_e4m3_uint8
++from vllm.v1.attention.ops.mqa_logits_triton import (
++    fp8_mqa_logits_triton,
++    fp8_paged_mqa_logits_triton,
++)
++from vllm.v1.attention.ops.triton_mla_sparse import triton_mla_sparse_fwd
++from vllm.v1.attention.selector import AttentionSelectorConfig
++
++pytestmark = pytest.mark.skip_global_cleanup
++
++SM75 = DeviceCapability(major=7, minor=5)
++SM80 = DeviceCapability(major=8, minor=0)
++SM86 = DeviceCapability(major=8, minor=6)
++SM89 = DeviceCapability(major=8, minor=9)
++SM90 = DeviceCapability(major=9, minor=0)
++SM100 = DeviceCapability(major=10, minor=0)
++SM120 = DeviceCapability(major=12, minor=0)
++
++
++# ---------------------------------------------------------------------------
++# Reference math helpers (for GPU kernel parity tests)
++# ---------------------------------------------------------------------------
++
++
++def _ref_fp8_mqa_logits(
++    q: torch.Tensor,
++    k_quant: torch.Tensor,
++    k_scale: torch.Tensor,
++    weights: torch.Tensor,
++    cu_ks: torch.Tensor,
++    cu_ke: torch.Tensor,
++    max_seqlen_k: int,
++) -> torch.Tensor:
++    q_f32 = q.to(torch.float32)
++    k_f32 = k_quant.to(torch.float32)
++    num_rows = q.shape[0]
++    out = torch.full(
++        (num_rows, max_seqlen_k), float("-inf"), dtype=torch.float32, device=q.device
++    )
++    for i in range(num_rows):
++        ks = int(cu_ks[i].item())
++        ke = int(cu_ke[i].item())
++        length = max(0, min(ke - ks, max_seqlen_k))
++        if length == 0:
++            continue
++        # [H, D] @ [D, L] -> [H, L]
++        dots = torch.matmul(q_f32[i], k_f32[ks : ks + length].T)
++        scores = torch.relu(dots) * weights[i].unsqueeze(1)
++        out[i, :length] = scores.sum(dim=0) * k_scale[ks : ks + length]
++    return out
++
++
++def _ref_fp8_paged_mqa_logits(
++    q: torch.Tensor,
++    kv_cache: torch.Tensor,
++    weights: torch.Tensor,
++    context_lens: torch.Tensor,
++    block_tables: torch.Tensor,
++    max_model_len: int,
++) -> torch.Tensor:
++    batch_size, next_n, num_heads, head_dim = q.shape
++    block_size = kv_cache.shape[1]
++    block_stride = kv_cache.stride(0)
++    flat_u8 = kv_cache.untyped_storage()
++    storage_u8 = torch.tensor([], dtype=torch.uint8, device=kv_cache.device).set_(
++        flat_u8, 0, (len(flat_u8),)
++    )
++    base_offset = kv_cache.storage_offset()
++
++    q_f32 = q.reshape(batch_size * next_n, num_heads, head_dim).to(torch.float32)
++    out = torch.full(
++        (batch_size * next_n, max_model_len),
++        float("-inf"),
++        dtype=torch.float32,
++        device=q.device,
++    )
++    for b in range(batch_size):
++        for n in range(next_n):
++            row = b * next_n + n
++            if context_lens.ndim == 2:
++                seq_len = int(context_lens[b, n].item())
++            else:
++                seq_len = max(0, int(context_lens[b].item()) - (next_n - 1 - n))
++            seq_len = min(max(seq_len, 0), max_model_len)
++            for pos in range(seq_len):
++                blk = int(block_tables[b, pos // block_size].item())
++                off = pos % block_size
++                blk_base = base_offset + blk * block_stride
++                k_bytes = storage_u8[
++                    blk_base + off * head_dim : blk_base + (off + 1) * head_dim
++                ]
++                k_val = k_bytes.view(torch.float8_e4m3fn).to(torch.float32)
++                s_start = blk_base + block_size * head_dim + off * 4
++                scale_val = storage_u8[s_start : s_start + 4].view(torch.float32)[0]
++                dots = torch.matmul(q_f32[row], k_val)
++                out[row, pos] = (torch.relu(dots) * weights[row]).sum() * scale_val
++    return out
++
++
++def _ref_mla_sparse_fwd(
++    q: torch.Tensor,
++    kv: torch.Tensor,
++    indices: torch.Tensor,
++    sm_scale: float,
++    kv_lora_rank: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    num_tokens, num_heads, _ = q.shape
++    out = torch.zeros(
++        (num_tokens, num_heads, kv_lora_rank), dtype=torch.float32, device=q.device
++    )
++    lse = torch.full(
++        (num_tokens, num_heads), float("-inf"), dtype=torch.float32, device=q.device
++    )
++    q_f32 = q.to(torch.float32)
++    kv_f32 = kv.to(torch.float32)
++    for t in range(num_tokens):
++        row_idx = indices[t]
++        valid = (row_idx >= 0) & (row_idx < kv.shape[0])
++        if not valid.any():
++            continue
++        gathered = kv_f32[row_idx[valid]]  # [K, D]
++        logits = torch.matmul(q_f32[t], gathered.T) * sm_scale  # [H, K]
++        row_lse = torch.logsumexp(logits, dim=-1)  # [H]
++        probs = torch.softmax(logits, dim=-1)
++        out[t] = torch.matmul(probs, gathered[:, :kv_lora_rank])
++        lse[t] = row_lse
++    return out.to(q.dtype), lse
++
++
++# ---------------------------------------------------------------------------
++# Backend registration, validation, and CUDA selection (CPU-runnable)
++# ---------------------------------------------------------------------------
++
++
++def test_triton_mla_sparse_registered_and_metadata_properties():
++    assert AttentionBackendEnum.TRITON_MLA_SPARSE.get_class() is TritonMLASparseBackend
++    assert TritonMLASparseBackend.get_name() == "TRITON_MLA_SPARSE"
++    assert TritonMLASparseBackend.is_mla() is True
++    assert TritonMLASparseBackend.is_sparse() is True
++    assert TritonMLASparseBackend.supports_batch_invariance() is True
++    assert TritonMLASparseBackend.get_supported_head_sizes() == [512, 576]
++    assert (
++        TritonMLASparseMetadataBuilder._cudagraph_support
++        is AttentionCGSupport.UNIFORM_BATCH
++    )
++
++
++@pytest.mark.parametrize(
++    "capability,head_size,dtype,kv_cache_dtype,use_sparse,expected_valid",
++    [
++        (SM80, 576, torch.bfloat16, "auto", True, True),
++        (SM80, 576, torch.float16, "float16", True, True),
++        (SM80, 512, torch.bfloat16, "bfloat16", True, True),
++        (SM86, 576, torch.bfloat16, "auto", True, True),
++        (SM89, 576, torch.bfloat16, "auto", True, True),
++        (SM90, 576, torch.bfloat16, "auto", True, True),
++        (SM100, 576, torch.bfloat16, "auto", True, True),
++        (SM120, 576, torch.bfloat16, "auto", True, True),
++        (SM75, 576, torch.float16, "auto", True, False),
++        (SM80, 576, torch.bfloat16, "fp8", True, False),
++        (SM80, 576, torch.bfloat16, "fp8_ds_mla", True, False),
++        (SM80, 576, torch.bfloat16, "auto", False, False),
++        (SM80, 128, torch.bfloat16, "auto", True, False),
++    ],
++)
++def test_triton_mla_sparse_validate_configuration(
++    capability, head_size, dtype, kv_cache_dtype, use_sparse, expected_valid
++):
++    cfg = AttentionSelectorConfig(
++        head_size=head_size,
++        dtype=dtype,
++        kv_cache_dtype=kv_cache_dtype,
++        block_size=64,
++        use_mla=True,
++        has_sink=False,
++        use_sparse=use_sparse,
++        use_mm_prefix=False,
++        attn_type=AttentionType.DECODER,
++    )
++    reasons = TritonMLASparseBackend.validate_configuration(
++        device_capability=capability,
++        **cfg._asdict(),
++    )
++    assert (len(reasons) == 0) is expected_valid, reasons
++
++
++def test_triton_mla_sparse_rejects_dcp_and_missing_index_topk(monkeypatch):
++    def _validate(vllm_config):
++        monkeypatch.setattr(
++            "vllm.config.get_current_vllm_config_or_none", lambda: vllm_config
++        )
++        cfg = AttentionSelectorConfig(
++            head_size=576,
++            dtype=torch.bfloat16,
++            kv_cache_dtype="auto",
++            block_size=64,
++            use_mla=True,
++            has_sink=False,
++            use_sparse=True,
++            use_mm_prefix=False,
++            attn_type=AttentionType.DECODER,
++        )
++        return TritonMLASparseBackend.validate_configuration(
++            device_capability=SM80,
++            **cfg._asdict(),
++        )
++
++    dsa_hf = SimpleNamespace(index_topk=2048, kv_lora_rank=512, qk_rope_head_dim=64)
++    dcp_cfg = SimpleNamespace(
++        model_config=SimpleNamespace(hf_text_config=dsa_hf),
++        parallel_config=SimpleNamespace(decode_context_parallel_size=2),
++    )
++    assert any("DCP" in r for r in _validate(dcp_cfg))
++
++    non_dsa_cfg = SimpleNamespace(
++        model_config=SimpleNamespace(
++            hf_text_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)
++        ),
++        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
++    )
++    assert any("index_topk" in r for r in _validate(non_dsa_cfg))
++
++    valid_cfg = SimpleNamespace(
++        model_config=SimpleNamespace(hf_text_config=dsa_hf),
++        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
++    )
++    assert _validate(valid_cfg) == []
++
++
++def _make_dsa_vllm_config() -> VllmConfig:
++    dsa_hf = SimpleNamespace(
++        index_topk=2048,
++        kv_lora_rank=512,
++        qk_rope_head_dim=64,
++        qk_nope_head_dim=128,
++    )
++    vllm_cfg = VllmConfig(
++        parallel_config=ParallelConfig(decode_context_parallel_size=1),
++        device_config=DeviceConfig(device="cpu"),
++    )
++    vllm_cfg.model_config = SimpleNamespace(  # type: ignore[assignment]
++        hf_text_config=dsa_hf
++    )
++    return vllm_cfg
++
++
++def test_cuda_selector_selects_triton_mla_sparse_on_sm80(monkeypatch):
++    """On SM80, DSA sparse MLA must resolve to TRITON_MLA_SPARSE (issue #66960)."""
++    try:
++        from vllm.platforms.cuda import CudaPlatform, _get_backend_priorities
++    except ImportError as e:
++        pytest.skip(f"CUDA platform unavailable on this host: {e}")
++
++    monkeypatch.setattr(
++        CudaPlatform,
++        "get_device_capability",
++        classmethod(lambda cls, device_id=0: SM80),
++    )
++
++    selector_cfg = AttentionSelectorConfig(
++        head_size=576,
++        dtype=torch.bfloat16,
++        kv_cache_dtype="auto",
++        block_size=None,
++        use_mla=True,
++        has_sink=False,
++        use_sparse=True,
++        attn_type=AttentionType.DECODER,
++    )
++    # Candidate backends probed during selection (e.g. FLASHINFER_MLA) read
++    # get_current_vllm_config(), so a VllmConfig context must be active.
++    with set_current_vllm_config(_make_dsa_vllm_config()):
++        backend_path = CudaPlatform.get_attn_backend_cls(
++            selected_backend=None,
++            attn_selector_config=selector_cfg,
++            num_heads=64,
++        )
++    assert backend_path.endswith(".TritonMLASparseBackend")
++
++    # Hopper/Blackwell high-priority sparse backends remain ahead of TRITON_MLA_SPARSE.
++    for cap in (SM90, SM100, SM120):
++        order = _get_backend_priorities(
++            use_mla=True,
++            device_capability=cap,
++            num_heads=64,
++            kv_cache_dtype="auto",
++            head_size=576,
++        )
++        assert order[-1] is AttentionBackendEnum.TRITON_MLA_SPARSE
++
++
++def test_sm80_candidate_validation_uses_vllm_config_context(monkeypatch):
++    """Regression test: MLA candidate validation that calls
++    `get_current_vllm_config()` requires `set_current_vllm_config(...)`, and
++    under that context only `TRITON_MLA_SPARSE` validates on SM80.
++    """
++    from vllm.v1.attention.backends.mla import (
++        flashinfer_mla_sparse_sm90 as fi_sm90_mod,
++    )
++    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
++    from vllm.v1.attention.backends.mla.triton_mla import TritonMLABackend
++
++    # Force FlashInferMLASparseSM90Backend.supports_combination past the
++    # FlashInfer version check so it exercises get_current_vllm_config().
++    monkeypatch.setattr(fi_sm90_mod, "has_flashinfer_sm90_nope_mla", lambda: True)
++
++    selector_cfg = AttentionSelectorConfig(
++        head_size=576,
++        dtype=torch.bfloat16,
++        kv_cache_dtype="auto",
++        block_size=None,
++        use_mla=True,
++        has_sink=False,
++        use_sparse=True,
++        attn_type=AttentionType.DECODER,
++    )
++
++    with pytest.raises(AssertionError, match="Current vLLM config is not set"):
++        fi_sm90_mod.FlashInferMLASparseSM90Backend.validate_configuration(
++            device_capability=SM80,
++            **selector_cfg._asdict(),
++        )
++
++    with set_current_vllm_config(_make_dsa_vllm_config()):
++        for rejected_cls in (
++            TritonMLABackend,
++            FlashMLASparseBackend,
++            fi_sm90_mod.FlashInferMLASparseSM90Backend,
++        ):
++            reasons = rejected_cls.validate_configuration(
++                device_capability=SM80,
++                **selector_cfg._asdict(),
++            )
++            assert reasons, f"{rejected_cls.__name__} should be rejected on SM80"
++
++        assert (
++            TritonMLASparseBackend.validate_configuration(
++                device_capability=SM80,
++                **selector_cfg._asdict(),
++            )
++            == []
++        )
++
++
++def test_fused_q_kernel_guards_fp8_dtypes_under_quantize_mqa():
++    """Regression test: Triton compiles code after a constexpr early `return`,
++    so every `tl.float8e4nv`/`tl.float8e4b8` reference in `_fused_q_kernel`
++    must be lexically nested inside the positive branch of `if QUANTIZE_MQA:`
++    to avoid SM80 compilation failures when `QUANTIZE_MQA=False`.
++    """
++    kernel_fn = getattr(
++        dsv32_kernels._fused_q_kernel, "fn", dsv32_kernels._fused_q_kernel
++    )
++    tree = ast.parse(textwrap.dedent(inspect.getsource(kernel_fn)))
++    fp8_sites: list[tuple[int, str, bool]] = []
++
++    def _walk(node: ast.AST, inside_quantize_mqa: bool) -> None:
++        if isinstance(node, ast.If):
++            is_q_mqa = isinstance(node.test, ast.Name) and node.test.id == (
++                "QUANTIZE_MQA"
++            )
++            for stmt in node.body:
++                _walk(stmt, inside_quantize_mqa or is_q_mqa)
++            for stmt in node.orelse:
++                _walk(stmt, inside_quantize_mqa)
++            return
++        if isinstance(node, ast.Attribute) and node.attr in (
++            "float8e4nv",
++            "float8e4b8",
++        ):
++            fp8_sites.append((node.lineno, node.attr, inside_quantize_mqa))
++        for child in ast.iter_child_nodes(node):
++            _walk(child, inside_quantize_mqa)
++
++    _walk(tree, False)
++    assert fp8_sites, "Expected FP8 dtype references in _fused_q_kernel"
++    unguarded = [(ln, attr) for ln, attr, guarded in fp8_sites if not guarded]
++    assert not unguarded, (
++        f"Found FP8 dtype references not nested under `if QUANTIZE_MQA:`: {unguarded}"
++    )
++
++
++def test_fused_q_validates_unit_inner_stride(monkeypatch):
++    """Regression test: `_fused_q_kernel` reads `index_weights` (and other
++    inputs) with unit inner stride, so `fused_q` must fail fast on non-unit
++    inner strides while accepting non-contiguous row-strided column slices like
++    `kw[:, head_dim:]`.
++    """
++    num_tokens, num_q_heads, rope_dim, kv_lora_rank = 4, 8, 64, 512
++    num_idx_heads, idx_head_dim = 16, 128
++
++    positions = torch.arange(num_tokens, dtype=torch.int64)
++    q_pe = torch.randn(num_tokens, num_q_heads, rope_dim, dtype=torch.bfloat16)
++    ql_nope = torch.randn(num_tokens, num_q_heads, kv_lora_rank, dtype=torch.bfloat16)
++    cos_sin = torch.randn(32, rope_dim, dtype=torch.float32)
++    index_q = torch.randn(num_tokens, num_idx_heads, idx_head_dim, dtype=torch.bfloat16)
++    q_scale = torch.tensor([1.0], dtype=torch.float32)
++
++    # Non-unit inner stride on index_weights (stride=(32, 2)) must fail fast.
++    strided_weights = torch.randn(num_tokens, num_idx_heads * 2, dtype=torch.float32)[
++        :, ::2
++    ]
++    assert strided_weights.stride(-1) == 2
++    with pytest.raises(AssertionError, match="index_weights.*unit inner stride"):
++        dsv32_kernels.fused_q(
++            positions,
++            q_pe,
++            cos_sin,
++            index_q,
++            cos_sin,
++            ql_nope,
++            q_scale,
++            strided_weights,
++            idx_head_dim**-0.5,
++            num_idx_heads**-0.5,
++            has_indexer=True,
++            quantize_mqa=False,
++        )
++
++    # Transposed index_weights (stride=(1, num_tokens)) must also fail fast.
++    transposed_weights = torch.randn(num_idx_heads, num_tokens, dtype=torch.float32).T
++    assert transposed_weights.stride(-1) == num_tokens
++    with pytest.raises(AssertionError, match="index_weights.*unit inner stride"):
++        dsv32_kernels.fused_q(
++            positions,
++            q_pe,
++            cos_sin,
++            index_q,
++            cos_sin,
++            ql_nope,
++            q_scale,
++            transposed_weights,
++            idx_head_dim**-0.5,
++            num_idx_heads**-0.5,
++            has_indexer=True,
++            quantize_mqa=False,
++        )
++
++    # Non-contiguous column slice (kw[:, head_dim:], stride=(144, 1)) is valid.
++    kw = torch.randn(num_tokens, idx_head_dim + num_idx_heads, dtype=torch.bfloat16)
++    col_slice_weights = kw[:, idx_head_dim:]
++    assert col_slice_weights.stride() == (idx_head_dim + num_idx_heads, 1)
++
++    launched: dict[str, object] = {}
++
++    class _StubKernel:
++        def __getitem__(self, grid):
++            def _launch(*args, **kwargs):
++                launched["grid"] = grid
++                launched["args"] = args
++                launched["kwargs"] = kwargs
++
++            return _launch
++
++    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
++    monkeypatch.setattr(dsv32_kernels, "_fused_q_kernel", _StubKernel())
++    monkeypatch.setattr(
++        dsv32_kernels.triton,
++        "next_power_of_2",
++        lambda n: 1 << (n - 1).bit_length(),
++        raising=False,
++    )
++
++    _, iw_out, _ = dsv32_kernels.fused_q(
++        positions,
++        q_pe,
++        cos_sin,
++        index_q,
++        cos_sin,
++        ql_nope,
++        q_scale,
++        col_slice_weights,
++        idx_head_dim**-0.5,
++        num_idx_heads**-0.5,
++        has_indexer=True,
++        quantize_mqa=False,
++    )
++    assert launched["grid"] == (num_tokens, 3, num_idx_heads)
++    assert iw_out.shape == (num_tokens, num_idx_heads)
++    assert iw_out.stride(-1) == 1
++
++
++def test_triton_mla_sparse_kernels_pass_loge2_as_constexpr():
++    """Regression test: `@triton.jit` kernels must receive `LOGE2` as a
++    `tl.constexpr` parameter rather than reading a Python module global.
++    """
++    for kernel in (
++        mla_sparse_ops._triton_mla_sparse_fwd_kernel,
++        mla_sparse_ops._triton_mla_sparse_reduce_kernel,
++    ):
++        fn = getattr(kernel, "fn", kernel)
++        sig = inspect.signature(fn)
++        assert "LOGE2" in sig.parameters
++        assert sig.parameters["LOGE2"].annotation is tl.constexpr
++
++    for kernel in (
++        mla_sparse_ops._triton_mla_sparse_fwd_kernel,
++        mla_sparse_ops._triton_mla_sparse_splitk_kernel,
++        mla_sparse_ops._triton_mla_sparse_reduce_kernel,
++    ):
++        fn = getattr(kernel, "fn", kernel)
++        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
++        func_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
++        params = {a.arg for a in func_node.args.args + func_node.args.kwonlyargs}
++        assigned = set(params)
++        body_loaded: set[str] = set()
++        for stmt in func_node.body:
++            for sub in ast.walk(stmt):
++                if isinstance(sub, ast.Name):
++                    if isinstance(sub.ctx, ast.Store):
++                        assigned.add(sub.id)
++                    elif isinstance(sub.ctx, ast.Load):
++                        body_loaded.add(sub.id)
++        allowed = {"range", "float", "int", "min", "max", "abs", "True", "False", "tl"}
++        unbound = sorted(body_loaded - assigned - allowed)
++        assert not unbound, f"{fn.__name__} references unbound globals: {unbound}"
++
++
++# ---------------------------------------------------------------------------
++# Indexer SM80 / non-DeepGEMM guard and dispatch tests (CPU-runnable)
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("deep_gemm_arch", [False, True])
++def test_indexer_deepgemm_metadata_follows_deepgemm_arch(monkeypatch, deep_gemm_arch):
++    """With `deep_gemm` installed (`has_deep_gemm()==True`, e.g. the vendored
++    copy on SM80), `update_draft_decode_metadata` builds the DeepGEMM schedule
++    only on a DeepGEMM arch, whatever `VLLM_USE_DEEP_GEMM` says.
++    """
++    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "0")
++    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
++    monkeypatch.setattr(current_platform, "support_deep_gemm", lambda: deep_gemm_arch)
++    monkeypatch.setattr(indexer_mod, "has_deep_gemm", lambda: True)
++
++    calls = []
++
++    def _fake_metadata(seq_lens, num_states, num_sms, indices=None):
++        calls.append(num_sms)
++        return torch.ones((num_sms + 1, 2), dtype=torch.int32)
++
++    monkeypatch.setattr(indexer_mod, "get_paged_mqa_logits_metadata", _fake_metadata)
++
++    num_reqs = 2
++    block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
++    decode_meta = indexer_mod.DeepSeekV32IndexerDecodeMetadata(
++        block_table=torch.zeros_like(block_table),
++        seq_lens=torch.zeros((num_reqs, 1), dtype=torch.int32),
++        decode_lens=torch.zeros(num_reqs, dtype=torch.int32),
++        requires_padding=False,
++        schedule_metadata=torch.zeros((4, 2), dtype=torch.int32),
++    )
++    meta = indexer_mod.DeepseekV32IndexerMetadata(
++        seq_lens=torch.tensor([16, 24], dtype=torch.int32),
++        max_seq_len=24,
++        slot_mapping=torch.zeros(num_reqs, dtype=torch.int64),
++        num_decodes=num_reqs,
++        num_decode_tokens=num_reqs,
++        num_prefills=0,
++        num_prefill_tokens=0,
++        decode=decode_meta,
++        block_table=block_table,
++    )
++    builder = object.__new__(indexer_mod.DeepseekV32IndexerMetadataBuilder)
++    builder.dcp_world_size = 1
++    builder.compress_ratio = 1
++    builder.arange_buffer = torch.arange(num_reqs + 1, dtype=torch.int32)
++    builder.kv_cache_spec = SimpleNamespace(num_states=64)
++
++    builder.update_draft_decode_metadata(meta)
++    torch.testing.assert_close(decode_meta.seq_lens.flatten(), meta.seq_lens)
++    torch.testing.assert_close(decode_meta.block_table, block_table)
++    assert calls == ([3] if deep_gemm_arch else [])
++    assert bool(decode_meta.schedule_metadata.all()) is deep_gemm_arch
++
++
++def _make_sparse_attn_indexer(use_fp4_cache: bool) -> sai_mod.SparseAttnIndexer:
++    vllm_config = VllmConfig(
++        cache_config=CacheConfig(),
++        parallel_config=ParallelConfig(),
++        scheduler_config=SchedulerConfig(max_model_len=256, is_encoder_decoder=False),
++        attention_config=AttentionConfig(),
++        device_config=DeviceConfig(device="cpu"),
++    )
++    vllm_config.kernel_config.enable_jit_warmup = False
++    with set_current_vllm_config(vllm_config):
++        return sai_mod.SparseAttnIndexer(
++            SimpleNamespace(prefix="layer.0.indexer.k_cache", kv_cache=torch.empty(0)),
++            quant_block_size=128,
++            scale_fmt="ue8m0",
++            topk_tokens=8,
++            head_dim=128,
++            max_model_len=256,
++            max_total_seq_len=256,
++            topk_indices_buffer=torch.empty((4, 8), dtype=torch.int32),
++            use_fp4_cache=use_fp4_cache,
++        )
++
++
++@pytest.mark.parametrize(
++    ("use_fp4_cache", "mx_scales", "has_package", "raises"),
++    [
++        # FP8 cache with fp32 scales runs on the Triton fallback.
++        (False, False, False, False),
++        (True, False, False, True),
++        # With the (vendored) package, FP4 init succeeds on SM80: it stands in
++        # for the DeepSeek-V4.1 Ampere subclass, which runs FP4 with its own op.
++        (True, False, True, False),
++        # SM100 caches hold MX (UE8M0) scales the Triton fallback cannot read.
++        (False, True, False, True),
++        (False, True, True, False),
++    ],
++)
++def test_sparse_attn_indexer_init_requires_deepgemm_only_for_fp4_or_mx_caches(
++    monkeypatch, use_fp4_cache, mx_scales, has_package, raises
++):
++    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
++    monkeypatch.setattr(
++        current_platform, "has_device_capability", lambda cap, device_id=0: cap <= 80
++    )
++    monkeypatch.setattr(sai_mod, "mqa_logits_use_mx_scales", lambda: mx_scales)
++    monkeypatch.setattr(sai_mod, "has_deep_gemm", lambda: has_package)
++
++    if raises:
++        with pytest.raises(RuntimeError, match="FP4 or MX-scaled .* requires DeepGEMM"):
++            _make_sparse_attn_indexer(use_fp4_cache)
++    else:
++        op = _make_sparse_attn_indexer(use_fp4_cache)
++        assert op.use_fp4_cache is use_fp4_cache
++
++
++@pytest.mark.parametrize(
++    ("is_cuda", "arch_supported", "has_package", "expected"),
++    [
++        (True, False, True, True),  # SM80/86/89 with the vendored package
++        (True, False, False, True),  # no DeepGEMM arch, no package
++        (True, True, False, True),  # SM90/SM120 without deep_gemm
++        (True, True, True, False),  # Hopper/Blackwell keep DeepGEMM
++        (False, False, True, False),  # ROCm/XPU never take this path
++    ],
++)
++def test_use_triton_mqa_logits_gates_on_arch_and_package(
++    monkeypatch, is_cuda, arch_supported, has_package, expected
++):
++    """`VLLM_USE_DEEP_GEMM=0` must not move Hopper/Blackwell off DeepGEMM, as on
++    main: SM100's MX-scaled indexer cache cannot be read by the Triton kernels."""
++    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "0")
++    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
++    monkeypatch.setattr(current_platform, "support_deep_gemm", lambda: arch_supported)
++    monkeypatch.setattr(sai_mod, "has_deep_gemm", lambda: has_package)
++    assert sai_mod._use_triton_mqa_logits() is expected
++
++
++def _patch_cuda_indexer_platform(monkeypatch, deep_gemm_arch: bool) -> None:
++    """SM80 (no DeepGEMM arch) or SM90 with `VLLM_USE_DEEP_GEMM=0`, both with
++    the vendored `deep_gemm` package and an fp32-scale indexer cache."""
++    sm = 90 if deep_gemm_arch else 80
++    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "0")
++    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
++    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
++    monkeypatch.setattr(
++        current_platform, "has_device_capability", lambda cap, device_id=0: cap <= sm
++    )
++    monkeypatch.setattr(
++        current_platform,
++        "is_device_capability_family",
++        lambda fam, device_id=0: fam == sm,
++    )
++    monkeypatch.setattr(current_platform, "support_deep_gemm", lambda: deep_gemm_arch)
++    monkeypatch.setattr(sai_mod, "has_deep_gemm", lambda: True)
++    monkeypatch.setattr(sai_mod, "mqa_logits_use_mx_scales", lambda: False)
++    monkeypatch.setattr(sai_mod, "use_fused_mqa_topk", lambda **kwargs: False)
++    monkeypatch.setattr(
++        sai_mod, "mqa_logits_mx_inputs", lambda q, q_scale, w, dtype: (q_scale, w)
++    )
++
++
++@pytest.mark.parametrize("deep_gemm_arch", [False, True])
++def test_sparse_attn_indexer_decode_dispatch_2d_seq_lens_and_max_model_len(
++    monkeypatch, deep_gemm_arch
++):
++    """Regression test for issue #48285:
++    1) Paged MQA logits must receive 2D `(B, next_n)` `seq_lens`.
++    2) Output width must use static `max_model_len`, NOT per-batch `max_seq_len`.
++    Decode runs Triton only without a DeepGEMM arch; a DeepGEMM arch keeps
++    DeepGEMM even with `VLLM_USE_DEEP_GEMM=0`.
++    """
++    _patch_cuda_indexer_platform(monkeypatch, deep_gemm_arch)
++
++    captured: dict[str, object] = {}
++
++    def _fake_paged_triton(
++        q, kv_cache, weights, context_lens, block_tables, max_model_len, indices=None
++    ):
++        captured["route"] = "triton"
++        captured["q_shape"] = tuple(q.shape)
++        captured["context_lens_shape"] = tuple(context_lens.shape)
++        captured["max_model_len"] = max_model_len
++        num_rows = q.shape[0] * q.shape[1]
++        return (
++            torch.arange(max_model_len, dtype=torch.float32)
++            .unsqueeze(0)
++            .expand(num_rows, -1)
++            .contiguous()
++        )
++
++    monkeypatch.setattr(sai_mod, "fp8_paged_mqa_logits_triton", _fake_paged_triton)
++
++    def _fake_paged_deep_gemm(
++        q, kv_cache, weights, context_lens, block_tables, schedule_metadata, **kwargs
++    ):
++        logits = _fake_paged_triton(
++            q[0], kv_cache, weights, context_lens, block_tables, kwargs["max_model_len"]
++        )
++        captured["route"] = "deep_gemm"
++        return logits
++
++    monkeypatch.setattr(sai_mod, "fp8_fp4_paged_mqa_logits", _fake_paged_deep_gemm)
++
++    batch_size, next_n, num_heads, head_dim = 2, 2, 32, 128
++    max_model_len = 256
++    per_batch_max_seq_len = 12
++    topk_tokens = 4
++    prefix = "layer.0.indexer.k_cache"
++
++    seq_lens_2d = torch.tensor([[9, 10], [11, 12]], dtype=torch.int32)
++    decode_meta = indexer_mod.DeepSeekV32IndexerDecodeMetadata(
++        block_table=torch.zeros((batch_size, 4), dtype=torch.int32),
++        seq_lens=seq_lens_2d,
++        decode_lens=torch.tensor([next_n, next_n], dtype=torch.int32),
++        requires_padding=False,
++        schedule_metadata=torch.zeros((1, 2), dtype=torch.int32),
++    )
++    meta = indexer_mod.DeepseekV32IndexerMetadata(
++        seq_lens=torch.tensor([10, 12], dtype=torch.int32),
++        max_seq_len=per_batch_max_seq_len,
++        slot_mapping=torch.arange(batch_size * next_n, dtype=torch.int64),
++        num_decodes=batch_size,
++        num_decode_tokens=batch_size * next_n,
++        num_prefills=0,
++        num_prefill_tokens=0,
++        decode=decode_meta,
++    )
++
++    num_tokens = batch_size * next_n
++    hidden_states = torch.zeros((num_tokens, 16), dtype=torch.bfloat16)
++    kv_cache = torch.zeros((4, 64, head_dim + 4), dtype=torch.uint8)
++    q_quant = torch.zeros((num_tokens, num_heads, head_dim), dtype=torch.float8_e4m3fn)
++    weights = torch.ones((num_tokens, num_heads), dtype=torch.float32)
++    topk_buf = torch.full((num_tokens, topk_tokens), -1, dtype=torch.int32)
++
++    with set_forward_context(
++        {prefix: meta}, VllmConfig(device_config=DeviceConfig(device="cpu"))
++    ):
++        out = sai_mod.sparse_attn_indexer(
++            hidden_states=hidden_states,
++            k_cache_prefix=prefix,
++            kv_cache=kv_cache,
++            q_quant=q_quant,
++            q_scale=None,
++            k=None,
++            weights=weights,
++            quant_block_size=128,
++            scale_fmt="ue8m0",
++            topk_tokens=topk_tokens,
++            head_dim=head_dim,
++            max_model_len=max_model_len,
++            total_seq_lens=64,
++            topk_indices_buffer=topk_buf,
++            skip_k_cache_insert=True,
++            use_pcp=False,
++            pcp_shard_decode_requests=False,
++            dense_mha_metadata_layer_name="",
++            topk_backend="torch",
++        )
++
++    assert captured["route"] == ("deep_gemm" if deep_gemm_arch else "triton")
++    assert captured["q_shape"] == (batch_size, next_n, num_heads, head_dim)
++    assert captured["context_lens_shape"] == (batch_size, next_n)
++    assert captured["max_model_len"] == max_model_len
++    # Torch topk selected the highest 4 indices in [0, seq_len) per row.
++    assert out[0].tolist() == [8, 7, 6, 5]
++    assert out[1].tolist() == [9, 8, 7, 6]
++    assert out[2].tolist() == [10, 9, 8, 7]
++    assert out[3].tolist() == [11, 10, 9, 8]
++
++
++class _DeepGemmReached(Exception):
++    pass
++
++
++@pytest.mark.parametrize("deep_gemm_arch", [False, True])
++def test_sparse_attn_indexer_prefill_dispatch_uses_triton_compressed_logits(
++    monkeypatch, deep_gemm_arch
++):
++    """Without a DeepGEMM arch, CUDA prefill routes to `fp8_mqa_logits_triton`
++    with compressed `row_ends = cu_seqlen_ke - cu_seqlen_ks` and
++    `row_starts=None`. A DeepGEMM arch keeps DeepGEMM even with
++    `VLLM_USE_DEEP_GEMM=0`."""
++    _patch_cuda_indexer_platform(monkeypatch, deep_gemm_arch)
++
++    def _fake_deep_gemm_prefill(*args, **kwargs):
++        raise _DeepGemmReached
++
++    monkeypatch.setattr(sai_mod, "fp8_fp4_mqa_logits", _fake_deep_gemm_prefill)
++
++    captured: dict[str, object] = {}
++
++    def _fake_prefill_triton(q, kv, weights, cu_ks, cu_ke, max_seqlen_k):
++        captured["q_shape"] = tuple(q.shape)
++        captured["k_shape"] = tuple(kv[0].shape)
++        captured["k_scale_shape"] = tuple(kv[1].shape)
++        captured["max_seqlen_k"] = max_seqlen_k
++        return (
++            torch.arange(max_seqlen_k, dtype=torch.float32)
++            .unsqueeze(0)
++            .expand(q.shape[0], -1)
++            .contiguous()
++        )
++
++    monkeypatch.setattr(sai_mod, "fp8_mqa_logits_triton", _fake_prefill_triton)
++
++    def _fake_top_k_per_row_prefill(
++        logits, row_starts, row_ends, indices, num_rows, stride0, stride1, topk
++    ):
++        captured["row_starts"] = row_starts.tolist()
++        captured["row_ends"] = row_ends.tolist()
++        for r in range(num_rows):
++            s = int(row_starts[r].item())
++            e = int(row_ends[r].item())
++            valid_len = max(0, e - s)
++            k_take = min(valid_len, topk)
++            if k_take > 0:
++                vals = logits[r, s:e]
++                top = vals.topk(k_take).indices.to(torch.int32)
++                indices[r, :k_take] = top
++            if k_take < topk:
++                indices[r, k_take:] = -1
++
++    monkeypatch.setattr(
++        "vllm.model_executor.layers.indexer_topk.ops.top_k_per_row_prefill",
++        _fake_top_k_per_row_prefill,
++    )
++
++    class _FakeWorkspace:
++        def get_simultaneous(self, *specs):
++            return [torch.zeros(shape, dtype=dtype) for shape, dtype in specs]
++
++    monkeypatch.setattr(sai_mod, "current_workspace_manager", lambda: _FakeWorkspace())
++
++    num_tokens, num_heads, head_dim = 3, 32, 128
++    max_seqlen_k = 10
++    topk_tokens = 4
++    prefix = "layer.0.indexer.k_cache"
++
++    chunk = indexer_mod.DeepseekV32IndexerPrefillChunkMetadata(
++        block_table=torch.zeros((1, 2), dtype=torch.int32),
++        cu_seqlen_ks=torch.tensor([2, 2, 2], dtype=torch.int32),
++        cu_seqlen_ke=torch.tensor([5, 8, 12], dtype=torch.int32),
++        cu_seq_lens=torch.tensor([0, 12], dtype=torch.int32),
++        token_to_seq=torch.zeros((12,), dtype=torch.int32),
++        token_start=0,
++        token_end=num_tokens,
++        num_reqs=1,
++        total_seq_lens=12,
++        max_seqlen_k=max_seqlen_k,
++        skip_kv_gather=True,
++        local_cu_seq_lens=torch.tensor([0, 12], dtype=torch.int32),
++        local_total_seq_lens=12,
++        max_local_total_seq_lens=12,
++    )
++    meta = indexer_mod.DeepseekV32IndexerMetadata(
++        seq_lens=torch.tensor([12], dtype=torch.int32),
++        max_seq_len=12,
++        slot_mapping=torch.arange(num_tokens, dtype=torch.int64),
++        num_decodes=0,
++        num_decode_tokens=0,
++        num_prefills=1,
++        num_prefill_tokens=num_tokens,
++        prefill=indexer_mod.DeepseekV32IndexerPrefillMetadata(
++            chunks=[chunk], max_prefill_seq_len=12
++        ),
++    )
++
++    hidden_states = torch.zeros((num_tokens, 16), dtype=torch.bfloat16)
++    kv_cache = torch.zeros((2, 64, head_dim + 4), dtype=torch.uint8)
++    q_quant = torch.zeros((num_tokens, num_heads, head_dim), dtype=torch.float8_e4m3fn)
++    weights = torch.ones((num_tokens, num_heads), dtype=torch.float32)
++    topk_buf = torch.full((num_tokens, topk_tokens), -1, dtype=torch.int32)
++
++    with (
++        set_forward_context(
++            {prefix: meta}, VllmConfig(device_config=DeviceConfig(device="cpu"))
++        ),
++        pytest.raises(_DeepGemmReached) if deep_gemm_arch else contextlib.nullcontext(),
++    ):
++        out = sai_mod.sparse_attn_indexer(
++            hidden_states=hidden_states,
++            k_cache_prefix=prefix,
++            kv_cache=kv_cache,
++            q_quant=q_quant,
++            q_scale=None,
++            k=None,
++            weights=weights,
++            quant_block_size=128,
++            scale_fmt="ue8m0",
++            topk_tokens=topk_tokens,
++            head_dim=head_dim,
++            max_model_len=256,
++            total_seq_lens=64,
++            topk_indices_buffer=topk_buf,
++            skip_k_cache_insert=True,
++            use_pcp=False,
++            pcp_shard_decode_requests=False,
++            dense_mha_metadata_layer_name="",
++            topk_backend="torch",
++        )
++    if deep_gemm_arch:
++        return
++
++    assert captured["q_shape"] == (num_tokens, num_heads, head_dim)
++    assert captured["k_shape"] == (12, head_dim)
++    assert captured["k_scale_shape"] == (12,)
++    assert captured["max_seqlen_k"] == max_seqlen_k
++    assert captured["row_starts"] == [0, 0, 0]
++    assert captured["row_ends"] == [3, 6, 10]
++    # Compressed lengths are [3, 6, 10]: row 0 has 3 valid entries + 1 sentinel (-1).
++    assert out[0].tolist() == [2, 1, 0, -1]
++    assert out[1].tolist() == [5, 4, 3, 2]
++    assert out[2].tolist() == [9, 8, 7, 6]
++
++
++# ---------------------------------------------------------------------------
++# CUDA GPU kernel parity tests (skipped on non-CUDA / ROCm / CPU)
++# ---------------------------------------------------------------------------
++
++
++@triton.jit
++def _test_e4m3_decode_kernel(in_ptr, out_ptr, n, BLOCK: tl.constexpr):
++    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = offs < n
++    vals = tl.load(in_ptr + offs, mask=mask, other=0)
++    tl.store(out_ptr + offs, e4m3_uint8_to_f32(vals), mask=mask)
++
++
++@triton.jit
++def _test_e4m3_encode_kernel(in_ptr, out_ptr, n, BLOCK: tl.constexpr):
++    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = offs < n
++    vals = tl.load(in_ptr + offs, mask=mask, other=0.0)
++    tl.store(out_ptr + offs, f32_to_e4m3_uint8(vals), mask=mask)
++
++
++@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
++def test_e4m3_software_codecs_bit_exact_gpu():
++    device = torch.device("cuda")
++    codes = torch.arange(256, dtype=torch.uint8, device=device)
++    dec = torch.empty(256, dtype=torch.float32, device=device)
++    _test_e4m3_decode_kernel[(1,)](codes, dec, 256, BLOCK=256)
++
++    ref_dec = codes.view(torch.float8_e4m3fn).to(torch.float32)
++    finite = ~torch.isnan(ref_dec)
++    assert torch.equal(dec[finite].view(torch.int32), ref_dec[finite].view(torch.int32))
++    assert torch.isnan(dec[~finite]).all()
++
++    pos = ref_dec[:127]
++    mids = (pos[:-1] + pos[1:]) * 0.5
++    specials = torch.tensor(
++        [
++            0.0,
++            -0.0,
++            448.0,
++            -448.0,
++            500.0,
++            -500.0,
++            float("inf"),
++            float("-inf"),
++            float("nan"),
++        ],
++        dtype=torch.float32,
++        device=device,
++    )
++    torch.manual_seed(0)
++    x = torch.cat(
++        [pos, -pos, mids, -mids, specials, torch.randn(4096, device=device) * 50.0]
++    )
++    enc = torch.empty(x.numel(), dtype=torch.uint8, device=device)
++    _test_e4m3_encode_kernel[(triton.cdiv(x.numel(), 256),)](
++        x, enc, x.numel(), BLOCK=256
++    )
++
++    ref_enc = x.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8)
++    non_nan = ~torch.isnan(x)
++    assert torch.equal(enc[non_nan], ref_enc[non_nan])
++    assert ((enc[~non_nan] & 0x7F) == 0x7F).all()
++
++
++@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
++@pytest.mark.parametrize("num_heads", [32, 64])
++@pytest.mark.parametrize("emulate_fp8", [True, False])
++def test_fp8_mqa_logits_triton_matches_reference(monkeypatch, num_heads, emulate_fp8):
++    if not emulate_fp8 and not current_platform.has_device_capability(89):
++        pytest.skip("native fp8e4nv requires SM89+")
++    monkeypatch.setattr(
++        "vllm.v1.attention.ops.mqa_logits_triton._should_emulate_fp8",
++        lambda: emulate_fp8,
++    )
++    torch.manual_seed(42)
++    device = torch.device("cuda")
++    num_rows, num_keys, head_dim = 17, 192, 128
++    max_seqlen_k = 140
++
++    q = (torch.randn(num_rows, num_heads, head_dim, device=device) * 2.0).to(
++        torch.float8_e4m3fn
++    )
++    k = (torch.randn(num_keys, head_dim, device=device) * 2.0).to(torch.float8_e4m3fn)
++    k_scale = torch.rand(num_keys, dtype=torch.float32, device=device) * 0.5 + 0.1
++    weights = torch.randn(num_rows, num_heads, dtype=torch.float32, device=device)
++
++    # Mix empty, short, ragged, and offset rows.
++    ks_list = [0, 0, 0, 5, 10, 32, 64, 64, 0, 12, 50, 50, 100, 0, 7, 19, 40]
++    ke_list = [0, 1, 17, 69, 145, 172, 192, 64, 133, 88, 190, 51, 192, 64, 71, 150, 180]
++    cu_ks = torch.tensor(ks_list, dtype=torch.int32, device=device)
++    cu_ke = torch.tensor(ke_list, dtype=torch.int32, device=device)
++
++    out = fp8_mqa_logits_triton(q, (k, k_scale), weights, cu_ks, cu_ke, max_seqlen_k)
++    ref = _ref_fp8_mqa_logits(q, k, k_scale, weights, cu_ks, cu_ke, max_seqlen_k)
++
++    assert out.shape == (num_rows, max_seqlen_k)
++    assert out.dtype == torch.float32
++    for i in range(num_rows):
++        length = max(0, min(ke_list[i] - ks_list[i], max_seqlen_k))
++        if length > 0:
++            torch.testing.assert_close(
++                out[i, :length], ref[i, :length], rtol=1e-2, atol=1e-2
++            )
++
++
++@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
++@pytest.mark.parametrize(
++    "next_n,use_2d_ctx", [(1, True), (2, True), (4, True), (2, False)]
++)
++@pytest.mark.parametrize("strided_cache", [False, True])
++def test_fp8_paged_mqa_logits_triton_matches_reference(
++    monkeypatch, next_n, use_2d_ctx, strided_cache
++):
++    # Exercise the SM80 software E4M3 path on every CUDA GPU.
++    monkeypatch.setattr(
++        "vllm.v1.attention.ops.mqa_logits_triton._should_emulate_fp8",
++        lambda: True,
++    )
++    torch.manual_seed(123)
++    device = torch.device("cuda")
++    batch_size, num_heads, head_dim = 3, 32, 128
++    block_size = 64
++    num_blocks = 12
++    max_model_len = 512
++
++    if strided_cache:
++        # Simulate multi-layer interleaved layout where stride(0) > block_size * (D+4).
++        backing = torch.zeros(
++            (num_blocks, 2, block_size, head_dim + 4), dtype=torch.uint8, device=device
++        )
++        kv_cache = backing[:, 0, :, :].unsqueeze(2)
++    else:
++        kv_cache = torch.zeros(
++            (num_blocks, block_size, 1, head_dim + 4), dtype=torch.uint8, device=device
++        )
++
++    # Populate each block with valid FP8 keys + FP32 scales in the exact CUDA layout.
++    k_fp8 = (torch.randn(num_blocks, block_size, head_dim, device=device) * 2.0).to(
++        torch.float8_e4m3fn
++    )
++    k_scales = (
++        torch.rand(num_blocks, block_size, dtype=torch.float32, device=device) + 0.1
++    )
++    for blk in range(num_blocks):
++        page_flat = kv_cache[blk].reshape(-1)
++        page_flat[: block_size * head_dim].copy_(
++            k_fp8[blk].view(torch.uint8).reshape(-1)
++        )
++        page_flat[block_size * head_dim : block_size * (head_dim + 4)].copy_(
++            k_scales[blk].view(torch.uint8).reshape(-1)
++        )
++
++    q = (torch.randn(batch_size, next_n, num_heads, head_dim, device=device) * 2.0).to(
++        torch.float8_e4m3fn
++    )
++    weights = torch.randn(
++        batch_size * next_n, num_heads, dtype=torch.float32, device=device
++    )
++    block_tables = torch.tensor(
++        [
++            [0, 3, 6, 9],
++            [1, 4, 7, 10],
++            [2, 5, 8, 11],
++        ],
++        dtype=torch.int32,
++        device=device,
++    )
++    base_lens = [15, 135, 200]
++    if use_2d_ctx:
++        ctx_lens = torch.tensor(
++            [
++                [max(0, bl - (next_n - 1 - n)) for n in range(next_n)]
++                for bl in base_lens
++            ],
++            dtype=torch.int32,
++            device=device,
++        )
++    else:
++        ctx_lens = torch.tensor(base_lens, dtype=torch.int32, device=device)
++
++    out = fp8_paged_mqa_logits_triton(
++        q, kv_cache, weights, ctx_lens, block_tables, max_model_len=max_model_len
++    )
++    ref = _ref_fp8_paged_mqa_logits(
++        q, kv_cache, weights, ctx_lens, block_tables, max_model_len=max_model_len
++    )
++
++    assert out.shape == (batch_size * next_n, max_model_len)
++    for b in range(batch_size):
++        for n in range(next_n):
++            row = b * next_n + n
++            seq_len = (
++                int(ctx_lens[b, n].item())
++                if use_2d_ctx
++                else max(0, base_lens[b] - (next_n - 1 - n))
++            )
++            torch.testing.assert_close(
++                out[row, :seq_len], ref[row, :seq_len], rtol=1e-2, atol=1e-2
++            )
++
++
++@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++@pytest.mark.parametrize("rope_dim", [64, 0])
++@pytest.mark.parametrize("num_heads", [8, 32])
++@pytest.mark.parametrize("num_kv_splits", [1, 4])
++def test_triton_mla_sparse_fwd_matches_reference(
++    dtype, rope_dim, num_heads, num_kv_splits
++):
++    torch.manual_seed(7)
++    device = torch.device("cuda")
++    kv_lora_rank = 512
++    dim_qk = kv_lora_rank + rope_dim
++    num_tokens = 5
++    num_kv_rows = 400
++    index_topk = 140  # deliberately non-power-of-2 / non-multiple of BLOCK_N=32
++    sm_scale = (dim_qk) ** -0.5
++
++    q = torch.randn(num_tokens, num_heads, dim_qk, dtype=dtype, device=device)
++    kv = torch.randn(num_kv_rows, dim_qk, dtype=dtype, device=device)
++    indices = torch.randint(
++        0, num_kv_rows, (num_tokens, index_topk), dtype=torch.int32, device=device
++    )
++    # Row 0: partially padded tail; Row 1: leading -1s; Row 2: all -1s (empty!).
++    indices[0, 50:] = -1
++    indices[1, :40] = -1
++    indices[2, :] = -1
++
++    out, lse = triton_mla_sparse_fwd(
++        q,
++        kv,
++        indices,
++        sm_scale=sm_scale,
++        kv_lora_rank=kv_lora_rank,
++        return_lse=True,
++        num_kv_splits=num_kv_splits,
++    )
++    ref_out, ref_lse = _ref_mla_sparse_fwd(q, kv, indices, sm_scale, kv_lora_rank)
++
++    assert out.dtype == dtype
++    assert lse is not None and lse.dtype == torch.float32
++    assert not torch.isnan(out).any()
++    # All-masked row must produce exact zeros and -inf LSE.
++    assert torch.equal(out[2], torch.zeros_like(out[2]))
++    assert torch.isneginf(lse[2]).all()
++
++    atol = 2e-2 if dtype == torch.bfloat16 else 5e-3
++    rtol = 2e-2 if dtype == torch.bfloat16 else 5e-3
++    torch.testing.assert_close(out, ref_out, rtol=rtol, atol=atol)
++    valid_rows = [0, 1, 3, 4]
++    torch.testing.assert_close(
++        lse[valid_rows], ref_lse[valid_rows], rtol=1e-2, atol=1e-2
++    )
++
++
++@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
++def test_triton_mla_sparse_cuda_graph_capture_and_replay(monkeypatch):
++    monkeypatch.setattr(
++        "vllm.v1.attention.ops.mqa_logits_triton._should_emulate_fp8",
++        lambda: True,
++    )
++    torch.manual_seed(99)
++    device = torch.device("cuda")
++    batch_size, next_n, idx_heads, idx_dim = 2, 1, 32, 128
++    block_size, num_blocks, max_model_len = 64, 8, 256
++
++    kv_idx = torch.zeros(
++        (num_blocks, block_size, 1, idx_dim + 4), dtype=torch.uint8, device=device
++    )
++    k_fp8 = torch.randn(num_blocks, block_size, idx_dim, device=device).to(
++        torch.float8_e4m3fn
++    )
++    k_scales = torch.ones(num_blocks, block_size, dtype=torch.float32, device=device)
++    for blk in range(num_blocks):
++        page_flat = kv_idx[blk].reshape(-1)
++        page_flat[: block_size * idx_dim].copy_(
++            k_fp8[blk].view(torch.uint8).reshape(-1)
++        )
++        page_flat[block_size * idx_dim : block_size * (idx_dim + 4)].copy_(
++            k_scales[blk].view(torch.uint8).reshape(-1)
++        )
++
++    q_idx = torch.randn(batch_size, next_n, idx_heads, idx_dim, device=device).to(
++        torch.float8_e4m3fn
++    )
++    w_idx = torch.randn(batch_size, idx_heads, dtype=torch.float32, device=device)
++    bt = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]], dtype=torch.int32, device=device)
++    ctx_lens = torch.tensor([[80], [110]], dtype=torch.int32, device=device)
++
++    q_mla = torch.randn(batch_size, 16, 576, dtype=torch.bfloat16, device=device)
++    kv_mla = torch.randn(256, 576, dtype=torch.bfloat16, device=device)
++    topk_idx = torch.randint(0, 256, (batch_size, 64), dtype=torch.int32, device=device)
++
++    # Warmup before capture.
++    fp8_paged_mqa_logits_triton(q_idx, kv_idx, w_idx, ctx_lens, bt, max_model_len)
++    triton_mla_sparse_fwd(q_mla, kv_mla, topk_idx, sm_scale=576**-0.5, return_lse=True)
++
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        logits_out = fp8_paged_mqa_logits_triton(
++            q_idx, kv_idx, w_idx, ctx_lens, bt, max_model_len
++        )
++        attn_out, lse_out = triton_mla_sparse_fwd(
++            q_mla, kv_mla, topk_idx, sm_scale=576**-0.5, return_lse=True
++        )
++
++    # Replay with different device-side lengths and indices.
++    ctx_lens.copy_(torch.tensor([[140], [30]], dtype=torch.int32, device=device))
++    topk_idx.copy_(
++        torch.randint(0, 256, (batch_size, 64), dtype=torch.int32, device=device)
++    )
++    graph.replay()
++    torch.accelerator.synchronize()
++
++    ref_logits = _ref_fp8_paged_mqa_logits(
++        q_idx, kv_idx, w_idx, ctx_lens, bt, max_model_len
++    )
++    ref_attn, ref_lse = _ref_mla_sparse_fwd(q_mla, kv_mla, topk_idx, 576**-0.5, 512)
++    torch.testing.assert_close(
++        logits_out[0, :140], ref_logits[0, :140], rtol=1e-2, atol=1e-2
++    )
++    torch.testing.assert_close(
++        logits_out[1, :30], ref_logits[1, :30], rtol=1e-2, atol=1e-2
++    )
++    torch.testing.assert_close(attn_out, ref_attn, rtol=2e-2, atol=2e-2)
++    assert lse_out is not None
++    torch.testing.assert_close(lse_out, ref_lse, rtol=1e-2, atol=1e-2)
++
++
++def _ref_rope_2d(
++    x: torch.Tensor,
++    pos: torch.Tensor,
++    cos_sin: torch.Tensor,
++    interleave: bool,
++) -> torch.Tensor:
++    rot = cos_sin.shape[-1]
++    half = rot // 2
++    cs = cos_sin[pos.long()].unsqueeze(1)
++    cos, sin = cs[..., :half], cs[..., half:]
++    out = x.float().clone()
++    r = out[..., :rot]
++    if interleave:
++        x1, x2 = r[..., 0::2].clone(), r[..., 1::2].clone()
++        r[..., 0::2] = x1 * cos - x2 * sin
++        r[..., 1::2] = x2 * cos + x1 * sin
++    else:
++        x1, x2 = r[..., :half].clone(), r[..., half:].clone()
++        r[..., :half] = x1 * cos - x2 * sin
++        r[..., half:] = x2 * cos + x1 * sin
++    return out
++
++
++def _fp8_max_ulp_diff(a: torch.Tensor, b: torch.Tensor) -> int:
++    def _ordered_key(t: torch.Tensor) -> torch.Tensor:
++        u = t.contiguous().view(torch.uint8).to(torch.int64)
++        return torch.where(u >= 0x80, 0xFF - u, u + 0x80)
++
++    return int((_ordered_key(a) - _ordered_key(b)).abs().max().item())
++
++
++@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
++@pytest.mark.parametrize(
++    "has_indexer,index_rope_interleave",
++    [(True, False), (True, True), (False, False)],
++)
++def test_fused_q_sm80_emulate_fp8_bf16_query_path(
++    monkeypatch, has_indexer: bool, index_rope_interleave: bool
++):
++    """Regression test for SM80 engine init failure in `_fused_q_kernel`:
++    with `quantize_mqa=False` and SM < 8.9 (`EMULATE_FP8=True`), Triton must
++    compile without `fp8e4nv` casts and produce accurate RoPE + indexer FP8
++    outputs.
++    """
++    monkeypatch.setattr(
++        current_platform,
++        "has_device_capability",
++        lambda cap, device_id=0: cap <= 80,
++    )
++    torch.manual_seed(11)
++    device = torch.device("cuda")
++    num_tokens, num_q_heads, rope_dim, kv_lora_rank = 7, 16, 64, 512
++    num_idx_heads, idx_head_dim = 32, 128
++    max_pos = 128
++
++    positions = torch.arange(num_tokens, dtype=torch.int64, device=device)
++    q_pe = torch.randn(
++        num_tokens, num_q_heads, rope_dim, dtype=torch.bfloat16, device=device
++    )
++    ql_nope = torch.randn(
++        num_tokens, num_q_heads, kv_lora_rank, dtype=torch.bfloat16, device=device
++    )
++    q_scale = torch.tensor([1.0], dtype=torch.float32, device=device)
++
++    half = rope_dim // 2
++    inv_freq = 1.0 / (
++        10000.0 ** (torch.arange(0, half, dtype=torch.float32, device=device) / half)
++    )
++    t = torch.arange(max_pos, dtype=torch.float32, device=device)
++    freqs = torch.einsum("i,j->ij", t, inv_freq)
++    cos_sin = torch.cat([freqs.cos(), freqs.sin()], dim=-1)
++
++    index_q = (
++        torch.randn(
++            num_tokens,
++            num_idx_heads,
++            idx_head_dim,
++            dtype=torch.bfloat16,
++            device=device,
++        )
++        if has_indexer
++        else None
++    )
++    index_weights = (
++        torch.randn(num_tokens, num_idx_heads, dtype=torch.float32, device=device)
++        if has_indexer
++        else None
++    )
++    softmax_scale = idx_head_dim**-0.5
++    head_scale = num_idx_heads**-0.5
++
++    iq_fp8, iw_out, mqa_q = dsv32_kernels.fused_q(
++        positions,
++        q_pe,
++        cos_sin,
++        index_q,
++        cos_sin if has_indexer else None,
++        ql_nope,
++        q_scale,
++        index_weights,
++        softmax_scale,
++        head_scale,
++        has_indexer=has_indexer,
++        index_rope_interleave=index_rope_interleave,
++        quantize_mqa=False,
++    )
++
++    assert mqa_q.shape == q_pe.shape
++    assert mqa_q.dtype == torch.bfloat16
++    assert not torch.isnan(mqa_q).any()
++    ref_q_pe = _ref_rope_2d(q_pe, positions, cos_sin, interleave=True)
++    torch.testing.assert_close(mqa_q.float(), ref_q_pe, rtol=1e-2, atol=1e-2)
++
++    if has_indexer:
++        assert index_q is not None and index_weights is not None
++        assert iq_fp8.shape == index_q.shape
++        assert iq_fp8.dtype == current_platform.fp8_dtype()
++        assert not torch.isnan(iq_fp8.float()).any()
++        ref_iq = _ref_rope_2d(
++            index_q, positions, cos_sin, interleave=index_rope_interleave
++        )
++        amax = ref_iq.abs().amax(dim=-1, keepdim=True)
++        fp8_max = (
++            224.0 if current_platform.fp8_dtype() == torch.float8_e4m3fnuz else 448.0
++        )
++        scale = torch.exp2(
++            torch.ceil(torch.log2(torch.clamp(amax, min=1e-4) / fp8_max))
++        )
++        ref_iq_fp8 = (ref_iq / scale).to(current_platform.fp8_dtype())
++        assert _fp8_max_ulp_diff(iq_fp8, ref_iq_fp8) <= 1
++        ref_iw = index_weights * scale.squeeze(-1) * softmax_scale * head_scale
++        torch.testing.assert_close(iw_out, ref_iw, rtol=1e-3, atol=1e-3)
+diff --git a/vllm/model_executor/layers/sparse_attn_indexer.py b/vllm/model_executor/layers/sparse_attn_indexer.py
+index eb1f3df9bf909e12574687ba5ae90e7a061c42a6..d64c93bdf7e7edab26b6b06082b56ac46fd207f4 100644
+--- a/vllm/model_executor/layers/sparse_attn_indexer.py
++++ b/vllm/model_executor/layers/sparse_attn_indexer.py
+@@ -85,7 +85,15 @@ from vllm.v1.attention.backends.mla.indexer import (
+     dense_logits_rows,
+ )
+ from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
+-from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
++from vllm.v1.attention.ops.common import (
++    f32_to_e4m3_uint8,
++    pack_seq_triton,
++    unpack_seq_triton,
++)
++from vllm.v1.attention.ops.mqa_logits_triton import (
++    fp8_mqa_logits_triton,
++    fp8_paged_mqa_logits_triton,
++)
+ from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+ from vllm.v1.worker.workspace import current_workspace_manager
+ 
+@@ -281,6 +289,7 @@ def _fused_indexer_q_rope_quant_kernel(
+     fp8_min: tl.constexpr,
+     fp8_max: tl.constexpr,
+     is_neox: tl.constexpr,
++    EMULATE_FP8: tl.constexpr,
+ ):
+     token = tl.program_id(0)
+     head = tl.program_id(1)
+@@ -312,28 +321,25 @@ def _fused_indexer_q_rope_quant_kernel(
+     # e8m0 format
+     q_scale = tl.math.exp2(tl.ceil(tl.log2(scale_raw)))
+ 
++    r0_scaled = tl.clamp(r0 / q_scale, fp8_min, fp8_max)
++    r1_scaled = tl.clamp(r1 / q_scale, fp8_min, fp8_max)
++    q_nope_scaled = tl.clamp(q_nope / q_scale, fp8_min, fp8_max)
++    if EMULATE_FP8:
++        r0_out = f32_to_e4m3_uint8(r0_scaled)
++        r1_out = f32_to_e4m3_uint8(r1_scaled)
++        q_nope_out = f32_to_e4m3_uint8(q_nope_scaled)
++    else:
++        r0_out = r0_scaled.to(q_fp8.dtype.element_ty)
++        r1_out = r1_scaled.to(q_fp8.dtype.element_ty)
++        q_nope_out = q_nope_scaled.to(q_fp8.dtype.element_ty)
++
+     if is_neox:
+-        tl.store(
+-            out_base + offs32,
+-            tl.clamp(r0 / q_scale, fp8_min, fp8_max).to(q_fp8.dtype.element_ty),
+-        )
+-        tl.store(
+-            out_base + 32 + offs32,
+-            tl.clamp(r1 / q_scale, fp8_min, fp8_max).to(q_fp8.dtype.element_ty),
+-        )
++        tl.store(out_base + offs32, r0_out)
++        tl.store(out_base + 32 + offs32, r1_out)
+     else:
+-        tl.store(
+-            out_base + offs32 * 2,
+-            tl.clamp(r0 / q_scale, fp8_min, fp8_max).to(q_fp8.dtype.element_ty),
+-        )
+-        tl.store(
+-            out_base + offs32 * 2 + 1,
+-            tl.clamp(r1 / q_scale, fp8_min, fp8_max).to(q_fp8.dtype.element_ty),
+-        )
+-    tl.store(
+-        out_base + 64 + offs64,
+-        tl.clamp(q_nope / q_scale, fp8_min, fp8_max).to(q_fp8.dtype.element_ty),
+-    )
++        tl.store(out_base + offs32 * 2, r0_out)
++        tl.store(out_base + offs32 * 2 + 1, r1_out)
++    tl.store(out_base + 64 + offs64, q_nope_out)
+ 
+     weight = tl.load(weights + token * weights_s0 + head * weights_s1).to(tl.float32)
+     tl.store(
+@@ -360,6 +366,10 @@ def fused_indexer_q_rope_quant(
+     q_fp8 = torch.empty_like(q, dtype=current_platform.fp8_dtype())
+     weights_out = torch.empty_like(weights, dtype=torch.float32)
+     fp8_min, fp8_max = get_fp8_min_max()
++    emulate_fp8 = (
++        current_platform.is_cuda() and not current_platform.has_device_capability(89)
++    )
++    q_fp8_arg = q_fp8.view(torch.uint8) if emulate_fp8 else q_fp8
+     _fused_indexer_q_rope_quant_kernel[(q.shape[0], q.shape[1])](
+         positions,
+         q,
+@@ -367,9 +377,9 @@ def fused_indexer_q_rope_quant(
+         q.stride(1),
+         cos_sin_cache,
+         cos_sin_cache.stride(0),
+-        q_fp8,
+-        q_fp8.stride(0),
+-        q_fp8.stride(1),
++        q_fp8_arg,
++        q_fp8_arg.stride(0),
++        q_fp8_arg.stride(1),
+         weights,
+         weights.stride(0),
+         weights.stride(1),
+@@ -381,6 +391,7 @@ def fused_indexer_q_rope_quant(
+         fp8_min=fp8_min,
+         fp8_max=fp8_max,
+         is_neox=is_neox,
++        EMULATE_FP8=emulate_fp8,
+         num_warps=1,
+     )
+     return q_fp8, weights_out
+@@ -598,6 +609,16 @@ def dcp_shardq_context(
+     return mla_layer_name, gathered_context
+ 
+ 
++def _use_triton_mqa_logits() -> bool:
++    """True where DeepGEMM cannot run the MQA logits: no DeepGEMM arch (e.g.
++    SM80/SM86/SM89) or no `deep_gemm` package. Like main, this ignores
++    `VLLM_USE_DEEP_GEMM` and the nvcc check, so DeepGEMM GPUs keep DeepGEMM.
++    """
++    return current_platform.is_cuda() and not (
++        current_platform.support_deep_gemm() and has_deep_gemm()
++    )
++
++
+ def should_skip_indexer_scoring(
+     mla_metadata: object, cudagraph_runtime_mode: CUDAGraphMode
+ ) -> bool:
+@@ -1077,6 +1098,26 @@ def sparse_attn_indexer(
+                             )
+                         row_starts = cu_seqlen_ks[rows]
+                         row_ends = cu_seqlen_ke[rows]
++                    elif _use_triton_mqa_logits():
++                        if (
++                            use_fp4_cache
++                            or q_scale_slice is not None
++                            or mqa_logits_use_mx_scales()
++                        ):
++                            raise RuntimeError(
++                                "Triton fp8_mqa_logits fallback does not support "
++                                "FP4 or MX-scaled indexer caches; DeepGEMM is "
++                                "required."
++                            )
++                        row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
++                        logits = fp8_mqa_logits_triton(
++                            q_slice_cast[rows],
++                            (k_quant_cast, k_scale_cast),
++                            prefill_weights[tokens],
++                            cu_seqlen_ks[rows],
++                            cu_seqlen_ke[rows],
++                            chunk.max_seqlen_k,
++                        )
+                     else:
+                         q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
+                             q_slice_cast[rows],
+@@ -1203,6 +1244,18 @@ def sparse_attn_indexer(
+                 padded_q_scale = pack_seq_triton(
+                     q_scale[:num_decode_tokens], decode_lens, pad_value=0
+                 )
++            elif (
++                current_platform.is_cuda()
++                and not current_platform.has_device_capability(89)
++            ):
++                # SM < 8.9 cannot compile Triton float8e4nv stores; pack raw
++                # uint8 bytes with 0x00 (+0.0 in E4M3FN).
++                padded_q_quant_decode_tokens = pack_seq_triton(
++                    q_quant[:num_decode_tokens].view(torch.uint8),
++                    decode_lens,
++                    pad_value=0,
++                ).view(q_quant.dtype)
++                padded_q_scale = None
+             else:
+                 padded_q_quant_decode_tokens = pack_seq_triton(
+                     q_quant[:num_decode_tokens], decode_lens
+@@ -1334,6 +1387,25 @@ def sparse_attn_indexer(
+                     decode_metadata.schedule_metadata,
+                     decode_width,
+                 )
++        elif _use_triton_mqa_logits():
++            if (
++                use_fp4_cache
++                or padded_q_scale is not None
++                or mqa_logits_use_mx_scales()
++            ):
++                raise RuntimeError(
++                    "Triton fp8_paged_mqa_logits fallback does not support "
++                    "FP4 or MX-scaled indexer caches; DeepGEMM is required."
++                )
++            logits = fp8_paged_mqa_logits_triton(
++                padded_q_quant_cast,
++                kv_cache,
++                weights[:num_padded_tokens],
++                seq_lens,
++                decode_metadata.block_table,
++                max_model_len=decode_width,
++                indices=decode_metadata.indices,
++            )
+         else:
+             padded_q_scale, decode_weights = mqa_logits_mx_inputs(
+                 padded_q_quant_cast,
+@@ -1569,10 +1641,17 @@ class SparseAttnIndexer(CustomOp):
+             )
+             if workspace is not None:
+                 self.dcp_direct_topk_max_rows = max_rows
+-        if current_platform.is_cuda() and not has_deep_gemm():
++        # The Triton fallback reads only FP8 caches with fp32 scales; FP4 and
++        # SM100 MX-scaled caches need DeepGEMM. Gate on the package, not the
++        # arch: the DeepSeek-V4.1 Ampere subclass runs FP4 on SM80 itself.
++        if (
++            current_platform.is_cuda()
++            and not has_deep_gemm()
++            and (use_fp4_cache or mqa_logits_use_mx_scales())
++        ):
+             raise RuntimeError(
+-                "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
+-                "the current vLLM environment."
++                "Sparse Attention Indexer with FP4 or MX-scaled (SM100) cache "
++                "requires DeepGEMM support in the current vLLM environment."
+             )
+ 
+         if vllm_config.kernel_config.enable_jit_warmup:
+@@ -1581,10 +1660,14 @@ class SparseAttnIndexer(CustomOp):
+                 _UNPACK_SEQ_TRITON_KERNEL,
+             )
+ 
+-            pack_dtype = torch.uint8 if use_fp4_cache else current_platform.fp8_dtype()
++            pack_as_uint8 = use_fp4_cache or (
++                current_platform.is_cuda()
++                and not current_platform.has_device_capability(89)
++            )
++            pack_dtype = torch.uint8 if pack_as_uint8 else current_platform.fp8_dtype()
+             _PACK_SEQ_TRITON_KERNEL.register_warmup(
+                 dtype=pack_dtype,
+-                pad_value=0 if use_fp4_cache else -float("inf"),
++                pad_value=0 if pack_as_uint8 else -float("inf"),
+             )
+             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
+ 
+diff --git a/vllm/models/deepseek_v32/common/kernels.py b/vllm/models/deepseek_v32/common/kernels.py
+index 5db6210877b4c0f46975bb74bb0f7e4875031171..709471a6b8242b2de7f7d919cff481f2eac34713 100644
+--- a/vllm/models/deepseek_v32/common/kernels.py
++++ b/vllm/models/deepseek_v32/common/kernels.py
+@@ -7,7 +7,7 @@ import torch
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
+-from vllm.v1.attention.ops.common import pack_ue8m0_x4
++from vllm.v1.attention.ops.common import f32_to_e4m3_uint8, pack_ue8m0_x4
+ from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+ 
+ # Cache of tiny 1-element dummy tensors (per device, dtype) reused by the
+@@ -61,17 +61,28 @@ def _get_cos_sin(
+ 
+ 
+ @triton.jit
+-def _fp8_ue8m0_quantize(vals, FP8_MAX: tl.constexpr, USE_FNUZ: tl.constexpr):
++def _fp8_ue8m0_quantize(
++    vals,
++    FP8_MAX: tl.constexpr,
++    USE_FNUZ: tl.constexpr,
++    EMULATE_FP8: tl.constexpr = False,
++):
+     """Quantize float32 values to FP8 E4M3 with a ue8m0 (power-of-2) scale.
+ 
+     Returns (fp8_vals, scale) so the caller can store them or reuse the scale.
++    When `EMULATE_FP8` is True (CUDA SM < 8.9), returns `uint8` E4M3FN bytes
++    without emitting `tl.float8e4nv` instructions.
+     """
+     vals = vals.to(tl.float32)
+     amax = tl.max(tl.abs(vals))
+     scale = tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX)
+     scale = tl.math.exp2(tl.math.ceil(tl.math.log2(scale)))
+-    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+-    fp8_vals = tl.div_rn(vals, scale).to(fp8_dtype)
++    scaled = tl.div_rn(vals, scale)
++    if EMULATE_FP8:
++        fp8_vals = f32_to_e4m3_uint8(scaled)
++    else:
++        fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
++        fp8_vals = scaled.to(fp8_dtype)
+     return fp8_vals, scale
+ 
+ 
+@@ -92,8 +103,9 @@ def _fp8_quant_and_cache_write(
+     MX_SCALE: tl.constexpr,
+     FP8_MAX: tl.constexpr,
+     USE_FNUZ: tl.constexpr,
++    EMULATE_FP8: tl.constexpr = False,
+ ):
+-    k_fp8, scale = _fp8_ue8m0_quantize(vals, FP8_MAX, USE_FNUZ)
++    k_fp8, scale = _fp8_ue8m0_quantize(vals, FP8_MAX, USE_FNUZ, EMULATE_FP8)
+ 
+     block_idx = slot_idx // cache_block_size
+     block_offset = slot_idx % cache_block_size
+@@ -269,13 +281,13 @@ def _fused_norm_rope_kernel(
+     USE_PDL: tl.constexpr,
+     FP8_MAX: tl.constexpr,
+     USE_FNUZ: tl.constexpr,
++    EMULATE_FP8: tl.constexpr = False,
+ ):
+     tok_idx = tl.program_id(0).to(tl.int64)
+     pid = tl.program_id(1)
+     if USE_PDL:
+         tl.extra.cuda.gdc_wait()
+         tl.extra.cuda.gdc_launch_dependents()
+-    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+     if pid == 3:
+         if not HAS_INDEXER:
+             # Shared layer: reuse the previous indexer layer's top-k; do not
+@@ -436,6 +448,7 @@ def _fused_norm_rope_kernel(
+                 # concat_and_cache_ds_mla kernel; floored to FLT_MIN.
+                 tile_scale = tl.maximum(tile_amax * (1.0 / FP8_MAX), 1e-4)
+                 tile_scale = tl.math.exp2(tl.math.ceil(tl.math.log2(tile_scale)))
++                fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+                 kv_c_fp8 = tl.reshape((kv_2d / tile_scale).to(fp8_dtype), (KV_DIM,))
+                 tl.store(mla_cache_ptr + byte_base + kv_block, kv_c_fp8)
+                 tile_off = tl.arange(0, MLA_NUM_TILES)
+@@ -455,6 +468,7 @@ def _fused_norm_rope_kernel(
+             )
+             # kv_c_normed (KV_DIM elements)
+             if MLA_CACHE_FP8:
++                fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+                 scale = 1.0
+                 if not SKIP_MLA_SCALE:
+                     scale = tl.load(mla_cache_scale_ptr)
+@@ -466,6 +480,7 @@ def _fused_norm_rope_kernel(
+                 tl.store(dst + kv_block, kv_c)
+             # k_pe_roped (from registers, interleaved layout)
+             if MLA_CACHE_FP8:
++                fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+                 tl.store(dst + KV_DIM + dim_off * 2, (r1 / scale).to(fp8_dtype))
+                 tl.store(dst + KV_DIM + dim_off * 2 + 1, (r2 / scale).to(fp8_dtype))
+             else:
+@@ -595,6 +610,7 @@ def _fused_norm_rope_kernel(
+                     INDEXER_CACHE_MX_SCALE,
+                     FP8_MAX,
+                     USE_FNUZ,
++                    EMULATE_FP8,
+                 )
+ 
+ 
+@@ -661,6 +677,7 @@ def fused_norm_rope(
+         slot_mapping = None
+ 
+     # --- Indexer K cache setup ---
++    emulate_fp8 = current_platform.is_cuda() and not current_platform.has_device_capability(89)
+     # (n_per_tile, d_per_tile, scale_lanes) of a paged MXFP4 cache, see
+     # RocmPagedMxfp4CacheLayout; (1, 1, 1) when the cache is FP8.
+     mxfp4_layout = (1, 1, 1)
+@@ -695,7 +712,7 @@ def fused_norm_rope(
+                 f"multiple of {_INDEXER_CACHE_BLOCK_TILE} for the shuffled layout"
+             )
+         idx_cache_stride = indexer_k_cache.stride(0)
+-        if indexer_k_cache.dtype == torch.uint8:
++        if indexer_k_cache.dtype == torch.uint8 and not emulate_fp8:
+             indexer_k_cache = indexer_k_cache.view(_FP8_DTYPE)
+         # The head tile is a byte count; the kernel indexes the cache in elements.
+         idx_cache_head_tile = (
+@@ -843,6 +860,7 @@ def fused_norm_rope(
+         INDEX_ROPE_INTERLEAVE=index_rope_interleave,
+         FP8_MAX=_FP8_MAX,
+         USE_FNUZ=_USE_FNUZ,
++        EMULATE_FP8=emulate_fp8,
+         **pdl_kwargs,
+     )
+     return q_c_out
+@@ -904,6 +922,7 @@ def _fused_q_kernel(
+     USE_PDL: tl.constexpr,
+     FP8_MAX: tl.constexpr,
+     USE_FNUZ: tl.constexpr,
++    EMULATE_FP8: tl.constexpr = False,
+ ):
+     tok_idx = tl.program_id(0).to(tl.int64)
+     pid = tl.program_id(1)
+@@ -911,38 +930,39 @@ def _fused_q_kernel(
+     if USE_PDL:
+         tl.extra.cuda.gdc_wait()
+         tl.extra.cuda.gdc_launch_dependents()
+-    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+ 
+     if pid == 2:
+         # ql_nope quantize + pack into the front of mqa_q_fp8. On the bf16
+         # query path ql_nope is consumed as-is (no pack), so skip entirely.
+-        if not QUANTIZE_MQA:
+-            return
+-        if 2 * head_idx >= NUM_Q_HEADS:
+-            return
++        # Nest under `if QUANTIZE_MQA:` rather than an early `return` so Triton
++        # prunes the `fp8e4nv` cast at compile time on SM < 8.9.
++        if QUANTIZE_MQA:
++            fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
++            if 2 * head_idx >= NUM_Q_HEADS:
++                return
+ 
+-        scale = tl.load(q_scale_ptr)
+-        for local_head in range(2):
+-            q_head_idx = head_idx * 2 + local_head
+-            if q_head_idx < NUM_Q_HEADS:
+-                ql_nope_off = tl.arange(0, QL_NOPE_BLOCK)
+-                ql_nope_mask = ql_nope_off < QL_NOPE_DIM
+-                ql_nope = tl.load(
+-                    ql_nope_ptr
+-                    + tok_idx * ql_nope_stride0
+-                    + q_head_idx * ql_nope_stride1
+-                    + ql_nope_off,
+-                    mask=ql_nope_mask,
+-                ).to(tl.float32)
+-                ql_nope_fp8 = (ql_nope / scale).to(fp8_dtype)
+-                tl.store(
+-                    mqa_q_fp8_ptr
+-                    + tok_idx * mqa_q_fp8_stride0
+-                    + q_head_idx * mqa_q_fp8_stride1
+-                    + ql_nope_off,
+-                    ql_nope_fp8,
+-                    mask=ql_nope_mask,
+-                )
++            scale = tl.load(q_scale_ptr)
++            for local_head in range(2):
++                q_head_idx = head_idx * 2 + local_head
++                if q_head_idx < NUM_Q_HEADS:
++                    ql_nope_off = tl.arange(0, QL_NOPE_BLOCK)
++                    ql_nope_mask = ql_nope_off < QL_NOPE_DIM
++                    ql_nope = tl.load(
++                        ql_nope_ptr
++                        + tok_idx * ql_nope_stride0
++                        + q_head_idx * ql_nope_stride1
++                        + ql_nope_off,
++                        mask=ql_nope_mask,
++                    ).to(tl.float32)
++                    ql_nope_fp8 = (ql_nope / scale).to(fp8_dtype)
++                    tl.store(
++                        mqa_q_fp8_ptr
++                        + tok_idx * mqa_q_fp8_stride0
++                        + q_head_idx * mqa_q_fp8_stride1
++                        + ql_nope_off,
++                        ql_nope_fp8,
++                        mask=ql_nope_mask,
++                    )
+         return
+     elif pid == 0:
+         # q_pe RoPE + quantize + pack into the tail of mqa_q_fp8.
+@@ -978,6 +998,7 @@ def _fused_q_kernel(
+                 r1 = x1 * cos - x2 * sin
+                 r2 = x2 * cos + x1 * sin
+                 if QUANTIZE_MQA:
++                    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+                     tl.store(
+                         mqa_q_fp8_ptr
+                         + tok_idx * mqa_q_fp8_stride0
+@@ -1075,7 +1096,9 @@ def _fused_q_kernel(
+                 index_q_e8m0,
+             )
+         else:
+-            index_q_fp8, index_q_scale = _fp8_ue8m0_quantize(index_q, FP8_MAX, USE_FNUZ)
++            index_q_fp8, index_q_scale = _fp8_ue8m0_quantize(
++                index_q, FP8_MAX, USE_FNUZ, EMULATE_FP8
++            )
+             tl.store(
+                 index_q_fp8_ptr
+                 + tok_idx * index_q_fp8_stride0
+@@ -1113,6 +1136,10 @@ def fused_q(
+ ]:
+     """Fuse the MQA-query and indexer-query RoPE/quantization.
+ 
++    All input tensors must have unit inner stride (`stride(-1) == 1`); outer
++    strides may be non-contiguous (e.g. column slices such as `kw[:, head_dim:]`
++    or split Q projections).
++
+     Returns `(index_q_fp8, index_weights_out, mqa_q)`. When `quantize_mqa`
+     is True (FlashInfer sparse, fp8 query) `mqa_q` is a single fp8 tensor
+     packing `[ql_nope; q_pe]`. When False (FlashMLA sparse, bf16 query) it is
+@@ -1123,11 +1150,23 @@ def fused_q(
+     `(packed e2m1 [T, H, D // 2], e8m0 scales as one int32 per head [T, H])`,
+     and the weights carry no query scale.
+     """
+-    assert positions.ndim == 1
++    assert positions.ndim == 1 and positions.stride(-1) == 1, (
++        f"positions must be 1D with unit stride, got shape={positions.shape}, "
++        f"stride={positions.stride()}"
++    )
+     assert positions.dtype == torch.int64
+-    assert q_pe.ndim == 3
+-    assert q_pe_cos_sin_cache.ndim == 2
+-    assert ql_nope.ndim == 3
++    assert q_pe.ndim == 3 and q_pe.stride(-1) == 1, (
++        f"q_pe must be 3D with unit inner stride, got shape={q_pe.shape}, "
++        f"stride={q_pe.stride()}"
++    )
++    assert q_pe_cos_sin_cache.ndim == 2 and q_pe_cos_sin_cache.stride(-1) == 1, (
++        "q_pe_cos_sin_cache must be 2D with unit inner stride, got "
++        f"shape={q_pe_cos_sin_cache.shape}, stride={q_pe_cos_sin_cache.stride()}"
++    )
++    assert ql_nope.ndim == 3 and ql_nope.stride(-1) == 1, (
++        f"ql_nope must be 3D with unit inner stride, got shape={ql_nope.shape}, "
++        f"stride={ql_nope.stride()}"
++    )
+     assert ql_nope.shape[:2] == q_pe.shape[:2]
+     assert q_scale.dtype == torch.float32 and q_scale.numel() == 1
+     num_tokens = positions.shape[0]
+@@ -1141,9 +1180,23 @@ def fused_q(
+         index_q = _dummy((1, 1, 1), q_pe.dtype, q_pe.device)
+         index_q_cos_sin_cache = q_pe_cos_sin_cache
+         index_weights = _dummy((1, 1), torch.float32, q_pe.device)
+-    assert index_q is not None and index_q.ndim == 3
+-    assert index_q_cos_sin_cache is not None
+-    assert index_weights is not None
++    assert index_q is not None and index_q.ndim == 3 and index_q.stride(-1) == 1, (
++        "index_q must be 3D with unit inner stride"
++    )
++    assert (
++        index_q_cos_sin_cache is not None
++        and index_q_cos_sin_cache.ndim == 2
++        and index_q_cos_sin_cache.stride(-1) == 1
++    ), "index_q_cos_sin_cache must be 2D with unit inner stride"
++    assert (
++        index_weights is not None
++        and index_weights.ndim == 2
++        and index_weights.stride(-1) == 1
++    ), (
++        "index_weights must be 2D with unit inner stride, got "
++        f"shape={None if index_weights is None else index_weights.shape}, "
++        f"stride={None if index_weights is None else index_weights.stride()}"
++    )
+     num_index_q_heads = index_q.shape[1]
+     index_q_head_dim = index_q.shape[2]
+     # fused_q is shared with the ROCm path, and the CuTeDSL module imports
+@@ -1221,6 +1274,10 @@ def fused_q(
+     pdl_kwargs = (
+         {"USE_PDL": use_pdl, "launch_pdl": True} if use_pdl else {"USE_PDL": use_pdl}
+     )
++    emulate_fp8 = current_platform.is_cuda() and not (
++        current_platform.has_device_capability(89)
++    )
++    index_q_fp8_arg = index_q_fp8.view(torch.uint8) if emulate_fp8 else index_q_fp8
+     _fused_q_kernel[(num_tokens, 3, grid_heads)](
+         positions,
+         q_pe,
+@@ -1237,10 +1294,10 @@ def fused_q(
+         index_q_cos_sin_cache,
+         index_q_cos_sin_cache.stride(0),
+         index_q_cos_sin_cache.shape[-1] // 2,
+-        index_q_fp8,
+-        index_q_fp8.stride(0),
+-        index_q_fp8.stride(1),
+-        index_q_scale,
++        index_q_fp8_arg,
++        index_q_fp8_arg.stride(0),
++        index_q_fp8_arg.stride(1),
++        index_q_scale if index_q_mxfp4 else index_q_fp8_arg,
+         index_q_scale.stride(0),
+         index_q_scale.stride(1),
+         index_q_head_dim,
+@@ -1268,6 +1325,7 @@ def fused_q(
+         INDEX_Q_MXFP4=index_q_mxfp4,
+         FP8_MAX=_FP8_MAX,
+         USE_FNUZ=_USE_FNUZ,
++        EMULATE_FP8=emulate_fp8,
+         **pdl_kwargs,
+         # num_warps=1 is optimal here: each program is a single 128-element
+         # rope+quant, so the kernel is program-count/occupancy bound, not
+diff --git a/vllm/platforms/cuda.py b/vllm/platforms/cuda.py
+index 20abcd2a7366ff573aacb499bb29e6b7d56a0de0..22c34768f977cc038c28a3f1a6cf20c565b0e829 100644
+--- a/vllm/platforms/cuda.py
++++ b/vllm/platforms/cuda.py
+@@ -127,11 +127,13 @@ def _get_backend_priorities(
+                 AttentionBackendEnum.FLASHMLA,
+                 AttentionBackendEnum.TRITON_MLA,
+                 *sparse_backends,
++                AttentionBackendEnum.TRITON_MLA_SPARSE,
+             ]
+         elif device_capability.major == 12:
+             return [
+                 AttentionBackendEnum.TRITON_MLA,
+                 AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM120,
++                AttentionBackendEnum.TRITON_MLA_SPARSE,
+             ]
+         else:
+             sparse_tail = [
+@@ -149,6 +151,7 @@ def _get_backend_priorities(
+                 AttentionBackendEnum.FLASHINFER_MLA,
+                 AttentionBackendEnum.TRITON_MLA,
+                 *sparse_tail,
++                AttentionBackendEnum.TRITON_MLA_SPARSE,
+             ]
+     else:
+         # SM100f defaults to FlashInfer for TRTLLM causal attention, but its non-causal
+diff --git a/vllm/v1/attention/backends/mla/indexer.py b/vllm/v1/attention/backends/mla/indexer.py
+index a95a173385373243f66ef7572212a38674ce8919..48682c93b42541a455c108a9581d20da8a2463b6 100644
+--- a/vllm/v1/attention/backends/mla/indexer.py
++++ b/vllm/v1/attention/backends/mla/indexer.py
+@@ -1893,9 +1893,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+             if seq_lens.dim() == 1:
+                 seq_lens = seq_lens.unsqueeze(-1)
+ 
+-            # DeepGEMM is required for the paged MQA logits on CUDA devices
++            # DeepGEMM schedule metadata is only needed when DeepGEMM runs paged
++            # MQA logits; non-DeepGEMM CUDA GPUs (e.g. SM80) use the Triton fallback.
+             schedule_metadata = self.scheduler_metadata_buffer
+-            if current_platform.is_cuda() and has_deep_gemm():
++            if (
++                current_platform.is_cuda()
++                and has_deep_gemm()
++                and current_platform.support_deep_gemm()
++            ):
+                 metadata = get_paged_mqa_logits_metadata(
+                     seq_lens,
+                     self.kv_cache_spec.num_states,
+@@ -1979,7 +1984,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+             decode.seq_lens.view(-1).copy_(metadata.seq_lens)
+         decode.decode_lens.fill_(1)
+ 
+-        if current_platform.is_cuda() and has_deep_gemm():
++        if (
++            current_platform.is_cuda()
++            and has_deep_gemm()
++            and current_platform.support_deep_gemm()
++        ):
+             # One slot per SM: drafts decode one token, so no KV multicast.
+             schedule_metadata = get_paged_mqa_logits_metadata(
+                 decode.seq_lens,
+diff --git a/vllm/v1/attention/backends/mla/triton_mla_sparse.py b/vllm/v1/attention/backends/mla/triton_mla_sparse.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0609398bd3fed64081aab776caf1d4d5008b6f1a
+--- /dev/null
++++ b/vllm/v1/attention/backends/mla/triton_mla_sparse.py
+@@ -0,0 +1,249 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Triton sparse MLA attention backend for CUDA SM80+ (including Ampere)."""
++
++from dataclasses import dataclass
++from typing import Any, ClassVar
++
++import torch
++
++from vllm.config import VllmConfig
++from vllm.config.cache import CacheDType
++from vllm.model_executor.layers.attention.sparse_mla_attention import (
++    SparseMLACommonImpl,
++    SparseMLACommonMetadata,
++    SparseMLACommonMetadataBuilder,
++)
++from vllm.platforms.interface import DeviceCapability
++from vllm.v1.attention.backend import (
++    AttentionBackend,
++    AttentionCGSupport,
++    AttentionLayer,
++    AttentionType,
++    MLAAttentionImpl,
++    MultipleOf,
++)
++from vllm.v1.attention.backends.mla.sparse_utils import (
++    align_blocks_to_rows,
++    flat_kv_row_view,
++)
++from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
++from vllm.v1.attention.ops.triton_mla_sparse import triton_mla_sparse_fwd
++from vllm.v1.kv_cache_interface import AttentionSpec
++
++
++class TritonMLASparseBackend(AttentionBackend):
++    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
++    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
++        "auto",
++        "float16",
++        "bfloat16",
++    ]
++
++    @staticmethod
++    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
++        return [MultipleOf(16)]
++
++    @classmethod
++    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
++        return align_blocks_to_rows(spec)
++
++    @staticmethod
++    def get_name() -> str:
++        return "TRITON_MLA_SPARSE"
++
++    @staticmethod
++    def get_builder_cls() -> type["TritonMLASparseMetadataBuilder"]:
++        return TritonMLASparseMetadataBuilder
++
++    @staticmethod
++    def get_impl_cls() -> type[MLAAttentionImpl[Any]]:
++        return TritonMLASparseImpl
++
++    @classmethod
++    def get_supported_head_sizes(cls) -> list[int]:
++        return [512, 576]
++
++    @classmethod
++    def is_mla(cls) -> bool:
++        return True
++
++    @classmethod
++    def is_sparse(cls) -> bool:
++        return True
++
++    @classmethod
++    def supports_batch_invariance(cls) -> bool:
++        return True
++
++    @classmethod
++    def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
++        return capability >= DeviceCapability(8, 0)
++
++    @classmethod
++    def supports_combination(
++        cls,
++        head_size: int,
++        dtype: torch.dtype,
++        kv_cache_dtype: CacheDType | None,
++        block_size: int | None,
++        use_mla: bool,
++        has_sink: bool,
++        use_sparse: bool,
++        use_mm_prefix: bool,
++        device_capability: DeviceCapability,
++    ) -> str | None:
++        if kv_cache_dtype not in (None, "auto", "float16", "bfloat16"):
++            return (
++                "TRITON_MLA_SPARSE supports only FP16/BF16 KV cache "
++                "(use --kv-cache-dtype auto/bfloat16/float16)"
++            )
++
++        from vllm.config import get_current_vllm_config_or_none
++
++        vllm_config = get_current_vllm_config_or_none()
++        if vllm_config is not None and vllm_config.model_config is not None:
++            if vllm_config.parallel_config.decode_context_parallel_size > 1:
++                return "TRITON_MLA_SPARSE does not support DCP"
++
++            hf_text_config = vllm_config.model_config.hf_text_config
++            if not hasattr(hf_text_config, "index_topk"):
++                return "TRITON_MLA_SPARSE requires a model with index_topk"
++            kv_lora_rank = getattr(hf_text_config, "kv_lora_rank", None)
++            qk_rope_head_dim = getattr(hf_text_config, "qk_rope_head_dim", None)
++            if kv_lora_rank != 512:
++                return (
++                    f"TRITON_MLA_SPARSE requires kv_lora_rank=512, got {kv_lora_rank}"
++                )
++            if qk_rope_head_dim not in (0, 64):
++                return (
++                    "TRITON_MLA_SPARSE requires qk_rope_head_dim in (0, 64), "
++                    f"got {qk_rope_head_dim}"
++                )
++        return None
++
++
++@dataclass
++class TritonMLASparseMetadata(SparseMLACommonMetadata):
++    pass
++
++
++class TritonMLASparseMetadataBuilder(
++    SparseMLACommonMetadataBuilder[TritonMLASparseMetadata]
++):
++    metadata_cls = TritonMLASparseMetadata
++    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
++
++    def __init__(
++        self,
++        kv_cache_spec: AttentionSpec,
++        layer_names: list[str],
++        vllm_config: VllmConfig,
++        device: torch.device,
++    ) -> None:
++        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
++
++        num_q_heads = self.model_config.get_num_attention_heads(
++            vllm_config.parallel_config
++        )
++        threshold = {16: 128, 32: 128, 64: 256, 128: 256}.get(num_q_heads, 256)
++        self._init_reorder_batch_threshold(threshold, supports_spec_as_decode=True)
++        self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
++
++    def update_draft_decode_metadata(self, metadata: SparseMLACommonMetadata) -> None:
++        num_tokens = metadata.num_decode_tokens
++        if num_tokens == 0:
++            return
++        compute_token_to_req_indices(
++            metadata.query_start_loc,
++            metadata.req_id_per_token,
++            num_tokens,
++            num_tokens,
++        )
++
++
++class TritonMLASparseImpl(SparseMLACommonImpl[TritonMLASparseMetadata]):
++    group_conversion_decode_only: ClassVar[bool] = True
++    lse_base_on_e: bool = True
++
++    def __init__(
++        self,
++        num_heads: int,
++        head_size: int,
++        scale: float,
++        num_kv_heads: int,
++        alibi_slopes: list[float] | None,
++        sliding_window: int | None,
++        kv_cache_dtype: str,
++        logits_soft_cap: float | None,
++        attn_type: str,
++        kv_sharing_target_layer_name: str | None,
++        topk_indices_buffer: torch.Tensor | None = None,
++        indexer: Any | None = None,
++        **mla_args: Any,
++    ) -> None:
++        if any([alibi_slopes, sliding_window, logits_soft_cap]):
++            raise NotImplementedError(
++                "TritonMLASparseImpl does not support alibi_slopes, "
++                "sliding_window, or logits_soft_cap."
++            )
++        if attn_type != AttentionType.DECODER:
++            raise NotImplementedError(
++                "TritonMLASparseImpl only supports decoder self-attention."
++            )
++        if kv_cache_dtype not in ("auto", "float16", "bfloat16"):
++            raise NotImplementedError(
++                "TritonMLASparseImpl supports only FP16/BF16 KV cache; "
++                f"got kv_cache_dtype={kv_cache_dtype!r}."
++            )
++
++        super().__init__(
++            num_heads,
++            head_size,
++            scale,
++            num_kv_heads,
++            alibi_slopes,
++            sliding_window,
++            kv_cache_dtype,
++            logits_soft_cap,
++            attn_type,
++            kv_sharing_target_layer_name,
++            indexer=indexer,
++            topk_indices_buffer=topk_indices_buffer,
++            **mla_args,
++        )
++        assert self.topk_indices_buffer is not None, (
++            "Indexer or topk_indices_buffer required for sparse MLA"
++        )
++        self.supports_quant_query_input = False
++
++    def _forward_mqa_kernel(
++        self,
++        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
++        kv_cache: torch.Tensor,
++        topk_indices: torch.Tensor,
++        valid_counts: torch.Tensor,
++        *,
++        layer: AttentionLayer,
++        block_size: int,
++        is_decode: bool,
++    ) -> tuple[torch.Tensor, torch.Tensor | None]:
++        if isinstance(q, tuple):
++            q_nope, q_rope = q
++            q_tensor = (
++                q_nope
++                if self.qk_rope_head_dim == 0
++                else torch.cat((q_nope, q_rope), dim=-1)
++            )
++        else:
++            q_tensor = q
++
++        kv_rows, _ = flat_kv_row_view(kv_cache, block_size)
++        return triton_mla_sparse_fwd(
++            q_tensor,
++            kv_rows,
++            topk_indices,
++            sm_scale=self.scale,
++            kv_lora_rank=self.kv_lora_rank,
++            return_lse=self.need_to_return_lse_for_decode,
++        )
+diff --git a/vllm/v1/attention/backends/registry.py b/vllm/v1/attention/backends/registry.py
+index 8e2aeea127776b9b23ead841ad82025db4037f21..7554056f8fa808ef838d7af29cc20f229eb846c6 100644
+--- a/vllm/v1/attention/backends/registry.py
++++ b/vllm/v1/attention/backends/registry.py
+@@ -99,6 +99,9 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
+         "FlashInferMLASparseSM90Backend"
+     )
+     TRITON_MLA = "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend"
++    TRITON_MLA_SPARSE = (
++        "vllm.v1.attention.backends.mla.triton_mla_sparse.TritonMLASparseBackend"
++    )
+     CUTLASS_MLA = "vllm.v1.attention.backends.mla.cutlass_mla.CutlassMLABackend"
+     FLASHMLA = "vllm.v1.attention.backends.mla.flashmla.FlashMLABackend"
+     FLASHMLA_SPARSE = (
+diff --git a/vllm/v1/attention/ops/common.py b/vllm/v1/attention/ops/common.py
+index 1fc7caa53ab183fc57c12515cf1d27c446caf1dd..d31f80b8dd927c566a75032a3b4778769ec654a5 100644
+--- a/vllm/v1/attention/ops/common.py
++++ b/vllm/v1/attention/ops/common.py
+@@ -161,6 +161,50 @@ def pack_ue8m0_x4(scale):
+     return ((scale.to(tl.int32, bitcast=True) >> 23) & 0xFF) * 0x01010101
+ 
+ 
++@triton.jit
++def e4m3_uint8_to_f32(code):
++    """Decode OCP E4M3FN bytes (`uint8`) to `float32` without native `fp8e4nv`.
++
++    Used on CUDA compute capability < 8.9 (e.g. SM80 Ampere) where Triton's
++    PTX backend does not support `tl.float8e4nv`. Handles normals, subnormals,
++    signed zero, and NaN without relying on FP32 subnormal multiplication.
++    """
++    c = code.to(tl.uint32)
++    sign_bit = (c & 0x80) << 24
++    exp = (c >> 3) & 0xF
++    mant = c & 0x7
++    normal_bits = sign_bit | ((exp + 120) << 23) | (mant << 20)
++    normal_val = normal_bits.to(tl.float32, bitcast=True)
++    sub_mag = mant.to(tl.float32) * (1.0 / 512.0)
++    sub_val = (sign_bit | sub_mag.to(tl.uint32, bitcast=True)).to(
++        tl.float32, bitcast=True
++    )
++    is_nan = (c & 0x7F) == 0x7F
++    nan_val = (sign_bit | 0x7FC00000).to(tl.float32, bitcast=True)
++    return tl.where(is_nan, nan_val, tl.where(exp == 0, sub_val, normal_val))
++
++
++@triton.jit
++def f32_to_e4m3_uint8(x):
++    """Encode `float32` to OCP E4M3FN bytes (`uint8`) without native `fp8e4nv`.
++
++    Saturating round-to-nearest-even matching
++    `x.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8)`.
++    """
++    x_f32 = x.to(tl.float32)
++    bits = x_f32.to(tl.uint32, bitcast=True)
++    sign = (bits >> 24) & 0x80
++    ax = tl.minimum(tl.abs(x_f32), 448.0)
++    abits = ax.to(tl.uint32, bitcast=True)
++    lsb = (abits >> 20) & 1
++    normal_code = ((abits + 0x7FFFF + lsb) >> 20) - 960
++    magic = 12582912.0  # 1.5 * 2^23
++    sub_code = (ax * 512.0 + magic).to(tl.uint32, bitcast=True) - 0x4B400000
++    mag_code = tl.where(ax >= 0.015625, normal_code, sub_code)
++    code = tl.where(x_f32 != x_f32, sign | 0x7F, sign | mag_code)
++    return code.to(tl.uint8)
++
++
+ def pack_seq_triton(
+     x: torch.Tensor,
+     lengths: torch.Tensor,
+diff --git a/vllm/v1/attention/ops/mqa_logits_triton.py b/vllm/v1/attention/ops/mqa_logits_triton.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..689286442def9356ed15037a3872eb8f77de10ff
+--- /dev/null
++++ b/vllm/v1/attention/ops/mqa_logits_triton.py
+@@ -0,0 +1,476 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Triton FP8 MQA logits kernels for DeepSeek Sparse Attention (DSA).
++
++Provides CUDA fallback implementations of `fp8_mqa_logits` (prefill) and
++`fp8_paged_mqa_logits` (decode) when DeepGEMM is unavailable or unsupported
++(such as NVIDIA SM80/SM86 Ampere GPUs).
++
++On compute capability < 8.9 (where Triton cannot emit native `fp8e4nv` PTX),
++FP8 E4M3FN bytes are decoded via integer bit manipulation to BF16 and reduced
++with BF16 tensor cores (`tl.dot(..., out_dtype=tl.float32)`).
++"""
++
++import torch
++
++from vllm.platforms import current_platform
++from vllm.triton_utils import tl, triton
++from vllm.utils.platform_utils import num_compute_units
++from vllm.v1.attention.ops.common import e4m3_uint8_to_f32
++
++
++def _should_emulate_fp8() -> bool:
++    return current_platform.is_cuda() and not current_platform.has_device_capability(89)
++
++
++def _compute_mqa_splits(num_rows: int, num_tiles: int, device_index: int | None) -> int:
++    if num_rows <= 0 or num_tiles <= 0:
++        return 1
++    sm_count = max(1, num_compute_units(device_index))
++    target_ctas = 8 * sm_count
++    if num_rows >= target_ctas:
++        # Amortize Q decode across multiple key tiles when rows already fill SMs.
++        splits = triton.cdiv(num_tiles, 8)
++    else:
++        splits = triton.cdiv(target_ctas, num_rows)
++    return max(1, min(num_tiles, splits, 65535))
++
++
++@triton.jit(do_not_specialize=["max_seqlen_k", "num_keys", "num_splits"])
++def _fp8_mqa_logits_kernel(
++    q_ptr,  # [M, H, D] uint8 (EMULATE_FP8) or fp8
++    k_ptr,  # [N, D] uint8 (EMULATE_FP8) or fp8
++    k_scale_ptr,  # [N] fp32
++    weights_ptr,  # [M, H] fp32
++    cu_ks_ptr,  # [M] int32
++    cu_ke_ptr,  # [M] int32
++    out_ptr,  # [M, max_seqlen_k] fp32
++    stride_qm: tl.int64,
++    stride_qh: tl.int64,
++    stride_kn: tl.int64,
++    stride_ks: tl.int64,
++    stride_wm: tl.int64,
++    stride_wh: tl.int64,
++    stride_om: tl.int64,
++    max_seqlen_k,
++    num_keys,
++    num_splits,
++    NUM_HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    EMULATE_FP8: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    split = tl.program_id(1)
++
++    ks = tl.load(cu_ks_ptr + row)
++    ke = tl.load(cu_ke_ptr + row)
++    row_len = tl.minimum(tl.maximum(ke - ks, 0), max_seqlen_k)
++    row_tiles = tl.cdiv(row_len, BLOCK_N)
++    if split >= row_tiles:
++        return
++
++    offs_h = tl.arange(0, BLOCK_H)
++    offs_d = tl.arange(0, BLOCK_D)
++    mask_h = offs_h < NUM_HEADS
++    mask_d = offs_d < HEAD_DIM
++
++    q_offs = (
++        row * stride_qm + offs_h[:, None].to(tl.int64) * stride_qh + offs_d[None, :]
++    )
++    if EMULATE_FP8:
++        q_raw = tl.load(q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0)
++        q_bf16 = e4m3_uint8_to_f32(q_raw).to(tl.bfloat16)
++    else:
++        q_raw = tl.load(
++            q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0.0
++        )
++        q_bf16 = q_raw.to(tl.bfloat16)
++
++    w = tl.load(
++        weights_ptr + row * stride_wm + offs_h.to(tl.int64) * stride_wh,
++        mask=mask_h,
++        other=0.0,
++    ).to(tl.float32)
++
++    offs_n = tl.arange(0, BLOCK_N)
++    for tile_id in range(split, row_tiles, num_splits):
++        col_offs = tile_id * BLOCK_N + offs_n
++        valid_col = col_offs < row_len
++        k_idx = ks + col_offs
++        valid_k = valid_col & (k_idx >= 0) & (k_idx < num_keys)
++
++        k_offs = k_idx[:, None].to(tl.int64) * stride_kn + offs_d[None, :]
++        if EMULATE_FP8:
++            k_raw = tl.load(
++                k_ptr + k_offs, mask=valid_k[:, None] & mask_d[None, :], other=0
++            )
++            k_bf16 = e4m3_uint8_to_f32(k_raw).to(tl.bfloat16)
++        else:
++            k_raw = tl.load(
++                k_ptr + k_offs, mask=valid_k[:, None] & mask_d[None, :], other=0.0
++            )
++            k_bf16 = k_raw.to(tl.bfloat16)
++
++        k_scale = tl.load(
++            k_scale_ptr + k_idx.to(tl.int64) * stride_ks,
++            mask=valid_k,
++            other=0.0,
++        ).to(tl.float32)
++
++        # [BLOCK_H, BLOCK_D] @ [BLOCK_D, BLOCK_N] -> [BLOCK_H, BLOCK_N]
++        dot = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32)
++        weighted = tl.sum(tl.maximum(dot, 0.0) * w[:, None], axis=0)
++        scores = tl.where(valid_col, weighted * k_scale, float("-inf"))
++        tl.store(
++            out_ptr + row * stride_om + col_offs,
++            scores,
++            mask=col_offs < max_seqlen_k,
++        )
++
++
++def fp8_mqa_logits_triton(
++    q: torch.Tensor,
++    kv: tuple[torch.Tensor, torch.Tensor],
++    weights: torch.Tensor,
++    cu_seqlen_ks: torch.Tensor,
++    cu_seqlen_ke: torch.Tensor,
++    max_seqlen_k: int,
++) -> torch.Tensor:
++    """Compute compressed prefill FP8 MQA logits `[M, max_seqlen_k]` in FP32.
++
++    Matches DeepGEMM's `fp8_fp4_mqa_logits` contract: row `i` holds scores for
++    keys `[cu_seqlen_ks[i], cu_seqlen_ke[i])` starting at column 0.
++
++    Args:
++        q: `[M, H, D]` FP8 E4M3 queries (Q scales already folded into `weights`).
++        kv: `(k_quant, k_scale)` where `k_quant` is `[N, D]` FP8 E4M3 and
++            `k_scale` is `[N]` FP32 per-token scales.
++        weights: `[M, H]` FP32 head weights.
++        cu_seqlen_ks: `[M]` int32 inclusive start indices into `k_quant`.
++        cu_seqlen_ke: `[M]` int32 exclusive end indices into `k_quant`.
++        max_seqlen_k: Upper bound on `cu_seqlen_ke - cu_seqlen_ks`.
++
++    """
++    k_quant, k_scale = kv
++    assert q.ndim == 3 and k_quant.ndim == 2
++    num_rows, num_heads, head_dim = q.shape
++    num_keys, k_head_dim = k_quant.shape
++    assert head_dim == k_head_dim, f"q head_dim {head_dim} != k head_dim {k_head_dim}"
++    assert k_scale.ndim == 1 and k_scale.shape[0] == num_keys
++    assert weights.shape == (num_rows, num_heads)
++
++    out = torch.empty((num_rows, max_seqlen_k), dtype=torch.float32, device=q.device)
++    if num_rows == 0 or max_seqlen_k == 0:
++        return out
++
++    q_contig = q if q.stride(-1) == 1 else q.contiguous()
++    k_contig = k_quant if k_quant.stride(-1) == 1 else k_quant.contiguous()
++    emulate_fp8 = _should_emulate_fp8()
++    q_arg = q_contig.view(torch.uint8) if emulate_fp8 else q_contig
++    k_arg = k_contig.view(torch.uint8) if emulate_fp8 else k_contig
++
++    block_h = max(16, triton.next_power_of_2(num_heads))
++    block_d = max(16, triton.next_power_of_2(head_dim))
++    block_n = 64
++    num_tiles = triton.cdiv(max_seqlen_k, block_n)
++    num_splits = _compute_mqa_splits(num_rows, num_tiles, q.device.index)
++
++    _fp8_mqa_logits_kernel[(num_rows, num_splits)](
++        q_arg,
++        k_arg,
++        k_scale,
++        weights,
++        cu_seqlen_ks,
++        cu_seqlen_ke,
++        out,
++        q_arg.stride(0),
++        q_arg.stride(1),
++        k_arg.stride(0),
++        k_scale.stride(0),
++        weights.stride(0),
++        weights.stride(1),
++        out.stride(0),
++        max_seqlen_k,
++        num_keys,
++        num_splits,
++        NUM_HEADS=num_heads,
++        HEAD_DIM=head_dim,
++        BLOCK_H=block_h,
++        BLOCK_D=block_d,
++        BLOCK_N=block_n,
++        EMULATE_FP8=emulate_fp8,
++        num_warps=4,
++    )
++    return out
++
++
++@triton.jit(
++    do_not_specialize=["max_model_len", "max_blocks", "num_blocks", "num_splits"]
++)
++def _fp8_paged_mqa_logits_kernel(
++    q_ptr,  # [B * next_n, H, D] uint8 (EMULATE_FP8) or fp8
++    kv_u8_ptr,  # uint8 view of [num_blocks, block_size, (1,) D + 4]
++    weights_ptr,  # [B * next_n, H] fp32
++    ctx_lens_ptr,  # [B, next_n] or [B] int32
++    block_tables_ptr,  # [B_bt, max_blocks] int32
++    indices_ptr,  # optional [B * next_n] int32
++    out_ptr,  # [B * next_n, max_model_len] fp32
++    stride_qm: tl.int64,
++    stride_qh: tl.int64,
++    kv_block_stride_bytes: tl.int64,
++    stride_wm: tl.int64,
++    stride_wh: tl.int64,
++    stride_ctx_b: tl.int64,
++    stride_ctx_n: tl.int64,
++    stride_bt_b: tl.int64,
++    stride_bt_k: tl.int64,
++    stride_om: tl.int64,
++    max_model_len,
++    max_blocks,
++    num_blocks,
++    num_splits,
++    BLOCK_SIZE: tl.constexpr,
++    NEXT_N: tl.constexpr,
++    NUM_HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    CTX_2D: tl.constexpr,
++    HAS_INDICES: tl.constexpr,
++    EMULATE_FP8: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    split = tl.program_id(1)
++
++    b = row // NEXT_N
++    n = row % NEXT_N
++    if HAS_INDICES:
++        req_idx = tl.load(indices_ptr + row).to(tl.int64)
++        if req_idx < 0:
++            return
++    else:
++        req_idx = b
++
++    if CTX_2D:
++        seq_len = tl.load(ctx_lens_ptr + b * stride_ctx_b + n * stride_ctx_n)
++    else:
++        raw_len = tl.load(ctx_lens_ptr + b * stride_ctx_b)
++        seq_len = tl.maximum(raw_len - (NEXT_N - 1 - n.to(tl.int32)), 0)
++
++    seq_len = tl.minimum(tl.maximum(seq_len, 0), max_model_len)
++    row_tiles = tl.cdiv(seq_len, BLOCK_N)
++    if split >= row_tiles:
++        return
++
++    offs_h = tl.arange(0, BLOCK_H)
++    offs_d = tl.arange(0, BLOCK_D)
++    mask_h = offs_h < NUM_HEADS
++    mask_d = offs_d < HEAD_DIM
++
++    q_offs = (
++        row * stride_qm + offs_h[:, None].to(tl.int64) * stride_qh + offs_d[None, :]
++    )
++    if EMULATE_FP8:
++        q_raw = tl.load(q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0)
++        q_bf16 = e4m3_uint8_to_f32(q_raw).to(tl.bfloat16)
++    else:
++        q_raw = tl.load(
++            q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0.0
++        )
++        q_bf16 = q_raw.to(tl.bfloat16)
++
++    w = tl.load(
++        weights_ptr + row * stride_wm + offs_h.to(tl.int64) * stride_wh,
++        mask=mask_h,
++        other=0.0,
++    ).to(tl.float32)
++
++    offs_n = tl.arange(0, BLOCK_N)
++    bt_row_ptr = block_tables_ptr + req_idx * stride_bt_b
++    scale_section_bytes: tl.constexpr = BLOCK_SIZE * HEAD_DIM
++
++    for tile_id in range(split, row_tiles, num_splits):
++        pos = tile_id * BLOCK_N + offs_n
++        valid_pos = pos < seq_len
++        logical_block = pos // BLOCK_SIZE
++        offset_in_block = pos % BLOCK_SIZE
++        valid_blk = valid_pos & (logical_block < max_blocks)
++
++        phys_block = tl.load(
++            bt_row_ptr + logical_block.to(tl.int64) * stride_bt_k,
++            mask=valid_blk,
++            other=-1,
++        )
++        valid_k = valid_blk & (phys_block >= 0) & (phys_block < num_blocks)
++        block_base = phys_block.to(tl.int64) * kv_block_stride_bytes
++
++        # Indexer cache page layout:
++        #   [0, block_size * head_dim)           : FP8 E4M3 keys
++        #   [block_size * head_dim, +block_size*4): FP32 per-token scales
++        k_byte_offs = (
++            block_base[:, None]
++            + offset_in_block[:, None].to(tl.int64) * HEAD_DIM
++            + offs_d[None, :]
++        )
++        if EMULATE_FP8:
++            k_raw = tl.load(
++                kv_u8_ptr + k_byte_offs,
++                mask=valid_k[:, None] & mask_d[None, :],
++                other=0,
++            )
++            k_bf16 = e4m3_uint8_to_f32(k_raw).to(tl.bfloat16)
++        else:
++            k_fp8_ptr = kv_u8_ptr.to(tl.pointer_type(tl.float8e4nv))
++            k_raw = tl.load(
++                k_fp8_ptr + k_byte_offs,
++                mask=valid_k[:, None] & mask_d[None, :],
++                other=0.0,
++            )
++            k_bf16 = k_raw.to(tl.bfloat16)
++
++        scale_byte_offs = (
++            block_base + scale_section_bytes + offset_in_block.to(tl.int64) * 4
++        )
++        scale_ptrs = (kv_u8_ptr + scale_byte_offs).to(tl.pointer_type(tl.float32))
++        k_scale = tl.load(scale_ptrs, mask=valid_k, other=0.0)
++
++        dot = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32)
++        weighted = tl.sum(tl.maximum(dot, 0.0) * w[:, None], axis=0)
++        scores = tl.where(valid_pos, weighted * k_scale, float("-inf"))
++        tl.store(
++            out_ptr + row * stride_om + pos,
++            scores,
++            mask=pos < max_model_len,
++        )
++
++
++def fp8_paged_mqa_logits_triton(
++    q: torch.Tensor,
++    kv_cache: torch.Tensor,
++    weights: torch.Tensor,
++    context_lens: torch.Tensor,
++    block_tables: torch.Tensor,
++    max_model_len: int,
++    indices: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Compute paged decode FP8 MQA logits `[B * next_n, max_model_len]` in FP32.
++
++    Matches DeepGEMM's `fp8_fp4_paged_mqa_logits` contract:
++    - Handles both 2D `(B, next_n)` (standard on `main`, including `(B, 1)` for
++      non-MTP) and 1D `(B,)` `context_lens`.
++    - Always sizes output to the static configured `max_model_len` for CUDA
++      graph capture safety while skipping tiles past each row's `context_lens`.
++
++    Args:
++        q: `[B, next_n, H, D]` FP8 E4M3 queries.
++        kv_cache: `[num_blocks, block_size, 1, D + 4]` (or 3D without the
++            singleton dim) uint8 indexer KV cache.
++        weights: `[B * next_n, H]` FP32 head weights.
++        context_lens: `[B, next_n]` or `[B]` int32 per-row/request lengths.
++        block_tables: `[B, max_blocks]` int32 page table.
++        max_model_len: Configured max model length used to size output columns.
++        indices: Optional `[B * next_n]` int32 request index per row.
++
++    """
++    assert q.ndim == 4, f"Expected 4D q [B, next_n, H, D], got {q.shape}"
++    batch_size, next_n, num_heads, head_dim = q.shape
++    num_rows = batch_size * next_n
++
++    if kv_cache.ndim == 4:
++        assert kv_cache.shape[2] == 1, (
++            f"Expected kv_cache[..., 1, D+4], got {kv_cache.shape}"
++        )
++        num_blocks, block_size, _, row_bytes = kv_cache.shape
++    elif kv_cache.ndim == 3:
++        num_blocks, block_size, row_bytes = kv_cache.shape
++    else:
++        raise ValueError(f"Expected 3D or 4D kv_cache, got shape {kv_cache.shape}")
++
++    assert kv_cache.dtype == torch.uint8
++    assert row_bytes >= head_dim + 4, (
++        f"kv_cache row width {row_bytes} too small for "
++        f"head_dim={head_dim} + 4-byte scale"
++    )
++    kv_block_stride_bytes = int(kv_cache.stride(0))
++    assert kv_block_stride_bytes % 4 == 0 and (block_size * head_dim) % 4 == 0, (
++        "Indexer KV cache scale section must be 4-byte aligned"
++    )
++
++    assert weights.shape == (num_rows, num_heads)
++    assert block_tables.ndim == 2
++    max_blocks = block_tables.shape[1]
++
++    if context_lens.ndim == 2:
++        assert context_lens.shape == (batch_size, next_n), (
++            f"Expected context_lens {(batch_size, next_n)}, "
++            f"got {tuple(context_lens.shape)}"
++        )
++        ctx_2d = True
++        stride_ctx_b = context_lens.stride(0)
++        stride_ctx_n = context_lens.stride(1)
++    elif context_lens.ndim == 1:
++        assert context_lens.shape[0] == batch_size, (
++            f"Expected context_lens ({batch_size},), got {tuple(context_lens.shape)}"
++        )
++        ctx_2d = False
++        stride_ctx_b = context_lens.stride(0)
++        stride_ctx_n = 0
++    else:
++        raise ValueError(f"Expected 1D or 2D context_lens, got {context_lens.ndim}D")
++
++    out = torch.empty((num_rows, max_model_len), dtype=torch.float32, device=q.device)
++    if num_rows == 0 or max_model_len == 0:
++        return out
++
++    q_flat = q.reshape(num_rows, num_heads, head_dim)
++    if q_flat.stride(-1) != 1:
++        q_flat = q_flat.contiguous()
++
++    emulate_fp8 = _should_emulate_fp8()
++    q_arg = q_flat.view(torch.uint8) if emulate_fp8 else q_flat
++
++    block_h = max(16, triton.next_power_of_2(num_heads))
++    block_d = max(16, triton.next_power_of_2(head_dim))
++    block_n = 64
++    num_tiles = triton.cdiv(max_model_len, block_n)
++    num_splits = _compute_mqa_splits(num_rows, num_tiles, q.device.index)
++
++    _fp8_paged_mqa_logits_kernel[(num_rows, num_splits)](
++        q_arg,
++        kv_cache,
++        weights,
++        context_lens,
++        block_tables,
++        indices if indices is not None else context_lens,
++        out,
++        q_arg.stride(0),
++        q_arg.stride(1),
++        kv_block_stride_bytes,
++        weights.stride(0),
++        weights.stride(1),
++        stride_ctx_b,
++        stride_ctx_n,
++        block_tables.stride(0),
++        block_tables.stride(1),
++        out.stride(0),
++        max_model_len,
++        max_blocks,
++        num_blocks,
++        num_splits,
++        BLOCK_SIZE=block_size,
++        NEXT_N=next_n,
++        NUM_HEADS=num_heads,
++        HEAD_DIM=head_dim,
++        BLOCK_H=block_h,
++        BLOCK_D=block_d,
++        BLOCK_N=block_n,
++        CTX_2D=ctx_2d,
++        HAS_INDICES=indices is not None,
++        EMULATE_FP8=emulate_fp8,
++        num_warps=4,
++    )
++    return out
+diff --git a/vllm/v1/attention/ops/triton_mla_sparse.py b/vllm/v1/attention/ops/triton_mla_sparse.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a04e51315d7a5641571ae9ba5e046a18710be0d6
+--- /dev/null
++++ b/vllm/v1/attention/ops/triton_mla_sparse.py
+@@ -0,0 +1,466 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Triton sparse-MLA attention kernels for BF16/FP16 latent KV caches.
++
++Supports SM80+ CUDA GPUs (including Ampere A100/A800) with both standard
++RoPE MLA (`dim_qk = kv_lora_rank + qk_rope_head_dim`, e.g. 576 = 512 + 64)
++and NoPE MLA (`qk_rope_head_dim = 0`, e.g. 512).
++"""
++
++import torch
++
++import vllm.envs as envs
++from vllm.triton_utils import LOG2E, LOGE2, tl, triton
++from vllm.utils.platform_utils import num_compute_units
++
++
++@triton.jit(do_not_specialize=["num_kv_rows", "index_topk"])
++def _triton_mla_sparse_fwd_kernel(
++    q_ptr,  # [num_tokens, num_heads, dim_qk]
++    kv_ptr,  # [num_kv_rows, dim_qk]
++    indices_ptr,  # [num_tokens, index_topk] int32 (-1 padded)
++    out_ptr,  # [num_tokens, num_heads, kv_lora_rank]
++    lse_ptr,  # [num_tokens, num_heads] fp32 (only written if RETURN_LSE)
++    stride_q_tok: tl.int64,
++    stride_q_head: tl.int64,
++    stride_kv_row: tl.int64,
++    stride_idx_tok: tl.int64,
++    stride_out_tok: tl.int64,
++    stride_out_head: tl.int64,
++    stride_lse_tok: tl.int64,
++    num_kv_rows,
++    index_topk,
++    sm_scale_log2,
++    NUM_HEADS: tl.constexpr,
++    KV_LORA_RANK: tl.constexpr,
++    ROPE_DIM: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    RETURN_LSE: tl.constexpr,
++    LOGE2: tl.constexpr,
++):
++    cur_q = tl.program_id(0).to(tl.int64)
++    head_block = tl.program_id(1)
++
++    offs_h = head_block * BLOCK_H + tl.arange(0, BLOCK_H)
++    mask_h = offs_h < NUM_HEADS
++    offs_dv = tl.arange(0, KV_LORA_RANK)
++
++    q_base = q_ptr + cur_q * stride_q_tok + offs_h[:, None].to(tl.int64) * stride_q_head
++    q_nope = tl.load(q_base + offs_dv[None, :], mask=mask_h[:, None], other=0.0)
++
++    if ROPE_DIM > 0:
++        offs_pe = KV_LORA_RANK + tl.arange(0, ROPE_DIM)
++        q_pe = tl.load(q_base + offs_pe[None, :], mask=mask_h[:, None], other=0.0)
++
++    e_max = tl.full([BLOCK_H], float("-inf"), dtype=tl.float32)
++    e_sum = tl.zeros([BLOCK_H], dtype=tl.float32)
++    acc = tl.zeros([BLOCK_H, KV_LORA_RANK], dtype=tl.float32)
++
++    idx_row_ptr = indices_ptr + cur_q * stride_idx_tok
++    offs_n = tl.arange(0, BLOCK_N)
++
++    for start_n in range(0, index_topk, BLOCK_N):
++        cur_n = start_n + offs_n
++        in_range = cur_n < index_topk
++        idx = tl.load(idx_row_ptr + cur_n, mask=in_range, other=-1)
++        valid_kv = in_range & (idx >= 0) & (idx < num_kv_rows)
++
++        idx_i64 = idx.to(tl.int64)
++        # Load kv_c once [BLOCK_N, KV_LORA_RANK] and reuse for both QK and PV.
++        kv_c = tl.load(
++            kv_ptr + idx_i64[:, None] * stride_kv_row + offs_dv[None, :],
++            mask=valid_kv[:, None],
++            other=0.0,
++        )
++        qk = tl.dot(q_nope, tl.trans(kv_c.to(q_nope.dtype)), out_dtype=tl.float32)
++
++        if ROPE_DIM > 0:
++            offs_pe = KV_LORA_RANK + tl.arange(0, ROPE_DIM)
++            k_pe = tl.load(
++                kv_ptr + idx_i64[:, None] * stride_kv_row + offs_pe[None, :],
++                mask=valid_kv[:, None],
++                other=0.0,
++            )
++            qk += tl.dot(q_pe, tl.trans(k_pe.to(q_pe.dtype)), out_dtype=tl.float32)
++
++        qk = qk * sm_scale_log2
++        qk = tl.where(valid_kv[None, :], qk, float("-inf"))
++
++        tile_max = tl.max(qk, axis=1)
++        n_e_max = tl.maximum(e_max, tile_max)
++        # Guard (-inf) - (-inf) = NaN when all keys seen so far are masked.
++        re_scale = tl.where(e_max == n_e_max, 1.0, tl.exp2(e_max - n_e_max))
++        p = tl.where(valid_kv[None, :], tl.exp2(qk - n_e_max[:, None]), 0.0)
++
++        acc = acc * re_scale[:, None]
++        acc += tl.dot(p.to(kv_c.dtype), kv_c, out_dtype=tl.float32)
++        e_sum = e_sum * re_scale + tl.sum(p, axis=1)
++        e_max = n_e_max
++
++    has_valid = e_sum > 0.0
++    safe_sum = tl.where(has_valid, e_sum, 1.0)
++    out_vals = tl.where(has_valid[:, None], acc / safe_sum[:, None], 0.0)
++
++    out_base = (
++        out_ptr
++        + cur_q * stride_out_tok
++        + offs_h[:, None].to(tl.int64) * stride_out_head
++    )
++    tl.store(
++        out_base + offs_dv[None, :],
++        out_vals.to(out_ptr.dtype.element_ty),
++        mask=mask_h[:, None],
++    )
++
++    if RETURN_LSE:
++        lse = tl.where(has_valid, (e_max + tl.log2(safe_sum)) * LOGE2, float("-inf"))
++        tl.store(lse_ptr + cur_q * stride_lse_tok + offs_h, lse, mask=mask_h)
++
++
++@triton.jit(do_not_specialize=["num_kv_rows", "index_topk", "num_kv_splits"])
++def _triton_mla_sparse_splitk_kernel(
++    q_ptr,  # [num_tokens, num_heads, dim_qk]
++    kv_ptr,  # [num_kv_rows, dim_qk]
++    indices_ptr,  # [num_tokens, index_topk] int32
++    partial_out_ptr,  # [num_tokens, num_heads, num_kv_splits, kv_lora_rank] fp32
++    partial_lse_ptr,  # [num_tokens, num_heads, num_kv_splits] fp32 (log2 domain)
++    stride_q_tok: tl.int64,
++    stride_q_head: tl.int64,
++    stride_kv_row: tl.int64,
++    stride_idx_tok: tl.int64,
++    stride_po_tok: tl.int64,
++    stride_po_head: tl.int64,
++    stride_po_split: tl.int64,
++    stride_pl_tok: tl.int64,
++    stride_pl_head: tl.int64,
++    num_kv_rows,
++    index_topk,
++    num_kv_splits,
++    sm_scale_log2,
++    NUM_HEADS: tl.constexpr,
++    KV_LORA_RANK: tl.constexpr,
++    ROPE_DIM: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    cur_q = tl.program_id(0).to(tl.int64)
++    head_block = tl.program_id(1)
++    split_id = tl.program_id(2)
++
++    offs_h = head_block * BLOCK_H + tl.arange(0, BLOCK_H)
++    mask_h = offs_h < NUM_HEADS
++    offs_dv = tl.arange(0, KV_LORA_RANK)
++
++    per_split = tl.cdiv(index_topk, num_kv_splits)
++    split_start = split_id * per_split
++    split_end = tl.minimum(split_start + per_split, index_topk)
++
++    e_max = tl.full([BLOCK_H], float("-inf"), dtype=tl.float32)
++    e_sum = tl.zeros([BLOCK_H], dtype=tl.float32)
++    acc = tl.zeros([BLOCK_H, KV_LORA_RANK], dtype=tl.float32)
++
++    if split_start < split_end:
++        q_base = (
++            q_ptr + cur_q * stride_q_tok + offs_h[:, None].to(tl.int64) * stride_q_head
++        )
++        q_nope = tl.load(q_base + offs_dv[None, :], mask=mask_h[:, None], other=0.0)
++        if ROPE_DIM > 0:
++            offs_pe = KV_LORA_RANK + tl.arange(0, ROPE_DIM)
++            q_pe = tl.load(q_base + offs_pe[None, :], mask=mask_h[:, None], other=0.0)
++
++        idx_row_ptr = indices_ptr + cur_q * stride_idx_tok
++        offs_n = tl.arange(0, BLOCK_N)
++        for start_n in range(split_start, split_end, BLOCK_N):
++            cur_n = start_n + offs_n
++            in_range = cur_n < split_end
++            idx = tl.load(idx_row_ptr + cur_n, mask=in_range, other=-1)
++            valid_kv = in_range & (idx >= 0) & (idx < num_kv_rows)
++
++            idx_i64 = idx.to(tl.int64)
++            kv_c = tl.load(
++                kv_ptr + idx_i64[:, None] * stride_kv_row + offs_dv[None, :],
++                mask=valid_kv[:, None],
++                other=0.0,
++            )
++            qk = tl.dot(q_nope, tl.trans(kv_c.to(q_nope.dtype)), out_dtype=tl.float32)
++
++            if ROPE_DIM > 0:
++                offs_pe = KV_LORA_RANK + tl.arange(0, ROPE_DIM)
++                k_pe = tl.load(
++                    kv_ptr + idx_i64[:, None] * stride_kv_row + offs_pe[None, :],
++                    mask=valid_kv[:, None],
++                    other=0.0,
++                )
++                qk += tl.dot(q_pe, tl.trans(k_pe.to(q_pe.dtype)), out_dtype=tl.float32)
++
++            qk = qk * sm_scale_log2
++            qk = tl.where(valid_kv[None, :], qk, float("-inf"))
++
++            tile_max = tl.max(qk, axis=1)
++            n_e_max = tl.maximum(e_max, tile_max)
++            re_scale = tl.where(e_max == n_e_max, 1.0, tl.exp2(e_max - n_e_max))
++            p = tl.where(valid_kv[None, :], tl.exp2(qk - n_e_max[:, None]), 0.0)
++
++            acc = acc * re_scale[:, None]
++            acc += tl.dot(p.to(kv_c.dtype), kv_c, out_dtype=tl.float32)
++            e_sum = e_sum * re_scale + tl.sum(p, axis=1)
++            e_max = n_e_max
++
++    has_valid = e_sum > 0.0
++    safe_sum = tl.where(has_valid, e_sum, 1.0)
++    out_vals = tl.where(has_valid[:, None], acc / safe_sum[:, None], 0.0)
++    lse_log2 = tl.where(has_valid, e_max + tl.log2(safe_sum), float("-inf"))
++
++    po_base = (
++        partial_out_ptr
++        + cur_q * stride_po_tok
++        + offs_h[:, None].to(tl.int64) * stride_po_head
++        + split_id.to(tl.int64) * stride_po_split
++    )
++    tl.store(po_base + offs_dv[None, :], out_vals, mask=mask_h[:, None])
++
++    pl_base = (
++        partial_lse_ptr
++        + cur_q * stride_pl_tok
++        + offs_h.to(tl.int64) * stride_pl_head
++        + split_id
++    )
++    tl.store(pl_base, lse_log2, mask=mask_h)
++
++
++@triton.jit
++def _triton_mla_sparse_reduce_kernel(
++    partial_out_ptr,  # [num_tokens, num_heads, num_kv_splits, kv_lora_rank] fp32
++    partial_lse_ptr,  # [num_tokens, num_heads, num_kv_splits] fp32 (log2 domain)
++    out_ptr,  # [num_tokens, num_heads, kv_lora_rank]
++    lse_ptr,  # [num_tokens, num_heads] fp32 (natural-log domain)
++    stride_po_tok: tl.int64,
++    stride_po_head: tl.int64,
++    stride_po_split: tl.int64,
++    stride_pl_tok: tl.int64,
++    stride_pl_head: tl.int64,
++    stride_out_tok: tl.int64,
++    stride_out_head: tl.int64,
++    stride_lse_tok: tl.int64,
++    NUM_KV_SPLITS: tl.constexpr,
++    KV_LORA_RANK: tl.constexpr,
++    RETURN_LSE: tl.constexpr,
++    LOGE2: tl.constexpr,
++):
++    cur_q = tl.program_id(0).to(tl.int64)
++    cur_h = tl.program_id(1).to(tl.int64)
++    offs_dv = tl.arange(0, KV_LORA_RANK)
++
++    pl_base = partial_lse_ptr + cur_q * stride_pl_tok + cur_h * stride_pl_head
++    po_base = partial_out_ptr + cur_q * stride_po_tok + cur_h * stride_po_head
++
++    global_max = float("-inf")
++    for s in tl.static_range(NUM_KV_SPLITS):
++        lse_s = tl.load(pl_base + s)
++        global_max = tl.maximum(global_max, lse_s)
++
++    acc = tl.zeros([KV_LORA_RANK], dtype=tl.float32)
++    denom = 0.0
++    for s in tl.static_range(NUM_KV_SPLITS):
++        lse_s = tl.load(pl_base + s)
++        is_valid = lse_s > float("-inf")
++        w = tl.where(is_valid, tl.exp2(lse_s - global_max), 0.0)
++        part = tl.load(po_base + s * stride_po_split + offs_dv)
++        acc += w * part
++        denom += w
++
++    has_valid = denom > 0.0
++    safe_denom = tl.where(has_valid, denom, 1.0)
++    out_vals = tl.where(has_valid, acc / safe_denom, 0.0)
++    tl.store(
++        out_ptr + cur_q * stride_out_tok + cur_h * stride_out_head + offs_dv,
++        out_vals.to(out_ptr.dtype.element_ty),
++    )
++
++    if RETURN_LSE:
++        lse = tl.where(
++            has_valid, (global_max + tl.log2(safe_denom)) * LOGE2, float("-inf")
++        )
++        tl.store(lse_ptr + cur_q * stride_lse_tok + cur_h, lse)
++
++
++def _select_num_kv_splits(
++    num_tokens: int,
++    num_heads: int,
++    index_topk: int,
++    block_h: int,
++    device_index: int | None,
++) -> int:
++    if envs.VLLM_BATCH_INVARIANT or index_topk <= 256 or num_tokens == 0:
++        return 1
++    sm_count = max(1, num_compute_units(device_index))
++    base_ctas = num_tokens * triton.cdiv(num_heads, block_h)
++    max_splits = min(8, triton.cdiv(index_topk, 256))
++    if base_ctas >= 2 * sm_count or max_splits <= 1:
++        return 1
++    ideal = triton.next_power_of_2(triton.cdiv(2 * sm_count, base_ctas))
++    return min(ideal, max_splits)
++
++
++def triton_mla_sparse_fwd(
++    q: torch.Tensor,  # [num_tokens, num_heads, dim_qk]
++    kv: torch.Tensor,  # [num_kv_rows, dim_qk]
++    indices: torch.Tensor,  # [num_tokens, index_topk] int32
++    sm_scale: float,
++    kv_lora_rank: int = 512,
++    return_lse: bool = False,
++    num_kv_splits: int | None = None,
++) -> tuple[torch.Tensor, torch.Tensor | None]:
++    """Compute sparse MLA attention over a flat BF16/FP16 latent KV cache.
++
++    Args:
++        q: `[num_tokens, num_heads, kv_lora_rank + qk_rope_head_dim]`.
++        kv: `[num_kv_rows, kv_lora_rank + qk_rope_head_dim]` flat row view.
++        indices: `[num_tokens, index_topk]` int32 physical row indices (`-1`
++            for masked slots).
++        sm_scale: Softmax scale (applied before `exp`).
++        kv_lora_rank: Latent dimension (must be a power of 2, typically 512).
++        return_lse: If True, also return `[num_tokens, num_heads]` natural-log
++            LSE in FP32.
++        num_kv_splits: Optional override for split-KV parallelism.
++
++    Returns:
++        `(out, lse)` where `out` has shape `[num_tokens, num_heads, kv_lora_rank]`
++        and dtype `q.dtype`, and `lse` is `[num_tokens, num_heads]` FP32 or None.
++
++    """
++    assert q.ndim == 3 and kv.ndim == 2 and indices.ndim == 2
++    num_tokens, num_heads, dim_qk = q.shape
++    num_kv_rows, kv_dim = kv.shape
++    assert dim_qk == kv_dim, f"q dim {dim_qk} != kv dim {kv_dim}"
++    assert indices.shape[0] == num_tokens
++    index_topk = indices.shape[1]
++
++    rope_dim = dim_qk - kv_lora_rank
++    assert kv_lora_rank > 0 and (kv_lora_rank & (kv_lora_rank - 1)) == 0, (
++        f"kv_lora_rank must be a power of 2, got {kv_lora_rank}"
++    )
++    assert rope_dim == 0 or (rope_dim > 0 and (rope_dim & (rope_dim - 1)) == 0), (
++        f"qk_rope_head_dim must be 0 or a power of 2, got {rope_dim}"
++    )
++
++    out = torch.empty(
++        (num_tokens, num_heads, kv_lora_rank), dtype=q.dtype, device=q.device
++    )
++    lse = (
++        torch.empty((num_tokens, num_heads), dtype=torch.float32, device=q.device)
++        if return_lse
++        else None
++    )
++    if num_tokens == 0:
++        return out, lse
++
++    q_contig = q if q.stride(-1) == 1 else q.contiguous()
++    kv_contig = kv if kv.stride(-1) == 1 else kv.contiguous()
++    idx_contig = indices if indices.stride(-1) == 1 else indices.contiguous()
++
++    block_h = 16
++    block_n = 32
++    sm_scale_log2 = float(sm_scale) * LOG2E
++    splits = (
++        num_kv_splits
++        if num_kv_splits is not None
++        else _select_num_kv_splits(
++            num_tokens, num_heads, index_topk, block_h, q.device.index
++        )
++    )
++    splits = max(1, splits)
++    if splits > 1 and (splits & (splits - 1)) != 0:
++        splits = triton.next_power_of_2(splits)
++
++    lse_arg = lse if lse is not None else out
++    lse_stride = lse.stride(0) if lse is not None else 0
++    num_head_blocks = triton.cdiv(num_heads, block_h)
++
++    if splits == 1:
++        _triton_mla_sparse_fwd_kernel[(num_tokens, num_head_blocks)](
++            q_contig,
++            kv_contig,
++            idx_contig,
++            out,
++            lse_arg,
++            q_contig.stride(0),
++            q_contig.stride(1),
++            kv_contig.stride(0),
++            idx_contig.stride(0),
++            out.stride(0),
++            out.stride(1),
++            lse_stride,
++            num_kv_rows,
++            index_topk,
++            sm_scale_log2,
++            NUM_HEADS=num_heads,
++            KV_LORA_RANK=kv_lora_rank,
++            ROPE_DIM=rope_dim,
++            BLOCK_H=block_h,
++            BLOCK_N=block_n,
++            RETURN_LSE=return_lse,
++            LOGE2=LOGE2,
++            num_warps=4,
++            num_stages=1,
++        )
++        return out, lse
++
++    partial_out = torch.empty(
++        (num_tokens, num_heads, splits, kv_lora_rank),
++        dtype=torch.float32,
++        device=q.device,
++    )
++    partial_lse = torch.empty(
++        (num_tokens, num_heads, splits),
++        dtype=torch.float32,
++        device=q.device,
++    )
++    _triton_mla_sparse_splitk_kernel[(num_tokens, num_head_blocks, splits)](
++        q_contig,
++        kv_contig,
++        idx_contig,
++        partial_out,
++        partial_lse,
++        q_contig.stride(0),
++        q_contig.stride(1),
++        kv_contig.stride(0),
++        idx_contig.stride(0),
++        partial_out.stride(0),
++        partial_out.stride(1),
++        partial_out.stride(2),
++        partial_lse.stride(0),
++        partial_lse.stride(1),
++        num_kv_rows,
++        index_topk,
++        splits,
++        sm_scale_log2,
++        NUM_HEADS=num_heads,
++        KV_LORA_RANK=kv_lora_rank,
++        ROPE_DIM=rope_dim,
++        BLOCK_H=block_h,
++        BLOCK_N=block_n,
++        num_warps=4,
++        num_stages=1,
++    )
++    _triton_mla_sparse_reduce_kernel[(num_tokens, num_heads)](
++        partial_out,
++        partial_lse,
++        out,
++        lse_arg,
++        partial_out.stride(0),
++        partial_out.stride(1),
++        partial_out.stride(2),
++        partial_lse.stride(0),
++        partial_lse.stride(1),
++        out.stride(0),
++        out.stride(1),
++        lse_stride,
++        NUM_KV_SPLITS=splits,
++        KV_LORA_RANK=kv_lora_rank,
++        RETURN_LSE=return_lse,
++        LOGE2=LOGE2,
++        num_warps=4,
++    )
++    return out, lse

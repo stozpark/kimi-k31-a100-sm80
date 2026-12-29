@@ -1,0 +1,108 @@
+diff --git a/vllm/models/bailing_v3/nvidia/ops/csa.py b/vllm/models/bailing_v3/nvidia/ops/csa.py
+index 34fe777530dd6c066fb13e4b2592d385864f8b8c..8e4b886cf5dae638d12fcc5963cfa84fd84703ec 100644
+--- a/vllm/models/bailing_v3/nvidia/ops/csa.py
++++ b/vllm/models/bailing_v3/nvidia/ops/csa.py
+@@ -494,10 +494,15 @@ class LingCSAIndexer(nn.Module):
+         return self.rotary(x, positions)
+ 
+     def _quantize(self, x):
+-        if self.use_fused_csa and x.dtype == torch.bfloat16:
++        # Only the Hadamard codec has an Ampere implementation. Leave
++        # DeepGEMM prefill and fused token selection behind their own gates.
++        if self.use_fused_csa or (
++            current_platform.is_cuda() and not current_platform.has_device_capability(89)
++        ):
+             from vllm.models.bailing_v3.nvidia.ops.csa_decode import hadamard_quant_128
+ 
+-            return hadamard_quant_128(x)
++            if x.dtype == torch.bfloat16 or not self.use_fused_csa:
++                return hadamard_quant_128(x)
+         rotated = _hadamard(x).contiguous()
+         quant, scale = per_token_group_quant_fp8(
+             rotated.reshape(-1, self.head_dim),
+diff --git a/vllm/models/bailing_v3/nvidia/ops/csa_decode.py b/vllm/models/bailing_v3/nvidia/ops/csa_decode.py
+index 515114c8ff736f6046dc1fd385b0e8b0d51e28c6..a2f99c2ba809978e35f8d547f8226554c38a3784 100644
+--- a/vllm/models/bailing_v3/nvidia/ops/csa_decode.py
++++ b/vllm/models/bailing_v3/nvidia/ops/csa_decode.py
+@@ -4,11 +4,17 @@
+ 
+ import torch
+ 
++from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
++from vllm.v1.attention.ops.common import e4m3_uint8_to_f32, f32_to_e4m3_uint8
++
++
++def _emulate_fp8():
++    return current_platform.is_cuda() and not current_platform.has_device_capability(89)
+ 
+ 
+ @triton.jit
+-def _hadamard_fp8_kernel(x, quant, scales, D: tl.constexpr):
++def _hadamard_fp8_kernel(x, quant, scales, D: tl.constexpr, EMULATE: tl.constexpr):
+     row = tl.program_id(0)
+     lane = tl.arange(0, D)
+     offset = row * D + lane
+@@ -26,14 +32,22 @@ def _hadamard_fp8_kernel(x, quant, scales, D: tl.constexpr):
+     scale = (exp << 23).to(tl.float32, bitcast=True)
+     tl.store(scales + row, scale)
+     scaled = value / scale
+-    tl.store(quant + offset, tl.clamp(scaled, -448.0, 448.0).to(tl.float8e4nv))
++    clipped = tl.clamp(scaled, -448.0, 448.0)
++    if EMULATE:
++        tl.store(quant + offset, f32_to_e4m3_uint8(clipped))
++    else:
++        tl.store(quant + offset, clipped.to(tl.float8e4nv))
+ 
+ 
+ def hadamard_quant_128(x):
+     x = x.contiguous()
+     q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+     scales = torch.empty(x.shape[:-1], dtype=torch.float32, device=x.device)
+-    _hadamard_fp8_kernel[(scales.numel(),)](x, q, scales, 128, num_warps=4)
++    emulate = _emulate_fp8()
++    if scales.numel():
++        _hadamard_fp8_kernel[(scales.numel(),)](
++            x, q.view(torch.uint8) if emulate else q, scales, 128, emulate, num_warps=4
++        )
+     return q, scales
+ 
+ 
+@@ -267,6 +281,7 @@ def _score_paged_keys(
+     N: tl.constexpr,
+     TILE: tl.constexpr,
+     SKIP_UP_TO: tl.constexpr,
++    EMULATE: tl.constexpr,
+ ):
+     row = tl.program_id(0)
+     start = tl.program_id(1) * TILE
+@@ -302,6 +317,9 @@ def _score_paged_keys(
+             other=0.0,
+         )
+         scale_ptr = scales + pages * scale_s0 + (blocks % S) * scale_s1
++        if EMULATE:
++            q = e4m3_uint8_to_f32(q)
++            k = e4m3_uint8_to_f32(k)
+         # Every finite E4M3 input is exactly representable in BF16.
+         dots = tl.dot(
+             q.to(tl.bfloat16), tl.trans(k.to(tl.bfloat16)), out_dtype=tl.float32
+@@ -379,7 +397,11 @@ def score_decode_keys(
+     skip_up_to=0,
+ ):
+     count, heads, dim = query.shape
+-    keys = cache[..., :dim].view(torch.float8_e4m3fn)
++    # Keep the packed cache layout. Never pass an fp8 pointer to SM80 Triton.
++    emulate = _emulate_fp8()
++    if emulate:
++        query = query.view(torch.uint8)
++    keys = cache[..., :dim].view(torch.uint8 if emulate else torch.float8_e4m3fn)
+     scales = cache[..., dim : dim + 4].view(torch.float32)
+     scores = torch.empty((count, max_blocks), dtype=torch.float32, device=query.device)
+     tile = 64
+@@ -408,5 +430,6 @@ def score_decode_keys(
+         max_blocks,
+         tile,
+         skip_up_to,
++        emulate,
+     )
+     return scores

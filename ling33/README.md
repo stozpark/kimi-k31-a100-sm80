@@ -1,0 +1,84 @@
+# Ling 3.3 Flash on two 8 × A100 80 GB nodes
+
+Experimental, CPU checked. This directory lives alongside the independent Kimi
+CUDA engine. The Kimi binary cannot load Ling's hybrid KDA/CSA architecture.
+Use the upstream vLLM model implementation, its FP8 W8A16 Marlin path and Ray.
+The existing Kimi launch options and checkpoints do not apply.
+
+## Reproduce the merge
+
+Run from this directory with Git identity configured. Use a new destination.
+The initial fetch requires GitHub access. The script makes two local commits.
+It verifies the resulting merge tree against the resolved patch before committing.
+
+```bash
+bash prepare.sh /work/vllm-ling33
+python check.py /work/vllm-ling33
+TRITON_INTERPRET=1 python check.py /work/vllm-ling33 --interpret
+```
+
+* vLLM main e48a6315fb225a65fdf0c48f84c0754207944c97 includes #77379.
+* vLLM #68633 f73692fde9bb864f73e839f28f4ffad90a561a02 by the upstream contributors.
+  68633.patch carries their changes under the original Apache-2.0 terms.
+  The four conflict regions in deepseek_v32/common/kernels.py retain main's
+  MXFP4 layout and scale arguments and pass byte views to the FP8 path on SM80.
+* ling.patch adds E4M3 byte I/O to the Ling CSA codec and paged QK scoring.
+  It leaves fused selection and DeepGEMM prefill gated. SM80 uses FP16 for
+  exactly representable decoded E4M3 operands and FP32 accumulation.
+  Activations and the MLA cache remain BF16. DCP and PCP stay at one.
+
+If PR refs become inaccessible, apply both patches in order with git apply
+in a fresh checkout at the listed main SHA. This reproduces the file contents.
+Never apply these patches to the Kimi source tree.
+
+## Build and qualify
+
+Use a dedicated environment and the same CUDA toolkit, PyTorch, Triton, vLLM
+source and Ray version on both nodes. Build on both or distribute one matching
+wheel. Use a trusted local checkpoint and the same absolute model path.
+The launcher enables remote model code. Keep the endpoint on a private network.
+Set the port to a free one if Kimi is already running on 8200, including in smoke.py.
+
+```bash
+export TORCH_CUDA_ARCH_LIST=8.0
+uv pip install --torch-backend=auto -e /work/vllm-ling33 'ray[default]' pytest
+python gpu_check.py
+(cd /work/vllm-ling33 && python -m pytest -q tests/models/bailing_v3/test_csa.py \
+  tests/v1/attention/test_triton_mla_sparse.py tests/v1/attention/test_sparse_mla_kv_cache_layout.py)
+```
+
+With an existing trusted Ray cluster, check that ray status shows 16 free GPUs
+on the two nodes. Set VLLM_HOST_IP to each node's own routable IP and
+VLLM_USE_DEEP_GEMM=0 before starting workers. For a fresh cluster run
+ray start --head --node-ip-address="$VLLM_HOST_IP" --port=6379 on the head
+and ray start --address="$HEAD_IP:6379" --node-ip-address="$VLLM_HOST_IP"
+on the worker. Start the following on the head only.
+
+```bash
+bash serve.sh /models/Ling-3.3-flash --load-format dummy
+# Stop that test process before starting the real server.
+bash serve.sh /models/Ling-3.3-flash
+# In another terminal with real weights
+python smoke.py
+```
+
+Verify TP8 stays inside each node, PP2 spans nodes and routed experts use EP
+and Marlin. Check for TRITON_MLA_SPARSE on sparse layers and Triton KDA.
+Leave global attention backend selection automatic. Inspect per-rank memory.
+Smoke checks token counts and continued generation across the CSA boundary.
+Compare generated IDs and logits against a known-good Ling deployment before
+production use. Vision, graph capture, DSpark, prefix caching and long context
+require separate tests.
+
+## CPU evidence
+
+See cpu.log for isolated tests using Python 3.12, torch 2.16.0+cpu, Triton 3.9.0
+and pytest 9.2.0. check.py reads actual function definitions via AST to avoid
+loading CUDA extensions. BF16 MLA is cross-compiled. Numerical MLA uses FP16
+because the Triton CPU interpreter treats BF16 dot inputs as raw uint16.
+The interpreter warns on an intermediate negative infinity subtraction for
+fully masked rows. The test checks those outputs are zero.
+The GitHub connector supplied the changed files and diff. A local three-way
+merge on that file subset and a replay with substitute local refs gave identical
+files. The full network fetch, vLLM installation, GPU tests, FP8 weight loading,
+distributed execution and real generation have yet to run.

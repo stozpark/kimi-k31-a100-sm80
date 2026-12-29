@@ -1,0 +1,21 @@
+Local three-way merge replay and byte comparison passed (changed-file fixture).
+triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+PASS 5 ring wraps and signed zero / tie / padding
+PASS 11 visibility lengths, 2176-wide physical buffer
+PASS page permutation and packed FP8 cache roundtrip
+_hadamard_fp8_kernel sm_80 cubin bytes 14112 shared 512
+_score_paged_keys sm_80 cubin bytes 285728 shared 8192
+_triton_mla_sparse_fwd_kernel sm_80 cubin bytes 168560 shared 59392
+_triton_mla_sparse_splitk_kernel sm_80 cubin bytes 176496 shared 59392
+_triton_mla_sparse_reduce_kernel sm_80 cubin bytes 18800 shared 0
+triton/runtime/interpreter.py:599: RuntimeWarning: invalid value encountered in subtract
+  output = op(lhs.data, rhs.data)
+PASS 5 ring wraps and signed zero / tie / padding
+PASS 11 visibility lengths, 2176-wide physical buffer
+PASS page permutation and packed FP8 cache roundtrip
+PASS Hadamard cache encoding and UE8M0 scales
+PASS paged QK scores vs PyTorch
+PASS FP16 sparse MLA vs PyTorch, 8 heads, padding and invalid indices
+3e8784b03f99628fadf5a7bfb23b8c2a2303500b01e3f5e059d74fc5e2e45529  68633.patch
+337e8a2780388d28180d6d3e98a7c8c353745c6d8c05c89c1873a35f01045292  ling.patch

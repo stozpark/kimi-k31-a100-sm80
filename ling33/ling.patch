@@ -1,27 +1,23 @@
 diff --git a/vllm/models/bailing_v3/nvidia/ops/csa.py b/vllm/models/bailing_v3/nvidia/ops/csa.py
-index 34fe777530dd6c066fb13e4b2592d385864f8b8c..8e4b886cf5dae638d12fcc5963cfa84fd84703ec 100644
+index 34fe777530dd6c066fb13e4b2592d385864f8b8c..1b2da44cdd8235d3f734a2bdd3e653907a561fde 100644
 --- a/vllm/models/bailing_v3/nvidia/ops/csa.py
 +++ b/vllm/models/bailing_v3/nvidia/ops/csa.py
-@@ -494,10 +494,15 @@ class LingCSAIndexer(nn.Module):
+@@ -494,7 +494,12 @@ class LingCSAIndexer(nn.Module):
          return self.rotary(x, positions)
  
      def _quantize(self, x):
 -        if self.use_fused_csa and x.dtype == torch.bfloat16:
 +        # Only the Hadamard codec has an Ampere implementation. Leave
 +        # DeepGEMM prefill and fused token selection behind their own gates.
-+        if self.use_fused_csa or (
-+            current_platform.is_cuda() and not current_platform.has_device_capability(89)
++        if x.dtype == torch.bfloat16 and (
++            self.use_fused_csa
++            or (current_platform.is_cuda() and not current_platform.has_device_capability(89))
 +        ):
              from vllm.models.bailing_v3.nvidia.ops.csa_decode import hadamard_quant_128
  
--            return hadamard_quant_128(x)
-+            if x.dtype == torch.bfloat16 or not self.use_fused_csa:
-+                return hadamard_quant_128(x)
-         rotated = _hadamard(x).contiguous()
-         quant, scale = per_token_group_quant_fp8(
-             rotated.reshape(-1, self.head_dim),
+             return hadamard_quant_128(x)
 diff --git a/vllm/models/bailing_v3/nvidia/ops/csa_decode.py b/vllm/models/bailing_v3/nvidia/ops/csa_decode.py
-index 515114c8ff736f6046dc1fd385b0e8b0d51e28c6..a2f99c2ba809978e35f8d547f8226554c38a3784 100644
+index 515114c8ff736f6046dc1fd385b0e8b0d51e28c6..fa5ecf738003300050131e9e6834f725046cdd42 100644
 --- a/vllm/models/bailing_v3/nvidia/ops/csa_decode.py
 +++ b/vllm/models/bailing_v3/nvidia/ops/csa_decode.py
 @@ -4,11 +4,17 @@
@@ -43,7 +39,24 @@ index 515114c8ff736f6046dc1fd385b0e8b0d51e28c6..a2f99c2ba809978e35f8d547f8226554
      row = tl.program_id(0)
      lane = tl.arange(0, D)
      offset = row * D + lane
-@@ -26,14 +32,22 @@ def _hadamard_fp8_kernel(x, quant, scales, D: tl.constexpr):
+@@ -18,7 +24,15 @@ def _hadamard_fp8_kernel(x, quant, scales, D: tl.constexpr):
+         partner = tl.gather(value, lane ^ stride, 0)
+         value = tl.where((lane & stride) == 0, value + partner, partner - value)
+     # Match the standalone rotation's BF16 rounding before deriving its scale.
+-    value = (value * 0.08838834764831845).to(tl.bfloat16).to(tl.float32)
++    rotated = value * 0.08838834764831845
++    if EMULATE:
++        # Round finite values to BF16 ties-to-even before E4M3 encoding.
++        # The CPU interpreter truncates an implicit BF16 downcast.
++        u = rotated.to(tl.uint32, bitcast=True)
++        rounded = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000
++        value = rounded.to(tl.float32, bitcast=True)
++    else:
++        value = rotated.to(tl.bfloat16).to(tl.float32)
+     amax = tl.max(tl.abs(value), 0)
+     raw = tl.div_rn(tl.maximum(amax, 1e-4), 448.0)
+     bits = raw.to(tl.uint32, bitcast=True)
+@@ -26,14 +40,22 @@ def _hadamard_fp8_kernel(x, quant, scales, D: tl.constexpr):
      scale = (exp << 23).to(tl.float32, bitcast=True)
      tl.store(scales + row, scale)
      scaled = value / scale
@@ -68,7 +81,7 @@ index 515114c8ff736f6046dc1fd385b0e8b0d51e28c6..a2f99c2ba809978e35f8d547f8226554
      return q, scales
  
  
-@@ -267,6 +281,7 @@ def _score_paged_keys(
+@@ -267,6 +289,7 @@ def _score_paged_keys(
      N: tl.constexpr,
      TILE: tl.constexpr,
      SKIP_UP_TO: tl.constexpr,
@@ -76,17 +89,28 @@ index 515114c8ff736f6046dc1fd385b0e8b0d51e28c6..a2f99c2ba809978e35f8d547f8226554
  ):
      row = tl.program_id(0)
      start = tl.program_id(1) * TILE
-@@ -302,6 +317,9 @@ def _score_paged_keys(
+@@ -302,10 +325,16 @@ def _score_paged_keys(
              other=0.0,
          )
          scale_ptr = scales + pages * scale_s0 + (blocks % S) * scale_s1
+-        # Every finite E4M3 input is exactly representable in BF16.
+-        dots = tl.dot(
+-            q.to(tl.bfloat16), tl.trans(k.to(tl.bfloat16)), out_dtype=tl.float32
+-        )
 +        if EMULATE:
-+            q = e4m3_uint8_to_f32(q)
-+            k = e4m3_uint8_to_f32(k)
-         # Every finite E4M3 input is exactly representable in BF16.
-         dots = tl.dot(
-             q.to(tl.bfloat16), tl.trans(k.to(tl.bfloat16)), out_dtype=tl.float32
-@@ -379,7 +397,11 @@ def score_decode_keys(
++            # Every finite E4M3 value is exactly representable in FP16.
++            # Use FP32 accumulation, including for the smallest E4M3 values.
++            q_half = e4m3_uint8_to_f32(q).to(tl.float16)
++            k_half = e4m3_uint8_to_f32(k).to(tl.float16)
++            dots = tl.dot(q_half, tl.trans(k_half), out_dtype=tl.float32)
++        else:
++            dots = tl.dot(
++                q.to(tl.bfloat16), tl.trans(k.to(tl.bfloat16)), out_dtype=tl.float32
++            )
+         gate = tl.load(
+             weights + row * weight_s0 + heads * weight_s1, heads < H, other=0
+         )
+@@ -379,7 +408,11 @@ def score_decode_keys(
      skip_up_to=0,
  ):
      count, heads, dim = query.shape
@@ -99,7 +123,7 @@ index 515114c8ff736f6046dc1fd385b0e8b0d51e28c6..a2f99c2ba809978e35f8d547f8226554
      scales = cache[..., dim : dim + 4].view(torch.float32)
      scores = torch.empty((count, max_blocks), dtype=torch.float32, device=query.device)
      tile = 64
-@@ -408,5 +430,6 @@ def score_decode_keys(
+@@ -408,5 +441,6 @@ def score_decode_keys(
          max_blocks,
          tile,
          skip_up_to,

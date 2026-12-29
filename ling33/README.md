@@ -8,7 +8,7 @@ The existing Kimi launch options and checkpoints do not apply.
 ## Reproduce the merge
 
 Run from this directory with Git identity configured. Use a new destination.
-The initial fetch requires GitHub access. The script makes two local commits.
+The initial fetch requires GitHub access. The script makes three local commits.
 It verifies the resulting merge tree against the resolved patch before committing.
 
 ```bash
@@ -27,7 +27,7 @@ TRITON_INTERPRET=1 python check.py /work/vllm-ling33 --interpret
   exactly representable decoded E4M3 operands and FP32 accumulation.
   Activations and the MLA cache remain BF16. DCP and PCP stay at one.
 
-If PR refs become inaccessible, apply both patches in order with git apply
+If PR refs become inaccessible, apply 68633.patch, ling.patch and guards.patch in that order with git apply
 in a fresh checkout at the listed main SHA. This reproduces the file contents.
 Never apply these patches to the Kimi source tree.
 
@@ -129,3 +129,64 @@ The 16-process test executes the model's PP forward with synthetic layers
 and shared-memory collectives. Remove --shared for a separate local Gloo test.
 Gloo socket creation was denied in the development environment. Neither mode
 qualifies Ray placement, NCCL, model quality or GPU memory capacity.
+
+## SM80 launch profiles and regression checks
+
+For a clean source tree prepare.sh applies guards.patch after ling.patch.
+For an existing checkout made by the prior prepare.sh at the pinned revision,
+run the following from ling33 with the working tree clean on each installation.
+
+```bash
+src=/work/vllm-ling33
+git -C "$src" apply --check "$PWD/guards.patch"
+git -C "$src" apply "$PWD/guards.patch"
+```
+
+The patch exposes fused MLA projections to FP8 skip selection before loading
+(vLLM PR 72434) and masks invalid request, mapped row and workspace indices
+in the shared remap kernel (issue 76364). Keep this checkout dedicated to Ling.
+Use the patched source for each command below.
+
+```bash
+python policy_cpu.py "$src"
+python remap_cpu.py "$src"
+TRITON_INTERPRET=1 python remap_cpu.py "$src"
+python test_serve.py
+```
+
+Policy tests isolate upstream functions with mocked CUDA capabilities. The
+custom all-reduce predicate uses a synthetic 8 MiB threshold. No NCCL or
+Marlin GEMM performance is inferred. The remap harness directly runs the
+Triton kernel and cross-compiles four specializations. The launch tests
+use a mock executable. See guards.log.
+
+| LING_PROFILE | Max length | Tokens per scheduler iteration | Prefix cache |
+|---|---:|---:|---|
+| smoke (default) | 8192 | 2048 | off |
+| reuse | 32768 | 8192 | on |
+
+Both profiles request Marlin for FP8 linear and expert operations, eager mode,
+chunked prefill and one active request. The custom all-reduce is disabled
+by default. LING_CUSTOM_AR=1 permits topology-based selection. Vary one
+setting at a time with LING_MAX_LEN, LING_BATCHED_TOKENS and LING_PREFIX=0/1.
+A larger token budget can reduce prefill iterations but increases temporary
+storage. For 2176 int32 indices per scheduled token, the logical top-k buffer
+alone grows from 17 MiB at 2048 to 136 MiB at 16384.
+
+On a dedicated server, use real weights and restart between the two launches.
+Run the corresponding probe in a second shell after each startup. Use a fresh
+baseline filename. Both runs must use the same port and environment.
+
+```bash
+LING_PROFILE=reuse LING_PREFIX=0 bash serve.sh /models/Ling-3.3-flash
+python prefix_probe.py record /tmp/ling-baseline.json
+
+LING_PROFILE=reuse LING_PREFIX=1 bash serve.sh /models/Ling-3.3-flash
+python prefix_probe.py compare /tmp/ling-baseline.json
+```
+
+The probe requires a positive prefix hit counter delta on the second suffix
+and checks 32 greedy IDs per request. Concurrent traffic can skew counters.
+Investigate any mismatch with cache-off repeats before attributing it to APC.
+CPU checks cover CSA chunk arithmetic and aligned prefix offsets. Actual KDA
+checkpoint restoration, GPU memory, throughput and hits require a live server.

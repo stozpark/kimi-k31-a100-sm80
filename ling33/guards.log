@@ -1,0 +1,9 @@
+PASS fused MLA old mapping miss reproduced, both/none/direct/mixed exclusions
+PASS explicit Marlin filter and SM80 eligibility, SM70 and invariant rejection
+PASS TP8 custom AR predicate, alignment, topology, disable and byte boundary
+PASS CSA pooling, anchors and tails across 5 chunk sizes x 3 aligned prefix offsets
+PASS remap 4 variants, width 2176 sm80 cubin
+PASS remap 4 variants, width 2176 interpreter
+PASS launcher 60 argv combinations
+PASS local changed-file merge replay and file comparison
+PASS prefix probe mock HTTP responses only

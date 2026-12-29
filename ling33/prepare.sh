@@ -28,4 +28,7 @@ git commit -qm "Merge vLLM #68633 preserving MXFP4 and FP8 indexer paths"
 git apply --index "$here/ling.patch"
 git diff --cached --check
 git commit -qm "Use SM80 byte codecs in Ling CSA Hadamard and paged scoring"
-git log --oneline -2
+git apply --index "$here/guards.patch"
+git diff --cached --check
+git commit -qm "Guard sparse MLA request rows and expose fused FP8 mapping"
+git log --oneline -3

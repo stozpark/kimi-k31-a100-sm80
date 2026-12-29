@@ -1,0 +1,119 @@
+diff --git a/vllm/models/bailing_v3/common/model.py b/vllm/models/bailing_v3/common/model.py
+index 86d3446a12cb4984e155dc7d7e1e84bdf2924f96..ad7cdf53fd5887cc56c5552a1a71e2ea141278f8 100644
+--- a/vllm/models/bailing_v3/common/model.py
++++ b/vllm/models/bailing_v3/common/model.py
+@@ -424,6 +424,7 @@ class BailingMoeV3ForCausalLM(
+     )
+ 
+     packed_modules_mapping = {
++        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
+         "gate_up_proj": ["gate_proj", "up_proj"],
+         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+         "qkvb_proj": ["q_proj", "k_proj", "v_proj", "b_proj"],
+diff --git a/vllm/v1/attention/backends/mla/sparse_utils.py b/vllm/v1/attention/backends/mla/sparse_utils.py
+index 47be274b38d2983b17f8962ac7097d71f40ff7ce..a7affef6cb2c756164dd294f8d269b4e2698e952 100644
+--- a/vllm/v1/attention/backends/mla/sparse_utils.py
++++ b/vllm/v1/attention/backends/mla/sparse_utils.py
+@@ -149,7 +149,10 @@ class ConvertReqIndexToGlobalIndexKernel(
+         block_table_stride: int
+ 
+     @staticmethod
+-    @triton.jit(do_not_specialize=["max_num_blocks_per_req", "workspace_rank_stride"])
++    @triton.jit(do_not_specialize=[
++        "max_num_blocks_per_req", "workspace_rank_stride", "table_rows",
++        "mapping_rows", "workspace_rows",
++    ])
+     def sparse_mla_index_remap_kernel(
+         req_id_ptr,  # int32 [num_tokens]
+         block_table_ptr,  # int32 [num_requests, max_num_blocks_per_req]
+@@ -162,6 +165,9 @@ class ConvertReqIndexToGlobalIndexKernel(
+         workspace_rank_stride,  # rows per DCP rank of a gathered prefill workspace
+         # shapes (compile-time where possible)
+         max_num_blocks_per_req,
++        table_rows,
++        mapping_rows,
++        workspace_rows,
+         BLOCK_SIZE: tl.constexpr,
+         BLOCK_STRIDE_ROWS: tl.constexpr,
+         BLOCK_N: tl.constexpr,  # tile width along columns
+@@ -201,7 +207,9 @@ class ConvertReqIndexToGlobalIndexKernel(
+         # Load request id for this token (no mask: grid is exact)
+         req = tl.load(req_id_ptr + token_id)
+         if HAS_IDX_MAPPING:
+-            req = tl.maximum(tl.load(idx_mapping_ptr + req), 0)
++            mapped = (req >= 0) & (req < mapping_rows)
++            req = tl.load(idx_mapping_ptr + req, mask=mapped != 0, other=-1)
++        valid_req = (req >= 0) & (req < table_rows)
+ 
+         # Load token indices for this tile
+         ti_ptr = token_indices_ptr + token_id * ti_stride0 + indice_id * ti_stride1
+@@ -212,7 +220,9 @@ class ConvertReqIndexToGlobalIndexKernel(
+         is_prefill = tl.zeros_like(is_invalid_tok)
+         if HAS_PREFILL:
+             prefill_req_id = tl.load(prefill_request_id_ptr + token_id)
+-            is_prefill = prefill_req_id >= 0
++            is_prefill = (prefill_req_id >= 0) & (prefill_req_id < workspace_rows)
++            is_invalid_tok |= (prefill_req_id < -1) | (prefill_req_id >= workspace_rows)
++        is_invalid_tok |= (valid_req == 0) & (is_prefill == 0)
+ 
+         # DCP de-interleave the global token id into this rank's local slot.
+         # Tokens are interleaved in groups of DCP_INTERLEAVE across ranks. With
+@@ -232,14 +242,15 @@ class ConvertReqIndexToGlobalIndexKernel(
+         # Guard block_table access
+         valid_block = (block_id < max_num_blocks_per_req) & (block_id >= 0)
+         bt_ptr = block_table_ptr + req * bt_stride0 + block_id * bt_stride1
+-        is_invalid_tok |= ~valid_block | (is_remote & ~is_prefill)
+-        base = tl.load(bt_ptr, mask=valid_block & ~is_prefill & ~is_remote, other=0)
++        is_invalid_tok |= (valid_block == 0) | (is_remote & (is_prefill == 0))
++        read_page = valid_req & valid_block & (is_prefill == 0) & (is_remote == 0)
++        base = tl.load(bt_ptr, mask=read_page != 0, other=0)
+         out_val = base * BLOCK_STRIDE_ROWS + inblock_off
+ 
+         # Override with prefill output if prefill is enabled
+         if HAS_PREFILL:
+             workspace_start = tl.load(
+-                workspace_starts_ptr + prefill_req_id, mask=is_prefill, other=0
++                workspace_starts_ptr + prefill_req_id, mask=is_prefill != 0, other=0
+             )
+             # Under DCP the prefill workspace is the all-gather of every rank's
+             # shard, rank-major. With DCP_SIZE == 1 this is workspace_start + tok.
+@@ -255,7 +266,7 @@ class ConvertReqIndexToGlobalIndexKernel(
+             # tile's valid count reserves a contiguous base across racing tiles. The
+             # out buffer is pre-filled with -1, so unwritten tail slots stay -1.
+             # With no racing tiles the base is 0 and the allocator becomes a store.
+-            is_valid = (~is_invalid_tok).to(tl.int32)
++            is_valid = (is_invalid_tok == 0).to(tl.int32)
+             local_offset = tl.cumsum(is_valid) - is_valid
+             tile_valid_count = tl.sum(is_valid)
+             if SINGLE_TILE:
+@@ -283,7 +294,7 @@ class ConvertReqIndexToGlobalIndexKernel(
+             # Accumulate the tile's valid count into the row total; a single tile's
+             # reduction *is* the total.
+             if COUNT_VALID:
+-                tile_valid_count = tl.sum((~is_invalid_tok).to(tl.int32))
++                tile_valid_count = tl.sum((is_invalid_tok == 0).to(tl.int32))
+                 if SINGLE_TILE:
+                     tl.store(valid_count_ptr + token_id, tile_valid_count)
+                 else:
+@@ -533,6 +544,12 @@ class ConvertReqIndexToGlobalIndexKernel(
+             BLOCK_N=block_n,
+             HAS_PREFILL=HAS_PREFILL_WORKSPACE,
+             SINGLE_TILE=single_tile,
++            table_rows=block_table.shape[0],
++            mapping_rows=idx_mapping.shape[0] if idx_mapping is not None else 0,
++            workspace_rows=(
++                prefill_workspace_starts.shape[0]
++                if prefill_workspace_starts is not None else 0
++            ),
+             # Strides in elements
+             bt_stride0=block_table.stride(0),
+             bt_stride1=block_table.stride(1),
+@@ -631,6 +648,8 @@ def triton_convert_req_index_to_global_index(
+     if HAS_PREFILL_WORKSPACE:
+         assert prefill_workspace_request_ids is not None
+         assert prefill_workspace_starts is not None
++        assert prefill_workspace_request_ids.shape == req_id.shape
++        assert prefill_workspace_starts.ndim == 1
+         assert prefill_workspace_request_ids.dtype == torch.int32
+         assert prefill_workspace_starts.dtype == torch.int32
+ 

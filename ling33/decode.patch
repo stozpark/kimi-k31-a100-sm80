@@ -1,0 +1,127 @@
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index 3a72f6a791b0955ddd2c3cd8f40315ea8ab865da..1c6d881e523d9f69543bb2200afcff0e4b0c12d8 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -133,6 +133,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         # cuMem graph buffers cannot be IPC-registered; capture copies them instead.
+         config = get_current_vllm_config_or_none()
+         register = config is None or not config.use_cumem_cudagraph_pool
++        extra = getattr(config, "additional_config", None)
++        self._ling_tp8 = (
++            isinstance(extra, dict)
++            and extra.get("ling_tp8_ar") is True
++            and use_custom_allreduce
++            and unique_name.split(":")[0] == "tp"
++            and self.world_size == 8
++            and current_platform.is_cuda()
++            and torch.cuda.get_device_capability(self.device) == (8, 0)
++            and not envs.VLLM_BATCH_INVARIANT
++        )
++        self._ling_tp8_used = False
+ 
+         # PyTorch's NCCL symmetric-memory backend rendezvouses through the
+         # group's NCCL communicator, so it needs the device group, not Gloo's.
+@@ -415,6 +427,23 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
+ 
+     def all_reduce(self, input_):
++        # Small Ling TP reductions only. Keep native topology, alignment,
++        # buffer registration and capture checks. Other groups retain dispatch.
++        if (
++            self._ling_tp8
++            and input_.dtype == torch.bfloat16
++            and input_.ndim == 2
++            and input_.shape[1] == 4096
++            and 1 <= input_.shape[0] <= 8
++            and self.ca_comm is not None
++            and self.ca_comm.should_custom_ar(input_)
++        ):
++            result = self.ca_comm.custom_all_reduce(input_)
++            if result is not None:
++                if not self._ling_tp8_used:
++                    logger.info_once("Ling SM80 TP8 custom AR selected")
++                    self._ling_tp8_used = True
++                return result
+         fi_ar_comm = self.fi_ar_comm
+         use_fi_ar = (
+             fi_ar_comm is not None
+diff --git a/vllm/models/bailing_v3/nvidia/ops/csa.py b/vllm/models/bailing_v3/nvidia/ops/csa.py
+index 3b699e0b5d29e6c963b4a4dd78bf1ecdea808d1e..bd6b52485389ed79d7cb982bc67350e14adfdd31 100644
+--- a/vllm/models/bailing_v3/nvidia/ops/csa.py
++++ b/vllm/models/bailing_v3/nvidia/ops/csa.py
+@@ -393,12 +393,39 @@ class LingCSAIndexer(nn.Module):
+         ) // self.ratio
+         extra = getattr(vllm_config, "additional_config", None)
+         mode = extra.get("ling_sm80_prefill") if isinstance(extra, dict) else None
++        decode_mode = extra.get("ling_sm80_decode") if isinstance(extra, dict) else None
++        self.sm80_decode = (
++            decode_mode in ("shadow", "on")
++            and current_platform.is_cuda()
++            and torch.cuda.get_device_capability() == (8, 0)
++            and not self.speculative
++            and (self.n_heads, self.head_dim, self.ratio, self.budget)
++            == (32, 128, 4, 2048)
++            and 512 <= self.max_decode_blocks <= 262144
++        )
++        self.sm80_decode_shadow = self.sm80_decode and decode_mode == "shadow"
++        if self.sm80_decode_shadow and not vllm_config.model_config.enforce_eager:
++            raise ValueError("Ling CSA decode shadow requires eager execution")
++        if self.sm80_decode:
++            from vllm.logger import init_logger
++
++            init_logger(__name__).info_once(
++                "Ling SM80 CSA decode selector enabled mode=%s capacity=%d",
++                decode_mode,
++                self.max_decode_blocks,
++            )
+         self.sm80_shadow = mode == "shadow"
+         self.sm80_prefill = (
+             mode in ("on", "shadow")
+             and current_platform.is_cuda()
+             and torch.cuda.get_device_capability() == (8, 0)
+-            and vllm_config.model_config.enforce_eager
++            and (
++                vllm_config.model_config.enforce_eager
++                or (
++                    mode == "on"
++                    and compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
++                )
++            )
+             and not self.speculative
+             and (self.n_heads, self.head_dim, self.ratio, self.budget)
+             == (32, 128, 4, 2048)
+@@ -610,7 +637,7 @@ class LingCSAIndexer(nn.Module):
+             qr, hidden_states, positions[..., :count]
+         )
+         k = self.budget // self.ratio
+-        fused_select = (
++        fused_select = self.sm80_decode or (
+             self.use_fused_csa
+             and (k & (k - 1)) == 0
+             and k <= 2048
+@@ -635,10 +662,23 @@ class LingCSAIndexer(nn.Module):
+                 valid[rows],
+                 self.ratio,
+                 self.max_decode_blocks,
+-                skip_up_to=k if fused_select else 0,
++                skip_up_to=k if fused_select and not self.sm80_decode_shadow else 0,
+             )
+             output = self.topk_indices_buffer[rows]
+-            if fused_select:
++            if self.sm80_decode_shadow:
++                # Same scores and visible lengths. Never feed test indices to MLA.
++                visible = torch.where(valid[rows], logical + 1, 0)
++                ref = csa_select_tokens(scores, visible, self.ratio, self.budget)
++                trial = torch.full_like(output, -1)
++                select_decode_indices(
++                    scores, logical, valid[rows], trial, self.ratio, self.budget
++                )
++                mismatch = (trial[:, : ref.shape[1]] != ref).any(dim=1)
++                if mismatch.any().item():
++                    row = start + mismatch.int().argmax().item()
++                    raise RuntimeError(f"Ling SM80 decode mismatch row={row}")
++                output[:, : ref.shape[1]].copy_(ref)
++            elif fused_select:
+                 select_decode_indices(
+                     scores, logical, valid[rows], output, self.ratio, self.budget
+                 )

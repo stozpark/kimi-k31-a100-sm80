@@ -34,4 +34,7 @@ git commit -qm "Guard sparse MLA request rows and expose fused FP8 mapping"
 git apply --index "$here/csa_sm80.patch"
 git diff --cached --check
 git commit -qm "Add opt-in SM80 key reuse and bounded Ling CSA top-k"
-git log --oneline -4
+git apply --index "$here/decode.patch"
+git diff --cached --check
+git commit -qm "Enable opt-in SM80 decode selector and guarded TP8 priority"
+git log --oneline -5

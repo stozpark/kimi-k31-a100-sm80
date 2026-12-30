@@ -24,8 +24,10 @@ case "$prefix" in
     1) opts+=(--enable-prefix-caching) ;;
     *) exit 2 ;;
 esac
+tp8=false
 case "${LING_CUSTOM_AR:-0}" in
     0) opts+=(--disable-custom-all-reduce) ;;
+    tp8) tp8=true ;;
     1) ;; # Allow vLLM's topology checks to decide.
     *) exit 2 ;;
 esac
@@ -34,7 +36,25 @@ case "$mode" in
     off|on|shadow) ;;
     *) echo "LING_CSA_SM80 must be off, shadow or on" >&2; exit 2 ;;
 esac
-extra=$(printf '{"kda_prefill_backend":"triton","kda_decode_backend":"triton","ling_sm80_prefill":"%s"}' "$mode")
+decode=${LING_CSA_DECODE:-off}
+case "$decode" in
+    off|on|shadow) ;;
+    *) echo "LING_CSA_DECODE must be off, shadow or on" >&2; exit 2 ;;
+esac
+graph=${LING_GRAPH:-eager}
+case "$graph" in
+    eager) opts+=(--enforce-eager) ;;
+    decode)
+        if [[ "$decode" == shadow || "$mode" == shadow ]]; then
+            echo "CSA shadow requires LING_GRAPH=eager" >&2
+            exit 2
+        fi
+        opts+=(--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1]}')
+        ;;
+    *) echo "LING_GRAPH must be eager or decode" >&2; exit 2 ;;
+esac
+echo "Ling graph=$graph CSA decode requested=$decode TP8 priority=$tp8" >&2
+extra=$(printf '{"kda_prefill_backend":"triton","kda_decode_backend":"triton","ling_sm80_prefill":"%s","ling_sm80_decode":"%s","ling_tp8_ar":%s}' "$mode" "$decode" "$tp8")
 echo "Ling SM80 CSA prefill requested=$mode" >&2
 echo "context=$context budget=$budget prefix=$prefix custom_ar_allowed=${LING_CUSTOM_AR:-0}" >&2
 echo "Ling SM80 TP8 PP2 partition=$VLLM_PP_LAYER_PARTITION" >&2
@@ -45,4 +65,4 @@ exec vllm serve "$model" --trust-remote-code --served-model-name ling33 \
     --linear-backend marlin --moe-backend marlin --dtype bfloat16 --kv-cache-dtype auto \
     --gpu-memory-utilization 0.85 --max-model-len "$context" \
     --max-num-seqs 1 --max-num-batched-tokens "$budget" --enable-chunked-prefill \
-    --enforce-eager "${opts[@]}" --port "${LING_PORT:-8200}" "$@"
+    "${opts[@]}" --port "${LING_PORT:-8200}" "$@"

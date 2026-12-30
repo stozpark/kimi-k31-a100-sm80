@@ -78,7 +78,7 @@ assert all(torch.cuda.get_device_capability(i) == (8,0) for i in range(8))
 PY
 ~~~
 
-양쪽 tree.sha와 패키지 버전을 대조한다. 로컬 커밋 시각 때문에 HEAD 해시는 달라도 된다. 빌드 중 호스트 RAM 부족 시 MAX_JOBS=2로 낮춘다. PR SHA fetch가 불가능하면 **새 경로**에 고정 main을 checkout하고 이 디렉터리의 68633.patch → ling.patch → guards.patch → csa_sm80.patch를 순서대로 git apply --index로 적용한다. git write-tree로 양쪽 결과를 대조한다. [vLLM 설치 문서](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)도 참고한다.
+양쪽 tree.sha와 패키지 버전을 대조한다. 로컬 커밋 시각 때문에 HEAD 해시는 달라도 된다. 빌드 중 호스트 RAM 부족 시 MAX_JOBS=2로 낮춘다. PR SHA fetch가 불가능하면 **새 경로**에 고정 main을 checkout하고 이 디렉터리의 68633.patch → ling.patch → guards.patch → csa_sm80.patch → decode.patch를 순서대로 git apply --index로 적용한다. git write-tree로 양쪽 결과를 대조한다. [vLLM 설치 문서](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)도 참고한다.
 
 ## 3. 체크포인트 고정 및 사전 검사
 
@@ -394,7 +394,7 @@ PY
 
 ### 구현과 한계
 
-- SM80 eager, 비투기 실행, 32헤드·128차원·압축비 4·예산 2048 전용이다. 한 요청의 2행 이상, 완성 블록 513~262144개에서 동작한다. decode와 명시적 reference는 기존 경로를 유지한다.
+- SM80 eager 또는 FULL_DECODE_ONLY, 비투기 실행, 32헤드·128차원·압축비 4·예산 2048 전용이다. 한 요청의 2행 이상, 완성 블록 513~262144개에서 동작한다. decode와 명시적 reference는 기존 경로를 유지한다.
 - Kimi의 [키 재사용과 비교 시험](https://github.com/stozpark/kimi-k31-a100-sm80/blob/rc/sm80-prefix-fallback/tests/gpu_sm80_prefill_shard.py)을 참고했다. 요청 청크 내 FP8 키를 FP16으로 한 번 변환하고 두 쿼리가 같은 키 타일을 공유한다. 요청 간 상태를 저장하지 않는다. TP 행 분할, Markov, Marlin QDQ는 도입하지 않았다.
 - Triton MMA의 FP32 누산, ReLU, 헤드 가중합, 스케일 및 순위 키 생성을 합쳤다. FP32 비트 순위와 작은 블록 ID 우선 규칙을 int64에 담고 torch.topk 후 선택한 512개만 시간순으로 정렬한다. 같은 점수의 동률은 결정적이다. 연산 순서로 인한 점수 차이는 shadow에서 검증한다.
 - 1M 끝에서 파이썬 루프 단위는 기존 1행에서 최대 32행이다. int64 순위 버퍼는 최대 64 MiB다. 키, 쿼리, topk 내부 임시 메모리는 별도다. 모든 후보를 채점하므로 장문 전체 연산량은 여전히 길이의 제곱에 비례한다. 처리 속도와 메모리 절감은 실측 전이다.
@@ -441,3 +441,84 @@ cat "$out/summary.json"
 1. test_triton_mla_sparse.py에서 SM80 백엔드 선택, FP8 소프트웨어 변환, sparse MLA 수치 및 CUDA Graph 캡처·재생을 확인한다. decode 그래프 도입 전에 우선한다.
 2. test_csa.py에서 링 경계, 동점, causal tail 및 긴 decode 선택을 확인한다. 별도 csa_sm80_check.py와 shadow도 필요하다.
 3. test_sparse_mla_kv_cache_layout.py에서 패치가 추가한 TRITON_MLA_SPARSE의 물리적 배치와 warmup 주소 일치를 확인한다. 장문 확대 전에 수행한다. APC 상태 복원은 별도의 6절로 검증한다.
+
+## 12. C1 decode
+
+**현재 실행 중인 greedy 진단이 끝난 뒤에만 적용한다.** 이번 변경은 기본값을 유지한다. 서버를 내리기 전에 11절의 결과와 로그를 보존한다. 최신 prepare.sh는 패치 5개를 적용한다. 기존 e48a6315 + 4개 패치 환경에서는 새 ling33 디렉터리를 양쪽 노드의 별도 위치로 옮기고, 전용 Ray와 서버가 종료된 뒤 아래 작업을 수행한다. 최신 serve.sh를 start.sh가 실제로 읽는 APP에 배치한다.
+
+~~~bash
+source /local_scratch/ling33/ling-env.sh
+cd "$APP"
+git -C "$SRC" apply --check "$APP/decode.patch" &&
+git -C "$SRC" apply "$APP/decode.patch"
+sha256sum "$SRC/vllm/models/bailing_v3/nvidia/ops/csa.py" \
+  "$SRC/vllm/distributed/device_communicators/cuda_communicator.py" serve.sh
+python -c 'import vllm; print(vllm.__file__)'
+~~~
+
+노드별 해시가 같고 실행 환경이 수정한 소스를 참조하는지 확인한다. 소스 직접 사용 시 이번 패치는 Python만 바뀐다. 설치된 wheel이 별도 복사본을 쓰면 그 복사본에도 변경을 반영해야 한다. tarball도 git apply를 쓸 수 있다. 새 설치에서는 중복 적용하지 않는다.
+
+### CPU 확인
+
+~~~bash
+python test_decode_modes.py
+python test_serve.py
+python decode_policy.py "$SRC"
+python decode_check.py "$SRC"
+TRITON_INTERPRET=1 python decode_check.py "$SRC"
+TRITON_INTERPRET=1 python decode_skip.py "$SRC"
+~~~
+
+decode_policy는 실제 소스의 분기와 모의 장치를 사용한다. decode_check는 기본 실행에서 SM80 오프라인 컴파일, 인터프리터에서 동일 점수에 대한 fused 선택과 stable sort 비교를 수행한다. decode_skip은 채점 생략 구간을 NaN으로 채워서 실제 paged score와 선택을 연결한다. CPU 결과는 [decode.log](decode.log)에 있다.
+
+### GPU 사전 확인
+
+두 노드 각각에서 8장이 모두 유휴 상태일 때 진행한다. README의 세 pytest도 이때 수행한다. 1장 selector 검사는 그래프 입력을 바꿔 세 번 재생한다. TP8 스크립트는 Kimi의 tests/gpu_sm80_tp_ar.py를 Ling에 맞춰 수정한 것으로 노드 내부 통신만 검사한다. PP2는 이후 실제 서빙으로 확인한다.
+
+~~~bash
+CUDA_VISIBLE_DEVICES=0 python decode_check.py "$SRC" --gpu
+nvidia-smi topo -m
+LING_CUSTOM_AR=0 torchrun --standalone --nproc-per-node=8 tp8_check.py
+LING_CUSTOM_AR=tp8 torchrun --standalone --nproc-per-node=8 tp8_check.py
+~~~
+
+TP8 시험은 BF16 [1~5 또는 8, 4096]의 합과 입력 변경 후 그래프 재생 결과를 확인하고 rank별 중앙값 중 최댓값을 µs로 출력한다. tp8 시험에서 custom 경로가 선택되지 않으면 실패한다. NVLink/P2P 미충족 시 강제하지 말고 0으로 진행한다.
+
+### 서버 비교 순서
+
+4절대로 Ray를 재시작한다. 5절의 start.sh가 있는 헤드에서 **한 번에 한 서버만** 기동한다. 8K, budget 2048, C1, APC OFF, prefill 최적화 OFF를 고정한다. 첫 행과 마지막 행에 같은 기준을 다시 측정해 시간 경과에 따른 변동도 확인한다.
+
+~~~bash
+export LING_CSA_SM80=off
+launch_ling_decode() {
+  LING_GRAPH="$2" LING_CUSTOM_AR="$3" LING_CSA_DECODE="$4" \
+    bash "$ROOT/start.sh" "$1" 8192 2048 0
+}
+# 각 명령 사이에 B에서 검증 후 A에서 Ctrl+C, Ray 자원 반환 확인
+launch_ling_decode stock eager 0 off
+launch_ling_decode shadow eager 0 shadow
+launch_ling_decode graph decode 0 off
+launch_ling_decode ar eager tp8 off
+launch_ling_decode selector eager 0 on
+launch_ling_decode graph-ar decode tp8 off
+launch_ling_decode combined decode tp8 on
+launch_ling_decode stock-repeat eager 0 off
+~~~
+
+B에서는 실행 태그를 A와 맞춘다. smoke와 shadow가 실패하면 다음 조합으로 넘어가지 않는다. shadow 시간은 속도 집계에서 제외한다.
+
+~~~bash
+source /local_scratch/ling33/ling-env.sh
+cd "$APP"
+tag=stock
+python smoke.py
+grep -Ei 'FULL_DECODE_ONLY|captur|replay|Ling SM80 TP8|Ling SM80 CSA decode|all.reduce|graph.*fallback' "$RUN/$tag.log" | tail -60
+if [ "$tag" != shadow ]; then
+    python bench.py "$RUN/$tag-7680.csv" --prompt 7680 --output 128 --warmup 1 --repeat 5
+fi
+~~~
+
+- **LING_GRAPH=decode**는 Kimi의 FULL_DECODE_ONLY 설정을 사용한다. 현재 C1 요청 크기 [1]만 지정한다. prefill graph는 사용하지 않는다. 실제 캡처 완료와 replay를 worker 로그나 프로파일러에서 확인한다. 모드 요청 문자열만으로는 판정하지 않는다.
+- **LING_CUSTOM_AR=tp8**은 작은 BF16 2차원 입력(폭 4096, 1~8행)에서 vLLM 기본 CustomAllreduce를 먼저 시도한다. TP8·SM80·기본 topology 검사와 그래프 버퍼 등록을 유지한다. ETP, EP, PP는 우선 처리를 하지 않는다. 그 밖의 경우 vLLM 기본 순서로 복귀한다. 1은 기존 자동 선택, 0은 CustomAllreduce 비활성이다. 0도 다른 백엔드가 선택될 수 있다. 실제 우선 경로 로그는 Ling SM80 TP8 custom AR selected이다.
+- **LING_CSA_DECODE=shadow**는 같은 점수에서 기존 정렬과 fused selector의 2051개 슬롯을 비교한다. 오류 시 해당 행에서 중단하고 shadow와 graph의 조합은 거부한다. **on**은 기존 Triton radix selector를 SM80에서 사용한다. 최대 후보 262144개까지 지원하도록 범위를 열었다. 완성 블록 512개 이하 또는 가시 범위 밖에서는 채점을 생략한다. 긴 문맥에서는 여러 번 순회하는 커널이 느릴 수 있어 8K 측정값을 1M에 외삽하지 않는다.
+- 실제 선택 로그가 없으면 Ray worker 로그도 확인한다. A/A가 변동하는 환경에서는 11절의 동일 history 최초 분기와 후보 차이를 함께 검토한다. 최종 후보에는 11절 core와 speed, APC 시험을 반복한다. 숫자 이상, capture 실패, 통신 오류가 나면 해당 기능을 끄고 stock으로 재시작한다. 어느 설정도 GPU 통과 전에는 운영 기본값으로 올리지 않는다.

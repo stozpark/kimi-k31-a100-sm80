@@ -1,0 +1,58 @@
+Python 3.12.16, torch 2.16.0+cpu, Triton 3.8.0. Isolated CPU tests on pinned source subset. No live GPU, Ray or NCCL measurements.
+PASS bash -n on serve.sh, prepare.sh and 37 runbook snippets
+TRITON_INTERPRET=1 python decode_check.py SRC
+PASS 512 blocks 20 rows
+PASS 513 blocks 20 rows
+PASS 2048 blocks 20 rows
+PASS 8192 blocks 20 rows
+PASS 65536 blocks 20 rows
+PASS 262144 blocks 20 rows
+PASS paged score skip=512 vs full + stable sort, 7 rows, reversed pages, NaN scratch
+PASS 5 patches on pinned subset; dispatch files byte-equal
+PASS decode launch 39 allowed 105 rejected
+PASS launcher 180 argv combinations
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 0.746s
+
+OK
+..
+----------------------------------------------------------------------
+Ran 2 tests in 0.003s
+
+OK
+PASS TP/ETP/PP, TP size, override, invariant, architecture
+PASS small BF16 TP8 priority, width/dtype/rows/topology fallback
+PASS SM80 selector mode, graph, capacity, speculative guards
+PASS shadow mismatch injection, padded columns
+PASS fused MLA old mapping miss reproduced, both/none/direct/mixed exclusions
+PASS explicit Marlin filter and SM80 eligibility, SM70 and invariant rejection
+PASS TP8 custom AR predicate, alignment, topology, disable and byte boundary
+PASS CSA pooling, anchors and tails across 5 chunk sizes x 3 aligned prefix offsets
+PASS SM80 2048 i32 85280 1024
+PASS SM80 2048 i64 85280 1024
+PASS SM80 8192 i32 85280 1024
+PASS SM80 8192 i64 85280 1024
+PASS SM80 65536 i32 85280 1024
+PASS SM80 65536 i64 85280 1024
+PASS SM80 262144 i32 85280 1024
+PASS SM80 262144 i64 85280 1024
+PASS SM80 MMA cubin 82848 bytes
+PASS 63 selector rows through 262144 blocks including ties, signed zero and tails
+PASS shadow mismatch injection, padded columns and null request
+PASS 5 ring wraps and signed zero / tie / padding
+PASS 11 visibility lengths, 2176-wide physical buffer
+PASS page permutation and packed FP8 cache roundtrip
+_hadamard_fp8_kernel sm_80 cubin bytes 14240 shared 512
+_score_paged_keys sm_80 cubin bytes 285088 shared 8192
+_triton_mla_sparse_fwd_kernel sm_80 cubin bytes 179312 shared 59392
+_triton_mla_sparse_splitk_kernel sm_80 cubin bytes 185712 shared 59392
+_triton_mla_sparse_reduce_kernel sm_80 cubin bytes 18800 shared 0
+triton/runtime/interpreter.py:557: RuntimeWarning: invalid value encountered in subtract
+  output = op(lhs.data, rhs.data)
+PASS 5 ring wraps and signed zero / tie / padding
+PASS 11 visibility lengths, 2176-wide physical buffer
+PASS page permutation and packed FP8 cache roundtrip
+PASS Hadamard cache encoding and UE8M0 scales
+PASS paged QK scores vs PyTorch
+PASS FP16 sparse MLA vs PyTorch, 8 heads, padding and invalid indices

@@ -78,7 +78,7 @@ assert all(torch.cuda.get_device_capability(i) == (8,0) for i in range(8))
 PY
 ~~~
 
-양쪽 tree.sha와 패키지 버전을 대조한다. 로컬 커밋 시각 때문에 HEAD 해시는 달라도 된다. 빌드 중 호스트 RAM 부족 시 MAX_JOBS=2로 낮춘다. PR SHA fetch가 불가능하면 **새 경로**에 고정 main을 checkout하고 이 디렉터리의 68633.patch → ling.patch → guards.patch를 순서대로 git apply --index로 적용한다. git write-tree로 양쪽 결과를 대조한다. [vLLM 설치 문서](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)도 참고한다.
+양쪽 tree.sha와 패키지 버전을 대조한다. 로컬 커밋 시각 때문에 HEAD 해시는 달라도 된다. 빌드 중 호스트 RAM 부족 시 MAX_JOBS=2로 낮춘다. PR SHA fetch가 불가능하면 **새 경로**에 고정 main을 checkout하고 이 디렉터리의 68633.patch → ling.patch → guards.patch → csa_sm80.patch를 순서대로 git apply --index로 적용한다. git write-tree로 양쪽 결과를 대조한다. [vLLM 설치 문서](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)도 참고한다.
 
 ## 3. 체크포인트 고정 및 사전 검사
 
@@ -327,3 +327,75 @@ bash "$ROOT/start.sh" candidate 32768 8192 1
 - 로딩 OOM은 실제 PP 배치, 다른 프로세스, FP8 경로와 재패킹 피크부터 확인한다. prefill OOM은 예산을 낮춘다. KV 용량 부족은 최대 길이를 줄이고 APC OFF와 비교한다.
 - Ray 대기나 NCCL 정지는 양쪽 IP, NIC, 방화벽, GPU 반환, 버전과 rank 배치를 확인한다. 필요하면 양쪽 Ray 시작 전 NCCL_DEBUG=INFO를 설정한다.
 - 종료는 A에서 Ctrl+C 후 전용 클러스터인 경우에만 워커와 헤드 순으로 ray stop을 실행한다. 두 노드에서 nvidia-smi로 반환을 확인한다. 공유 Ray는 종료하지 않는다.
+
+## 10. SM80 CSA prefill
+
+1M용 실험 옵션이다. 8절의 기존 경로와 설정을 맞춰 비교한다. 기본값은 off다. **처음 설치할 때는 위 2절에서 새 prepare.sh를 사용하면 패치가 포함된다.** 기존 28c8721 설치는 양쪽에서 서버와 전용 Ray를 내리고 다음을 실행한다. editable 설치 기준이며 wheel 설치는 패치 후 재빌드한다.
+
+~~~bash
+source "$HOME/ling-env.sh"
+cd "$APP"
+git pull --ff-only origin ling33-sm80
+git -C "$SRC" apply --check "$APP/csa_sm80.patch" &&
+git -C "$SRC" apply "$APP/csa_sm80.patch"
+~~~
+
+양쪽에서 동일 파일을 확인하고 CPU 및 단일 GPU 검사를 한다. GPU 검사는 실가중치 없이 1M 끝부분 33개 행도 검사한다.
+
+~~~bash
+sha256sum "$SRC"/vllm/models/bailing_v3/nvidia/ops/csa{,_sm80}.py
+python csa_sm80_check.py "$SRC"
+TRITON_INTERPRET=1 python csa_sm80_check.py "$SRC"
+CUDA_VISIBLE_DEVICES=0 python csa_sm80_check.py "$SRC" --gpu
+~~~
+
+4절대로 Ray를 다시 시작한다. 5절의 start.sh를 사용한다. 헤드 A에서 한 번에 하나만 실행하고 B에서 검사한 뒤 종료한다.
+
+~~~bash
+LING_CSA_SM80=off bash "$ROOT/start.sh" csa-off 32768 8192 0
+# B 검사 후 Ctrl+C
+LING_CSA_SM80=shadow bash "$ROOT/start.sh" csa-shadow 32768 8192 0
+# shadow 통과 후 Ctrl+C
+LING_CSA_SM80=on bash "$ROOT/start.sh" csa-on 32768 8192 0
+~~~
+
+B에서 현재 서버에 맞게 mode를 변경한다. shadow는 양쪽을 계산하고 기존 인덱스를 사용한다. 실제 요청의 2,051개 슬롯 중 하나라도 다르면 요청 번호와 최초 불일치 행을 보고하고 예외를 발생시킨다. 진단용 전용 서버에서만 사용한다.
+
+~~~bash
+mode=off
+python smoke.py
+if [ "$mode" = shadow ]; then
+  python bench.py "$RUN/csa-shadow.csv" --warmup 0 --repeat 1
+else
+  python bench.py "$RUN/csa-$mode.csv" --warmup 1 --repeat 5
+fi
+grep -E 'Ling SM80 CSA active|SM80 CSA mismatch' "$RUN/csa-$mode.log" || true
+~~~
+
+shadow/on에서는 실제 활성화 로그를 서버 또는 Ray worker 로그에서 확인한다. 출력이 없으면 검증 보류다. off/on 완료 후 아래를 실행한다.
+
+~~~bash
+python - <<'PY'
+import csv, os, pathlib, statistics
+root = pathlib.Path(os.environ["RUN"])
+def read(mode):
+    with (root / f"csa-{mode}.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows)==5
+    assert all((r["prompt"], r["output"]) == ("24576","128") for r in rows)
+    print(mode, {k:statistics.median(float(r[k]) for r in rows)
+                 for k in ("ttft_ms","decode_tps","e2e_s")})
+    return {r["output_sha256"] for r in rows}
+assert len(read("off") | read("on")) == 1, "Check OFF/OFF and shadow before rollout"
+PY
+~~~
+
+불일치나 메모리 부족이 발생하면 off로 재시작한다. 통과하면 6절 APC 시험을 같은 모드에서 반복한 뒤 8절의 n을 늘린다. 긴 입력도 동일 길이의 off/on을 비교할 수 있는 범위에서 측정한다. shadow 시간은 성능 집계에서 제외한다. 1M에 가까운 길이는 끝 구간까지 실제로 생성돼야 통과다.
+
+### 구현과 한계
+
+- SM80 eager, 비투기 실행, 32헤드·128차원·압축비 4·예산 2048 전용이다. 한 요청의 2행 이상, 완성 블록 513~262144개에서 동작한다. decode와 명시적 reference는 기존 경로를 유지한다.
+- Kimi의 [키 재사용과 비교 시험](https://github.com/stozpark/kimi-k31-a100-sm80/blob/rc/sm80-prefix-fallback/tests/gpu_sm80_prefill_shard.py)을 참고했다. 요청 청크 내 FP8 키를 FP16으로 한 번 변환하고 두 쿼리가 같은 키 타일을 공유한다. 요청 간 상태를 저장하지 않는다. TP 행 분할, Markov, Marlin QDQ는 도입하지 않았다.
+- Triton MMA의 FP32 누산, ReLU, 헤드 가중합, 스케일 및 순위 키 생성을 합쳤다. FP32 비트 순위와 작은 블록 ID 우선 규칙을 int64에 담고 torch.topk 후 선택한 512개만 시간순으로 정렬한다. 같은 점수의 동률은 결정적이다. 연산 순서로 인한 점수 차이는 shadow에서 검증한다.
+- 1M 끝에서 파이썬 루프 단위는 기존 1행에서 최대 32행이다. int64 순위 버퍼는 최대 64 MiB다. 키, 쿼리, topk 내부 임시 메모리는 별도다. 모든 후보를 채점하므로 장문 전체 연산량은 여전히 길이의 제곱에 비례한다. 처리 속도와 메모리 절감은 실측 전이다.
+- 검토 시점의 [main](https://github.com/vllm-project/vllm/blob/2db85e2172048a5dcba05531a445a87329cad59a/vllm/models/bailing_v3/nvidia/ops/csa.py)은 고정 버전과 같은 CSA 소스였다. [공식 레시피](https://github.com/vllm-project/vllm/pull/77850)는 H200/B300 대상이다. [SM80 백엔드 이슈](https://github.com/vllm-project/vllm/issues/66960), [SM80 PR](https://github.com/vllm-project/vllm/pull/68633), [별도 sparse MLA scatter 오프셋 PR](https://github.com/vllm-project/vllm/pull/78762)을 확인했다. 새 순위 버퍼는 int64 행 오프셋을 사용한다. 별도 scatter PR은 병합하지 않았다.

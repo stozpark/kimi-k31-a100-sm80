@@ -29,12 +29,19 @@ case "${LING_CUSTOM_AR:-0}" in
     1) ;; # Allow vLLM's topology checks to decide.
     *) exit 2 ;;
 esac
+mode=${LING_CSA_SM80:-off}
+case "$mode" in
+    off|on|shadow) ;;
+    *) echo "LING_CSA_SM80 must be off, shadow or on" >&2; exit 2 ;;
+esac
+extra=$(printf '{"kda_prefill_backend":"triton","kda_decode_backend":"triton","ling_sm80_prefill":"%s"}' "$mode")
+echo "Ling SM80 CSA prefill requested=$mode" >&2
 echo "context=$context budget=$budget prefix=$prefix custom_ar_allowed=${LING_CUSTOM_AR:-0}" >&2
 echo "Ling SM80 TP8 PP2 partition=$VLLM_PP_LAYER_PARTITION" >&2
 exec vllm serve "$model" --trust-remote-code --served-model-name ling33 \
     --tensor-parallel-size 8 --pipeline-parallel-size 2 \
     --distributed-executor-backend ray --enable-expert-parallel \
-    --additional-config '{"kda_prefill_backend":"triton","kda_decode_backend":"triton"}' \
+    --additional-config "$extra" \
     --linear-backend marlin --moe-backend marlin --dtype bfloat16 --kv-cache-dtype auto \
     --gpu-memory-utilization 0.85 --max-model-len "$context" \
     --max-num-seqs 1 --max-num-batched-tokens "$budget" --enable-chunked-prefill \

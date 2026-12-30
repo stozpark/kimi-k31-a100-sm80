@@ -1,0 +1,159 @@
+diff --git a/vllm/models/bailing_v3/nvidia/ops/csa.py b/vllm/models/bailing_v3/nvidia/ops/csa.py
+index 1b2da44..3b699e0 100644
+--- a/vllm/models/bailing_v3/nvidia/ops/csa.py
++++ b/vllm/models/bailing_v3/nvidia/ops/csa.py
+@@ -391,6 +391,18 @@ class LingCSAIndexer(nn.Module):
+         self.max_decode_blocks = (
+             vllm_config.model_config.max_model_len + self.ratio - 1
+         ) // self.ratio
++        extra = getattr(vllm_config, "additional_config", None)
++        mode = extra.get("ling_sm80_prefill") if isinstance(extra, dict) else None
++        self.sm80_shadow = mode == "shadow"
++        self.sm80_prefill = (
++            mode in ("on", "shadow")
++            and current_platform.is_cuda()
++            and torch.cuda.get_device_capability() == (8, 0)
++            and vllm_config.model_config.enforce_eager
++            and not self.speculative
++            and (self.n_heads, self.head_dim, self.ratio, self.budget)
++            == (32, 128, 4, 2048)
++        )
+         self.use_fused_prefill = (
+             self.use_fused_csa
+             and (self.n_heads, self.head_dim, self.ratio, self.budget)
+@@ -762,6 +774,38 @@ class LingCSAIndexer(nn.Module):
+                 total_blocks,
+                 self.head_dim,
+             )
++            shadow = None
++            if (
++                self.sm80_prefill
++                and not reference
++                and end - start >= 2
++                and 512 < total_blocks <= 262144
++            ):
++                from vllm.models.bailing_v3.nvidia.ops.csa_sm80 import sm80_prefill
++
++                if not getattr(self, "_sm80_reported", False):
++                    from vllm.logger import init_logger
++
++                    init_logger(__name__).info(
++                        "Ling SM80 CSA active shadow=%s blocks=%d",
++                        self.sm80_shadow,
++                        total_blocks,
++                    )
++                    self._sm80_reported = True
++
++                dst = self.topk_indices_buffer[start:end]
++                if self.sm80_shadow:
++                    shadow = torch.empty_like(dst)
++                sm80_prefill(
++                    query[start:end],
++                    k,
++                    weights[start:end],
++                    scales,
++                    prefix,
++                    dst if shadow is None else shadow,
++                )
++                if shadow is None:
++                    continue
+             k = k.float()
+             # Bound [rows, heads, blocks] score scratch to approximately 16 MiB.
+             tile = max(1, min(128, 4_194_304 // max(1, self.n_heads * total_blocks)))
+@@ -773,6 +817,15 @@ class LingCSAIndexer(nn.Module):
+                 )
+                 selected = csa_select_tokens(scores, visible, self.ratio, self.budget)
+                 self.topk_indices_buffer[lo:hi, : selected.shape[1]].copy_(selected)
++            if shadow is not None:
++                ref = self.topk_indices_buffer[start:end, :2051]
++                # Skip dummy requests with null caches. Compare before MLA.
++                mismatch = (shadow[:, :2051] != ref).any(dim=1) & live[req]
++                if mismatch.any().item():
++                    row = mismatch.int().argmax().item()
++                    raise RuntimeError(
++                        f"SM80 CSA mismatch request={req} prefix={prefix} row={row}"
++                    )
+         tail_slots = raw.tail_slots(self.ratio)
+         qsa_store_cache_rows(ring, tail_slots, projected)
+         if position_ring is not None:
+diff --git a/vllm/models/bailing_v3/nvidia/ops/csa_sm80.py b/vllm/models/bailing_v3/nvidia/ops/csa_sm80.py
+new file mode 100644
+index 0000000..a24815b
+--- /dev/null
++++ b/vllm/models/bailing_v3/nvidia/ops/csa_sm80.py
+@@ -0,0 +1,75 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Opt-in Ling SM80 CSA prefill. No state is retained across requests."""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _rank_pairs(Q, K, W, S, Out, rows, blocks, prefix, N: tl.constexpr):
++    # Two queries share one K tile. E4M3 values are exact in half.
++    r = tl.program_id(0) * 2
++    col = tl.program_id(1) * N + tl.arange(0, N)
++    h = r * 32 + tl.arange(0, 64)
++    d = tl.arange(0, 128)
++    q = tl.load(Q + h[:, None] * 128 + d[None, :], h[:, None] < rows * 32, 0.0)
++    k = tl.load(K + col[:, None] * 128 + d[None, :], col[:, None] < blocks, 0.0)
++    w = tl.load(W + h, h < rows * 32, 0.0)
++    s = tl.load(S + col, col < blocks, 0.0)
++    dots = tl.dot(q, tl.trans(k), out_dtype=tl.float32)
++    weighted = tl.maximum(dots, 0.0) * w[:, None]
++    scores = tl.sum(tl.reshape(weighted, (2, 32, N)), 1) * s[None, :]
++    # Match csa_select_tokens' signed FP32 radix order, including +/-0.
++    # Reserve 20 low bits for reverse ID. All keys are unique, so topk
++    # needs no stable sort. Keep invisible columns below every valid rank.
++    bits = scores.to(tl.int32, bitcast=True)
++    key = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
++    rank = key.to(tl.int64) * 1048576 - col[None, :]
++    row = r + tl.arange(0, 2)
++    complete = (prefix + row + 1) // 4
++    rank = tl.where(col[None, :] < complete[:, None], rank, -(1 << 62))
++    off = row[:, None].to(tl.int64) * blocks + col[None, :]
++    tl.store(Out + off, rank, (row[:, None] < rows) & (col[None, :] < blocks))
++
++
++def _expand(ranks, lengths):
++    ids = ranks.topk(512, dim=1, sorted=False).indices.sort(dim=1).values
++    slots = torch.arange(2051, device=ranks.device, dtype=torch.int32)
++    tokens = (ids.int()[:, :, None] * 4 + slots[:4]).flatten(1)
++    tail = (lengths[:, None] // 4) * 4 + slots[:3]
++    result = torch.cat((tokens, tail), dim=1)
++    result = torch.where(lengths[:, None] // 4 <= 512, slots, result)
++    return result.masked_fill(result >= lengths[:, None], -1)
++
++
++def sm80_prefill(query, keys, weights, scales, prefix, out):
++    rows = query.shape[0]
++    blocks = keys.shape[0]
++    assert 512 < blocks <= 262144 and blocks == (prefix + rows) // 4
++    assert keys.shape == (blocks, 128) and scales.shape == (blocks,)
++    assert query.shape == (rows, 32, 128) and weights.shape == (rows, 32)
++    assert out.shape[0] == rows and out.shape[1] >= 2051
++    q = query.half().contiguous()
++    k = keys.half().contiguous()
++    w = weights.float().contiguous()
++    s = scales.float().contiguous()
++    tile = min(rows, 128, 8388608 // blocks)  # <= 64 MiB ranks
++    buf = torch.empty((tile, blocks), dtype=torch.int64, device=q.device)
++    lengths = torch.arange(1, rows + 1, device=q.device, dtype=torch.int32) + prefix
++    for lo in range(0, rows, tile):
++        n = min(tile, rows - lo)
++        ranks = buf[:n]
++        _rank_pairs[(triton.cdiv(n, 2), triton.cdiv(blocks, 64))](
++            q[lo:],
++            k,
++            w[lo:],
++            s,
++            ranks,
++            n,
++            blocks,
++            prefix + lo,
++            64,
++            num_warps=4,
++        )
++        out[lo : lo + n, :2051].copy_(_expand(ranks, lengths[lo : lo + n]))

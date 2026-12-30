@@ -31,4 +31,7 @@ git commit -qm "Use SM80 byte codecs in Ling CSA Hadamard and paged scoring"
 git apply --index "$here/guards.patch"
 git diff --cached --check
 git commit -qm "Guard sparse MLA request rows and expose fused FP8 mapping"
-git log --oneline -3
+git apply --index "$here/csa_sm80.patch"
+git diff --cached --check
+git commit -qm "Add opt-in SM80 key reuse and bounded Ling CSA top-k"
+git log --oneline -4

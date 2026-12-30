@@ -1,0 +1,279 @@
+diff --git a/vllm/model_executor/layers/fused_moe/experts/ling_sm80_align.py b/vllm/model_executor/layers/fused_moe/experts/ling_sm80_align.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..80b1d3418424d713a16207cf5ba80dc1497ec067
+--- /dev/null
++++ b/vllm/model_executor/layers/fused_moe/experts/ling_sm80_align.py
+@@ -0,0 +1,121 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Ling EP8 variant of Kimi overlay sm80_marlin_align.py."""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _maximum(a, b):
++    return tl.maximum(a, b)
++
++
++@triton.jit
++def _align(
++    Ids,
++    Map,
++    Sorted,
++    Experts,
++    Total,
++    C: tl.constexpr,
++    E: tl.constexpr,
++    B: tl.constexpr,
++    R: tl.constexpr,
++    CAP: tl.constexpr,
++):
++    i = tl.arange(0, R)
++    raw = tl.load(Ids + i, i < C, other=-1)
++    valid = (i < C) & (raw >= 0) & (raw < E)
++    ids = tl.where(valid, raw, 0).to(tl.int32)
++    local = tl.load(Map + ids, valid, other=-1).to(tl.int32)
++    valid = valid & (local >= 0) & (local < 64)
++    ids = tl.where(valid, local, 0)
++    # Unique keys sort stably by expert and then original route ID.
++    key = tl.where(valid, ids * R + i, E * R + i)
++    key = tl.sort(key, descending=False)
++    expert = key // R
++    route = key % R
++    active = expert < E
++    prev = tl.gather(expert, tl.maximum(i - 1, 0), 0)
++    nxt = tl.gather(expert, tl.minimum(i + 1, R - 1), 0)
++    first = (i == 0) | (expert != prev)
++    last = (i == R - 1) | (expert != nxt)
++    start = tl.associative_scan(tl.where(first, i, 0), 0, _maximum)
++    count = i - start + 1
++    pad = tl.where(active & last, (B - count % B) % B, 0)
++    # Only preceding groups' padding contributes to a valid route offset.
++    dst = i + tl.cumsum(pad, 0) - pad
++    total = tl.sum(active.to(tl.int32), 0) + tl.sum(pad, 0)
++    tl.store(Total, total)
++    tl.store(Sorted + dst, route, active)
++    # Every nonempty group starts on a block boundary. Larger groups can
++    # produce more than one block; store the expert for each block start.
++    tl.store(Experts + dst // B, expert, active & (dst % B == 0))
++    # Write each group's own padding, then the unused tail. These stores
++    # are disjoint from all route stores and from one another.
++    p = tl.arange(0, B)
++    tl.store(
++        Sorted + dst[:, None] + 1 + p[None, :],
++        C,
++        (active & last)[:, None] & (p[None, :] < pad[:, None]),
++    )
++    tail = tl.arange(0, CAP)
++    tl.store(Sorted + tail, C, (tail >= total) & (tail < C * B))
++    tl.store(Experts + i, -1, (i >= total // B) & (i < C))
++
++
++def eligible(topk_ids, expert_map, local_experts, global_experts, block):
++    return (
++        block == 8
++        and global_experts == 512
++        and local_experts == 64
++        and topk_ids.ndim == 2
++        and topk_ids.shape[1] == 8
++        and 1 <= topk_ids.shape[0] <= 8
++        and topk_ids.dtype in (torch.int32, torch.int64)
++        and topk_ids.is_contiguous()
++        and expert_map is not None
++        and expert_map.shape == (512,)
++        and expert_map.device == topk_ids.device
++        and expert_map.dtype == torch.int32
++        and expert_map.is_contiguous()
++    )
++
++
++def align(topk_ids, expert_map):
++    c = topk_ids.numel()
++    r = triton.next_power_of_2(c)
++    out = torch.empty(c * 8, device=topk_ids.device, dtype=torch.int32)
++    expert = torch.empty(c, device=topk_ids.device, dtype=torch.int32)
++    total = torch.empty(1, device=topk_ids.device, dtype=torch.int32)
++    _align[(1,)](
++        topk_ids,
++        expert_map,
++        out,
++        expert,
++        total,
++        c,
++        512,
++        8,
++        r,
++        r * 8,
++        num_warps=1 if c <= 32 else 2,
++    )
++    return out, expert, total
++
++
++def canonical(layout, count):
++    # Only expert/route membership matters. Stock may permute block order.
++    tokens, experts, total = layout
++    size = int(total.item())
++    if size < 0 or size > count * 8 or size % 8:
++        raise RuntimeError("Invalid Ling Marlin padding")
++    pairs = []
++    for e, block in zip(
++        experts[: size // 8].tolist(), tokens[:size].view(-1, 8).tolist(), strict=True
++    ):
++        if not 0 <= e < 64 or any(t < 0 or t > count for t in block):
++            raise RuntimeError("Invalid Ling Marlin expert or route")
++        pairs.extend((e, t) for t in block)
++    return sorted(pairs)
+diff --git a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+index 7dee471b752e4191b5cbe1f1e8112ed784b39147..d3a98971975c8f054155ca24e3942b5d9a865eda 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+@@ -230,6 +230,7 @@ def fused_marlin_moe(
+     output: torch.Tensor | None = None,
+     activation_config: ApplyMoEActivationConfig | None = None,
+     mul_topk_weights_in_gemm2: bool = True,
++    ling_align: str = "off",
+ ) -> torch.Tensor:
+     """This function computes a Mixture of Experts (MoE) layer using two sets of
+     weights, w1 and w2, and top-k gating mechanism.
+@@ -318,13 +319,39 @@ def fused_marlin_moe(
+         if M * topk / E / block_size_m < 0.9:
+             break
+ 
+-    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+-        topk_ids,
+-        block_size_m,
+-        global_num_experts,
+-        expert_map,
+-        ignore_invalid_experts=True,
+-    )
++    layout = None
++    if (
++        ling_align in ("on", "shadow")
++        and quant_type_id == scalar_types.float8_e4m3fn.id
++        and hidden_states.dtype == torch.bfloat16
++        and K == 4096
++        and hidden_states.shape[0] == topk_ids.shape[0]
++    ):
++        from vllm.model_executor.layers.fused_moe.experts.ling_sm80_align import (
++            align,
++            canonical,
++            eligible,
++        )
++
++        if eligible(topk_ids, expert_map, E, global_num_experts, block_size_m):
++            from vllm.logger import init_logger
++
++            init_logger(__name__).info_once("Ling SM80 EP8 alignment %s", ling_align)
++            layout = align(topk_ids, expert_map)
++    if layout is None or ling_align == "shadow":
++        stock = moe_align_block_size(
++            topk_ids,
++            block_size_m,
++            global_num_experts,
++            expert_map,
++            ignore_invalid_experts=True,
++        )
++        if layout is not None:
++            count = topk_ids.numel()
++            if canonical(layout, count) != canonical(stock, count):
++                raise RuntimeError("Ling EP8 Marlin route alignment mismatch")
++        layout = stock
++    sorted_token_ids, expert_ids, num_tokens_post_padded = layout
+ 
+     assert activation is not None
+     moe_output = _fused_marlin_moe(
+@@ -570,6 +597,24 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
+         # Round the inputs of both GEMMs to MXFP8 values when the experts were
+         # trained against MXFP8 activations.
+         self.emulate_mxfp8_activations = moe_config.qat_activation_key == kMxfp8Dynamic
++        from vllm import envs
++        from vllm.config import get_current_vllm_config_or_none
++
++        config = get_current_vllm_config_or_none()
++        extra = getattr(config, "additional_config", None)
++        mode = extra.get("ling_marlin_align") if isinstance(extra, dict) else None
++        self.ling_align = "off"
++        if (
++            mode in ("on", "shadow")
++            and quant_config.use_fp8_w8a16
++            and not self.emulate_mxfp8_activations
++            and not envs.VLLM_BATCH_INVARIANT
++            and current_platform.is_cuda()
++            and torch.cuda.get_device_capability() == (8, 0)
++        ):
++            if mode == "shadow" and not config.model_config.enforce_eager:
++                raise ValueError("Marlin alignment shadow requires eager execution")
++            self.ling_align = mode
+ 
+     @staticmethod
+     def _supports_expert_bias() -> bool:
+@@ -814,6 +859,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
+                 activation_func=self.activation,
+                 activation_config=self.activation_config,
+                 moe_sum=finalize_expert_output,
++                ling_align=self.ling_align if not hooked else "off",
+                 expert_map=expert_map,
+                 output=output,
+                 # Workspaces are swapped in workspace_shapes() to account for proper
+diff --git a/vllm/models/bailing_v3/common/kda.py b/vllm/models/bailing_v3/common/kda.py
+index e232dce8eb25af9f56ea652ee35f6b432ce99ab4..63e43946b3d40808c8585af131c227003c17332f 100644
+--- a/vllm/models/bailing_v3/common/kda.py
++++ b/vllm/models/bailing_v3/common/kda.py
+@@ -288,6 +288,18 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
+         )
+         extra = vllm_config.additional_config
+         extra = extra if isinstance(extra, dict) else {}
++        self.sm80_bv = 32
++        requested_bv = extra.get("ling_kda_bv", 32)
++        if (
++            requested_bv in (8, 16)
++            and not self.num_speculative_tokens
++            and self.local_num_heads == 8
++            and self.head_dim == 128
++            and current_platform.is_cuda()
++            and torch.cuda.get_device_capability() == (8, 0)
++        ):
++            self.sm80_bv = requested_bv
++            logger.info_once("Ling SM80 packed KDA requested BV=%d", requested_bv)
+         self.kda_decode_backend = self._resolve_decode_backend(
+             extra.get("kda_decode_backend", "auto")
+         )
+@@ -579,6 +591,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
+             indices = indices[: qkv.shape[0]]
+             return fused_recurrent_kda_packed_decode(
+                 mixed_qkv=self._update_conv(qkv, indices),
++                sm80_bv=self.sm80_bv,
+                 state_indices=indices,
+                 out=out,
+                 **recurrent,
+diff --git a/vllm/models/bailing_v3/common/ops/fused_recurrent.py b/vllm/models/bailing_v3/common/ops/fused_recurrent.py
+index e5ff7017e8096db225c4e31117da7a43de87c1ce..2b69c9fa1e57046f4044e109ecd398b7e4bb7b73 100644
+--- a/vllm/models/bailing_v3/common/ops/fused_recurrent.py
++++ b/vllm/models/bailing_v3/common/ops/fused_recurrent.py
+@@ -406,6 +406,7 @@ def fused_recurrent_kda_packed_decode(
+     state_indices: torch.Tensor,
+     scale: float | None = None,
+     out: torch.Tensor | None = None,
++    sm80_bv: int = 32,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Run one-token KDA decode directly from packed post-conv QKV."""
+     if mixed_qkv.ndim != 2 or mixed_qkv.stride(-1) != 1:
+@@ -451,6 +452,16 @@ def fused_recurrent_kda_packed_decode(
+ 
+     BK = next_power_of_2(K)
+     BV = min(next_power_of_2(V), 32)
++    # C1 on SM80 has only 32 CTAs with BV=32. Split the independent
++    # V rows, keeping the K reduction, gate, FP32 state and four warps.
++    if (
++        sm80_bv in (8, 16)
++        and 1 <= B <= 8
++        and (H, V, K) == (8, 128, 128)
++        and mixed_qkv.dtype == torch.bfloat16
++        and initial_state.dtype == torch.float32
++    ):
++        BV = sm80_bv
+     if scale is None:
+         scale = K**-0.5
+ 

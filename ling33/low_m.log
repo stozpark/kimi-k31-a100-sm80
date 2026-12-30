@@ -1,0 +1,48 @@
+Python 3.12.16, torch 2.16.0+cpu, Triton 3.8.0. Pinned source subset, no GPU or full model run.
+PASS 16 SM80 alignment builds and 7 fallback guards
+PASS 64 EP8 layouts: linear/round-robin, duplicates, empty, invalid and padding
+BV 32 C1 CTAs 32
+PASS SM80 BF16 packed KDA decode, cubin bytes 130176
+BV 16 C1 CTAs 64
+PASS SM80 BF16 packed KDA decode, cubin bytes 72576
+BV 8 C1 CTAs 128
+PASS SM80 BF16 packed KDA decode, cubin bytes 44672
+BV 32 C1 CTAs 32
+PASS KDA recurrence vs torch, 3 steps, 8 heads, slot reorder, null, pad, strided state
+BV 16 C1 CTAs 64
+PASS KDA recurrence vs torch, 3 steps, 8 heads, slot reorder, null, pad, strided state
+BV 8 C1 CTAs 128
+PASS KDA recurrence vs torch, 3 steps, 8 heads, slot reorder, null, pad, strided state
+PASS launch 15 valid 17 rejected
+PASS KDA C1/C8 launch grids, batch, state, activation and invalid tile fallback
+PASS EP8 dispatch, fallback, equivalent route permutations and injected shadow mismatch
+PASS patch 6 applied on pinned source subset after patches 1-5, modified files byte-equal
+PASS launcher 180 argv combinations
+PASS decode launch 39 allowed 105 rejected
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 0.522s
+
+OK
+..
+----------------------------------------------------------------------
+Ran 2 tests in 0.021s
+
+OK
+PASS full-size FP8 routed expert, W13/W2, block scales, Marlin input bytes (CUDA repack stubbed)
+PASS shared expert gate/up/fused/down TP8 weight + scale padding
+PP 0 layers 0 35 KDA 32 CSA 4 MoE 32 routed FP8 GiB/rank 30.0
+PP 1 layers 36 71 KDA 31 CSA 5 MoE 36 routed FP8 GiB/rank 33.75
+PP 0 layers 0 37 KDA 34 CSA 4 MoE 34 routed FP8 GiB/rank 31.875
+PP 1 layers 38 71 KDA 29 CSA 5 MoE 34 routed FP8 GiB/rank 31.875
+PASS TP8 KDA conv loader and DS/SD state geometry
+PASS split MLA checkpoint projection merge
+PASS 2 requests x 8192, 5 block sizes, ring wrap/null, compressed slots and strided MLA
+PASS fused MLA old mapping miss reproduced, both/none/direct/mixed exclusions
+PASS explicit Marlin filter and SM80 eligibility, SM70 and invariant rejection
+PASS TP8 custom AR predicate, alignment, topology, disable and byte boundary
+PASS CSA pooling, anchors and tails across 5 chunk sizes x 3 aligned prefix offsets
+PASS TP/ETP/PP, TP size, override, invariant, architecture
+PASS small BF16 TP8 priority, width/dtype/rows/topology fallback
+PASS SM80 selector mode, graph, capacity, speculative guards
+PASS shadow mismatch injection, padded columns

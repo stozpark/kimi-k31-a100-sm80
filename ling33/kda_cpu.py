@@ -72,7 +72,7 @@ def interpret():
         # FP32 output isolates recurrence math from interpreter BF16 truncation.
         out = torch.full((3, 8, 128), torch.nan)
         indices = torch.tensor(ids, dtype=torch.int32)
-        kernel[(4, 24)](
+        kernel[(128 // constants["BV"], 24)](
             x,
             g,
             beta,
@@ -110,7 +110,10 @@ def interpret():
     )
 
 
-if os.environ.get("TRITON_INTERPRET") == "1":
-    interpret()
-else:
-    compile_sm80()
+for bv in (32, 16, 8):
+    constants["BV"] = bv
+    print("BV", bv, "C1 CTAs", 8 * (128 // bv), flush=True)
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        interpret()
+    else:
+        compile_sm80()

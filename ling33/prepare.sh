@@ -37,4 +37,7 @@ git commit -qm "Add opt-in SM80 key reuse and bounded Ling CSA top-k"
 git apply --index "$here/decode.patch"
 git diff --cached --check
 git commit -qm "Enable opt-in SM80 decode selector and guarded TP8 priority"
-git log --oneline -5
+git apply --index "$here/low_m.patch"
+git diff --cached --check
+git commit -qm "Tune packed KDA decode and port active-route alignment to Ling EP8"
+git log --oneline -6

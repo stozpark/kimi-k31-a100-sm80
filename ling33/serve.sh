@@ -41,12 +41,22 @@ case "$decode" in
     off|on|shadow) ;;
     *) echo "LING_CSA_DECODE must be off, shadow or on" >&2; exit 2 ;;
 esac
+bv=${LING_KDA_BV:-32}
+align=${LING_MARLIN_ALIGN:-off}
+case "$bv" in
+    8|16|32) ;;
+    *) echo "LING_KDA_BV must be 8, 16 or 32" >&2; exit 2 ;;
+esac
+case "$align" in
+    off|shadow|on) ;;
+    *) echo "LING_MARLIN_ALIGN must be off, shadow or on" >&2; exit 2 ;;
+esac
 graph=${LING_GRAPH:-eager}
 case "$graph" in
     eager) opts+=(--enforce-eager) ;;
     decode)
-        if [[ "$decode" == shadow || "$mode" == shadow ]]; then
-            echo "CSA shadow requires LING_GRAPH=eager" >&2
+        if [[ "$decode" == shadow || "$mode" == shadow || "$align" == shadow ]]; then
+            echo "Shadow requires LING_GRAPH=eager" >&2
             exit 2
         fi
         opts+=(--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1]}')
@@ -54,7 +64,8 @@ case "$graph" in
     *) echo "LING_GRAPH must be eager or decode" >&2; exit 2 ;;
 esac
 echo "Ling graph=$graph CSA decode requested=$decode TP8 priority=$tp8" >&2
-extra=$(printf '{"kda_prefill_backend":"triton","kda_decode_backend":"triton","ling_sm80_prefill":"%s","ling_sm80_decode":"%s","ling_tp8_ar":%s}' "$mode" "$decode" "$tp8")
+echo "Ling KDA BV=$bv Marlin alignment=$align" >&2
+extra=$(printf '{"kda_prefill_backend":"triton","kda_decode_backend":"triton","ling_sm80_prefill":"%s","ling_sm80_decode":"%s","ling_tp8_ar":%s,"ling_kda_bv":%s,"ling_marlin_align":"%s"}' "$mode" "$decode" "$tp8" "$bv" "$align")
 echo "Ling SM80 CSA prefill requested=$mode" >&2
 echo "context=$context budget=$budget prefix=$prefix custom_ar_allowed=${LING_CUSTOM_AR:-0}" >&2
 echo "Ling SM80 TP8 PP2 partition=$VLLM_PP_LAYER_PARTITION" >&2

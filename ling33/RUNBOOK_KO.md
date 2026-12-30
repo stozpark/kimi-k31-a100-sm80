@@ -78,7 +78,7 @@ assert all(torch.cuda.get_device_capability(i) == (8,0) for i in range(8))
 PY
 ~~~
 
-양쪽 tree.sha와 패키지 버전을 대조한다. 로컬 커밋 시각 때문에 HEAD 해시는 달라도 된다. 빌드 중 호스트 RAM 부족 시 MAX_JOBS=2로 낮춘다. PR SHA fetch가 불가능하면 **새 경로**에 고정 main을 checkout하고 이 디렉터리의 68633.patch → ling.patch → guards.patch → csa_sm80.patch → decode.patch를 순서대로 git apply --index로 적용한다. git write-tree로 양쪽 결과를 대조한다. [vLLM 설치 문서](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)도 참고한다.
+양쪽 tree.sha와 패키지 버전을 대조한다. 로컬 커밋 시각 때문에 HEAD 해시는 달라도 된다. 빌드 중 호스트 RAM 부족 시 MAX_JOBS=2로 낮춘다. PR SHA fetch가 불가능하면 **새 경로**에 고정 main을 checkout하고 이 디렉터리의 68633.patch → ling.patch → guards.patch → csa_sm80.patch → decode.patch → low_m.patch를 순서대로 git apply --index로 적용한다. git write-tree로 양쪽 결과를 대조한다. [vLLM 설치 문서](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)도 참고한다.
 
 ## 3. 체크포인트 고정 및 사전 검사
 
@@ -444,7 +444,7 @@ cat "$out/summary.json"
 
 ## 12. C1 decode
 
-**현재 실행 중인 greedy 진단이 끝난 뒤에만 적용한다.** 이번 변경은 기본값을 유지한다. 서버를 내리기 전에 11절의 결과와 로그를 보존한다. 최신 prepare.sh는 패치 5개를 적용한다. 기존 e48a6315 + 4개 패치 환경에서는 새 ling33 디렉터리를 양쪽 노드의 별도 위치로 옮기고, 전용 Ray와 서버가 종료된 뒤 아래 작업을 수행한다. 최신 serve.sh를 start.sh가 실제로 읽는 APP에 배치한다.
+**현재 실행 중인 greedy 진단이 끝난 뒤에만 적용한다.** 이번 변경은 기본값을 유지한다. 서버를 내리기 전에 11절의 결과와 로그를 보존한다. 최신 prepare.sh는 13절까지 패치 6개를 적용한다. 기존 e48a6315 + 4개 패치 환경에서는 새 ling33 디렉터리를 양쪽 노드의 별도 위치로 옮기고, 전용 Ray와 서버가 종료된 뒤 아래 작업을 수행한다. 최신 serve.sh를 start.sh가 실제로 읽는 APP에 배치한다.
 
 ~~~bash
 source /local_scratch/ling33/ling-env.sh
@@ -522,3 +522,79 @@ fi
 - **LING_CUSTOM_AR=tp8**은 작은 BF16 2차원 입력(폭 4096, 1~8행)에서 vLLM 기본 CustomAllreduce를 먼저 시도한다. TP8·SM80·기본 topology 검사와 그래프 버퍼 등록을 유지한다. ETP, EP, PP는 우선 처리를 하지 않는다. 그 밖의 경우 vLLM 기본 순서로 복귀한다. 1은 기존 자동 선택, 0은 CustomAllreduce 비활성이다. 0도 다른 백엔드가 선택될 수 있다. 실제 우선 경로 로그는 Ling SM80 TP8 custom AR selected이다.
 - **LING_CSA_DECODE=shadow**는 같은 점수에서 기존 정렬과 fused selector의 2051개 슬롯을 비교한다. 오류 시 해당 행에서 중단하고 shadow와 graph의 조합은 거부한다. **on**은 기존 Triton radix selector를 SM80에서 사용한다. 최대 후보 262144개까지 지원하도록 범위를 열었다. 완성 블록 512개 이하 또는 가시 범위 밖에서는 채점을 생략한다. 긴 문맥에서는 여러 번 순회하는 커널이 느릴 수 있어 8K 측정값을 1M에 외삽하지 않는다.
 - 실제 선택 로그가 없으면 Ray worker 로그도 확인한다. A/A가 변동하는 환경에서는 11절의 동일 history 최초 분기와 후보 차이를 함께 검토한다. 최종 후보에는 11절 core와 speed, APC 시험을 반복한다. 숫자 이상, capture 실패, 통신 오류가 나면 해당 기능을 끄고 stock으로 재시작한다. 어느 설정도 GPU 통과 전에는 운영 기본값으로 올리지 않는다.
+
+## 13. KDA / Marlin
+
+기존 GPU 측정을 마친 뒤 적용한다. 12절의 조합과 구분하기 위해 기본값은 기존 KDA BV32와 Marlin 정렬 off다. KDA와 Marlin은 하나씩 비교한다.
+
+### 설치와 검증
+
+새 설치는 prepare.sh에 포함된다. 12절까지 적용했다면 전용 서버와 Ray 종료 후 양쪽 노드에서 최신 ling33 스크립트를 준비하고 여섯 번째 패치만 적용한다. 4개 패치 상태이면 먼저 12절의 decode.patch를 적용한다. 소스 직접 참조 환경에서는 이번 Python·Triton 변경에 C++ 재빌드가 필요 없다.
+
+~~~bash
+source /local_scratch/ling33/ling-env.sh
+cd "$APP"
+git -C "$SRC" apply --check "$APP/low_m.patch" &&
+git -C "$SRC" apply "$APP/low_m.patch"
+sha256sum "$SRC"/vllm/models/bailing_v3/common/{kda.py,ops/fused_recurrent.py} \
+  "$SRC"/vllm/model_executor/layers/fused_moe/experts/{marlin_moe,ling_sm80_align}.py serve.sh
+~~~
+
+양쪽 해시를 대조한다. CPU 및 오프라인 컴파일은 한 곳에서 수행한다.
+
+~~~bash
+python test_low_m.py "$SRC"
+python kda_cpu.py "$SRC"
+TRITON_INTERPRET=1 python kda_cpu.py "$SRC"
+python route_check.py "$SRC"
+TRITON_INTERPRET=1 python route_check.py "$SRC"
+~~~
+
+각 노드의 유휴 A100 한 장에서 다음 두 명령을 실행한다. 모델 전체 체크포인트는 필요 없다.
+
+~~~bash
+CUDA_VISIBLE_DEVICES=0 python route_check.py "$SRC" --gpu
+CUDA_VISIBLE_DEVICES=0 python low_m_gpu.py
+~~~
+
+첫 시험은 stock CUDA 정렬과 유효 입력의 라우트·패딩을 비교하고 graph replay 입력을 변경한다. 둘째는 KDA 그래프에서 16회 입력과 슬롯을 바꾸며 BV32 대비 BF16 출력과 FP32 상태를 정확히 비교한다. 이어서 합성 FP8 expert 64개를 실제로 Marlin 형식으로 repack하고, 로컬·혼합·원격 라우팅별 W13 → SiLU → W2 → 합산 출력을 비교한다. 시간은 200회 replay를 7번 측정한 회당 중앙값(µs)이다. 한 커널의 결과만으로 서버 tok/s를 예측하지 않는다. 일치 검사 실패 시 해당 설정은 보류한다.
+
+### 서버 실험
+
+Ray 재시작 후 5절 start.sh가 있는 헤드에서 실행한다. A에서 한 번에 한 서버를 실행하고 B에서 검증 후 종료한다. 공통 조건은 8192/2048, APC OFF, eager, C1이다. 그래프 조합은 별도 검증한 뒤 시도한다.
+
+~~~bash
+launch_ling_low_m() {
+    LING_GRAPH=eager LING_CUSTOM_AR=0 LING_CSA_SM80=off LING_CSA_DECODE=off \
+      LING_KDA_BV="$2" LING_MARLIN_ALIGN="$3" \
+      bash "$ROOT/start.sh" "$1" 8192 2048 0
+}
+launch_ling_low_m low-stock 32 off
+launch_ling_low_m kda16 16 off
+launch_ling_low_m kda8 8 off
+launch_ling_low_m align-check 32 shadow
+launch_ling_low_m align-only 32 on
+~~~
+
+B에서 태그를 맞춘다. shadow는 GPU 동기화와 CPU 비교를 하므로 성능 측정에서 제외한다. 런처 출력과 실제 적용 로그를 구분한다.
+
+~~~bash
+source /local_scratch/ling33/ling-env.sh
+cd "$APP"
+tag=low-stock
+python smoke.py
+grep -Ei 'Ling SM80 packed KDA|Ling SM80 EP8 alignment|alignment mismatch' "$RUN/$tag.log" || true
+if [ "$tag" != align-check ]; then
+    python bench.py "$RUN/$tag.csv" --prompt 7680 --output 128 --warmup 1 --repeat 5
+fi
+~~~
+
+- **LING_KDA_BV=32/16/8**은 packed recurrent 커널의 V축 타일 폭이다. SM80, 비투기, 1~8행, H=8, V=K=128, BF16 입력, FP32 상태에서만 변경한다. C1 작업 블록은 각각 32/64/128개다. 작은 타일은 병렬성을 높이지만 Q/K와 gate를 반복해서 읽는 비용이 늘어난다. 로그는 요청값이므로 실제 상태 dtype과 microbench를 함께 확인한다.
+- **LING_MARLIN_ALIGN=off/shadow/on**은 일반 FP8 W8A16 Marlin MoE의 라우트 정렬만 제어한다. EP8, 512개 중 로컬 64개, top-8, 폭 4096, 1~8행, block M=8에서 활성 라우트만 정렬한다. 로컬 expert 매핑이 없거나 레이아웃이 맞지 않으면 기본 정렬을 사용한다. LoRA·post-GEMM hook·MXFP8 활성값 에뮬레이션·batch invariant에서는 우선 경로를 사용하지 않는다. shadow는 eager 전용이며 각 로컬 expert와 원래 라우트 ID, 패딩의 조합을 비교하고 stock 결과를 사용한다. 실제 활성 로그가 없다면 Ray worker 로그와 backend, expert_map 및 실제 행 수를 확인한다.
+- 최종 후보는 기존 12절 최선 설정에 한 옵션씩 추가해 재측정한다. 같은 7680→128에서 TPOT와 decode tok/s를 확인하고 11절의 A/A 결과와 대조한다. 기존 출력이 흔들리므로 같은 이력의 최초 분기·margin도 확인한다. 실측 효과가 없으면 32/off로 되돌린다.
+
+### Kimi 재사용 및 upstream 검토
+
+[Kimi의 정렬 코드](https://github.com/stozpark/kimi-k31-a100-sm80/blob/rc/sm80-prefix-fallback/overlay/vllm/model_executor/layers/fused_moe/experts/sm80_marlin_align.py)는 TP 전용이었다. 전역 expert ID를 EP 로컬 ID로 매핑한 뒤 원래 라우트 순서를 보존하도록 확장했다. [Kimi QDQ](https://github.com/stozpark/kimi-k31-a100-sm80/blob/rc/sm80-prefix-fallback/docs/MARLIN_QDQ_50.md)는 MXFP4 가중치 모델의 MXFP8 활성값 에뮬레이션을 가속한다. Ling FP8 W8A16에 추가 반올림을 도입하지 않았다.
+
+검토한 [main](https://github.com/vllm-project/vllm/tree/99fde6e349349f6ee023f3c9d2ee8ce22fa9ffed)은 고정 버전과 packed recurrent 및 Marlin expert 파일이 동일했다. [#74483](https://github.com/vllm-project/vllm/pull/74483)은 Ling 3.0, [#76304](https://github.com/vllm-project/vllm/issues/76304)는 Kimi의 gate stride 관련이다. [#77897](https://github.com/vllm-project/vllm/pull/77897)은 FP8 로딩 피크를 다룬다. [#64949](https://github.com/vllm-project/vllm/pull/64949)는 Marlin 공유 메모리 동기화 관련 미병합 변경이다. 해당 PR의 H100 GPTQ/MXFP8 결과만으로 현재 SM80 FP8의 greedy 변동 원인을 특정할 수 없다. 네 건 모두 이 패치에 병합하지 않았다.

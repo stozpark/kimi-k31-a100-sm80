@@ -10,7 +10,7 @@ The existing Kimi launch options and checkpoints do not apply.
 ## Reproduce the merge
 
 Run from this directory with Git identity configured. Use a new destination.
-The initial fetch requires GitHub access. The script makes five local commits.
+The initial fetch requires GitHub access. The script makes six local commits.
 It verifies the resulting merge tree against the resolved patch before committing.
 
 ```bash
@@ -29,7 +29,7 @@ TRITON_INTERPRET=1 python check.py /work/vllm-ling33 --interpret
   exactly representable decoded E4M3 operands and FP32 accumulation.
   Activations and the MLA cache remain BF16. DCP and PCP stay at one.
 
-If PR refs become inaccessible, apply 68633.patch, ling.patch, guards.patch, csa_sm80.patch and decode.patch in that order with git apply
+If PR refs become inaccessible, apply 68633.patch, ling.patch, guards.patch, csa_sm80.patch, decode.patch and low_m.patch in that order with git apply
 in a fresh checkout at the listed main SHA. This reproduces the file contents.
 Never apply these patches to the Kimi source tree.
 
@@ -206,3 +206,10 @@ See [the Korean runbook, section 12](RUNBOOK_KO.md#12-c1-decode) and
 Use LING_GRAPH=eager|decode, LING_CUSTOM_AR=0|1|tp8 and
 LING_CSA_DECODE=off|shadow|on. Defaults remain eager, 0, off.
 Graph replay and TP8 collectives need separate real hardware qualification.
+
+## Low-batch KDA and FP8 Marlin experiments
+
+See [section 13](RUNBOOK_KO.md#13-kda--marlin) and [CPU results](low_m.log).
+Apply low_m.patch after decode.patch. Defaults LING_KDA_BV=32 and
+LING_MARLIN_ALIGN=off retain stock math and routing. The EP8 experiment
+changes route alignment only. It does not introduce MXFP8 activation QDQ.

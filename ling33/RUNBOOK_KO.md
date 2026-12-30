@@ -399,3 +399,45 @@ PY
 - Triton MMA의 FP32 누산, ReLU, 헤드 가중합, 스케일 및 순위 키 생성을 합쳤다. FP32 비트 순위와 작은 블록 ID 우선 규칙을 int64에 담고 torch.topk 후 선택한 512개만 시간순으로 정렬한다. 같은 점수의 동률은 결정적이다. 연산 순서로 인한 점수 차이는 shadow에서 검증한다.
 - 1M 끝에서 파이썬 루프 단위는 기존 1행에서 최대 32행이다. int64 순위 버퍼는 최대 64 MiB다. 키, 쿼리, topk 내부 임시 메모리는 별도다. 모든 후보를 채점하므로 장문 전체 연산량은 여전히 길이의 제곱에 비례한다. 처리 속도와 메모리 절감은 실측 전이다.
 - 검토 시점의 [main](https://github.com/vllm-project/vllm/blob/2db85e2172048a5dcba05531a445a87329cad59a/vllm/models/bailing_v3/nvidia/ops/csa.py)은 고정 버전과 같은 CSA 소스였다. [공식 레시피](https://github.com/vllm-project/vllm/pull/77850)는 H200/B300 대상이다. [SM80 백엔드 이슈](https://github.com/vllm-project/vllm/issues/66960), [SM80 PR](https://github.com/vllm-project/vllm/pull/68633), [별도 sparse MLA scatter 오프셋 PR](https://github.com/vllm-project/vllm/pull/78762)을 확인했다. 새 순위 버퍼는 int64 행 오프셋을 사용한다. 별도 scatter PR은 병합하지 않았다.
+
+## 11. 실행 중인 8K 서버의 greedy A/A 및 decode 속도 진단
+
+클라이언트만 사용한다. 서버, Ray, 빌드, 설치된 vLLM을 변경하지 않는다. 기존 Kimi의 scripts/decode_delta.py와 stock_delta.py에서 응답 검증 및 동일 history 최초 분기 분석을 가져왔다. bench.py의 스트리밍 측정도 공유한다. 헤드에서 다른 요청이 없을 때 실행한다. Python 3.12 표준 라이브러리만 필요하다.
+
+폐쇄망이면 WSL의 최신 ling33-sm80 체크아웃 루트에서 아래 두 줄을 실행하고 생성된 pyz 한 개만 헤드로 옮긴다. 기존 결과와 패키지를 덮어쓰지 않는다.
+
+~~~bash
+python3 ling33/test_greedy_diag.py
+python3 ling33/pack_diag.py ling-greedy.pyz
+~~~
+
+헤드에서 pyz가 있는 디렉터리로 이동한 뒤 실행한다. 포트는 현재 서버와 동일하게 맞춘다. 기본값은 8200이다. 설치 시 8300을 사용했다면 환경 파일의 LING_PORT=8300을 확인한다. 전체 저장소를 최신 버전으로 받은 경우 pyz 대신 python "$APP/greedy_diag.py"를 사용할 수 있다.
+
+~~~bash
+source /local_scratch/ling33/ling-env.sh
+curl -fsS "http://127.0.0.1:${LING_PORT:-8200}/v1/models"
+out="/local_scratch/ling33/results/aa-$(date +%Y%m%d-%H%M%S)"
+python ling-greedy.pyz "$out" --plan all
+cat "$out/summary.json"
+~~~
+
+| --plan | 고정 입력 및 반복 | 용도 |
+|---|---|---|
+| core (기본) | 7680→128, stream 5회, plain 5회, lp 10회 | 기존 결과 재현, 스트리밍과 로그확률 영향 분리 |
+| speed | 512/2047/2048/2049/2052/4096/7680→64, stream 각 5회 | 입력 길이별 TTFT, TPOT, decode tok/s |
+| sweep | speed + 같은 길이 lp 각 5회 + 한국어/코딩/수학 각 5회 | 경계와 실제 문장 확인 |
+| all | core + sweep | 전체 105회 및 별도 워밍업 8회 |
+
+- stream은 기존 벤치와 같은 SSE이며 따로 1회 워밍업 후 중앙값을 낸다. plain은 비스트리밍, lp는 비스트리밍 top-10이다. 모두 temperature 0, 고정 ID, seed 미지정이다. 합성 입력은 EOS를 무시하고 자연어는 일반 종료를 허용하는 raw completion이다. lp 소요 시간은 속도 비교에서 제외한다.
+- 선택적으로 --server-log 실제로그경로 를 붙이면 진단 전후 활성화, Marlin/EP, AR, preemption, NaN 관련 정규식에 맞는 줄 번호를 남긴다. 일치한 줄을 직접 확인한다. 로그 미출력은 기능 비활성의 증거가 아니다.
+- 각 조건 폴더에 input.json과 trial별 ID, SHA256, 종료 사유를 저장한다. lp에는 매 단계 후보별 logprob도 포함된다. summary.json의 first_token_agree와 sequence_agree는 전체 pairs 중 일치 쌍 개수다. first_diff_0based에서 0은 첫 생성 토큰이다. 그룹마다 결과가 저장된다.
+- baseline-lp/pairs.json에는 45쌍의 최초 분기, 양측 선택 ID와 개별 토큰 디코딩, margin, 교차 점수, 후보 순위 및 교집합 크기가 있다. 개별 디코딩이 실패하거나 바이트 조각인 경우 ID를 기준으로 삼는다. 점수 동점의 표시 순위는 ID 오름차순이다. MISSING_ANCHOR는 후보가 빠진 경우이며 차이를 0으로 대체하지 않는다. stream과 plain은 점수가 없어 MISSING_LOGPROBS가 정상이다.
+- 첫 불일치 이후는 비교하지 않는다. 쌍들은 독립 표본이 아니다. 길이 2048 전후에는 prefill 청크와 sparse 전환이 모두 영향을 줄 수 있다. 커널 원인을 단정하지 않는다. 속도는 동일 입력과 출력 길이에서 비교한다. 짧은 입력부터 느리면 eager 호출 및 TP 통신을 먼저 프로파일링한다.
+
+### 미실시 pytest
+
+현재 서버를 내릴 필요는 없다. GPU 시험은 전용 유휴 GPU 또는 정기 재시작 시간에 2절의 패치 적용 소스와 동일한 환경에서 수행한다. 이전 실행이 자동 차단됐다면 승인된 실행 환경에서 진행한다. 실행 명령은 [README](README.md)의 Build and qualify 절을 참고한다. PASS와 skip, 의존성 문제로 인한 수집 실패를 구분한다.
+
+1. test_triton_mla_sparse.py에서 SM80 백엔드 선택, FP8 소프트웨어 변환, sparse MLA 수치 및 CUDA Graph 캡처·재생을 확인한다. decode 그래프 도입 전에 우선한다.
+2. test_csa.py에서 링 경계, 동점, causal tail 및 긴 decode 선택을 확인한다. 별도 csa_sm80_check.py와 shadow도 필요하다.
+3. test_sparse_mla_kv_cache_layout.py에서 패치가 추가한 TRITON_MLA_SPARSE의 물리적 배치와 warmup 주소 일치를 확인한다. 장문 확대 전에 수행한다. APC 상태 복원은 별도의 6절로 검증한다.

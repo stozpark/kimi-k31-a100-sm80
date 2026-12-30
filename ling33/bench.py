@@ -20,7 +20,7 @@ def post(path, **fields):
     )
 
 
-def measure(ids, output, timeout):
+def measure(ids, output, timeout, *, keep_ids=False):
     req = post("v1/completions", prompt=ids, stream=True, temperature=0,
                max_tokens=output, ignore_eos=True, return_token_ids=True,
                stream_options={"include_usage": True})
@@ -52,10 +52,13 @@ def measure(ids, output, timeout):
             or usage["completion_tokens"] != output or len(tokens) != output
             or finish != "length" or first is None or last <= first):
         raise RuntimeError(f"Check counts, timing and finish: {usage}, {len(tokens)}, {finish}")
-    return dict(ttft_ms=1000*(first-start), e2e_s=end-start,
+    stats = dict(ttft_ms=1000*(first-start), e2e_s=end-start,
                 tpot_ms=1000*(last-first)/(output-1),
                 decode_tps=(output-1)/(last-first), input_per_ttft=len(ids)/(first-start),
                 output_sha256=hashlib.sha256(json.dumps(tokens).encode()).hexdigest())
+    if keep_ids:
+        stats.update(ids=tokens, finish=finish)
+    return stats
 
 
 def main():

@@ -213,3 +213,5 @@ See [section 13](RUNBOOK_KO.md#13-kda--marlin) and [CPU results](low_m.log).
 Apply low_m.patch after decode.patch. Defaults LING_KDA_BV=32 and
 LING_MARLIN_ALIGN=off retain stock math and routing. The EP8 experiment
 changes route alignment only. It does not introduce MXFP8 activation QDQ.
+
+FP8 Marlin 반복 출력 조사와 선택적 #64949 A/B 절차는 [운영 매뉴얼 14절](RUNBOOK_KO.md)을 참고한다. 기본 빌드는 유지된다.

@@ -598,3 +598,63 @@ fi
 [Kimi의 정렬 코드](https://github.com/stozpark/kimi-k31-a100-sm80/blob/rc/sm80-prefix-fallback/overlay/vllm/model_executor/layers/fused_moe/experts/sm80_marlin_align.py)는 TP 전용이었다. 전역 expert ID를 EP 로컬 ID로 매핑한 뒤 원래 라우트 순서를 보존하도록 확장했다. [Kimi QDQ](https://github.com/stozpark/kimi-k31-a100-sm80/blob/rc/sm80-prefix-fallback/docs/MARLIN_QDQ_50.md)는 MXFP4 가중치 모델의 MXFP8 활성값 에뮬레이션을 가속한다. Ling FP8 W8A16에 추가 반올림을 도입하지 않았다.
 
 검토한 [main](https://github.com/vllm-project/vllm/tree/99fde6e349349f6ee023f3c9d2ee8ce22fa9ffed)은 고정 버전과 packed recurrent 및 Marlin expert 파일이 동일했다. [#74483](https://github.com/vllm-project/vllm/pull/74483)은 Ling 3.0, [#76304](https://github.com/vllm-project/vllm/issues/76304)는 Kimi의 gate stride 관련이다. [#77897](https://github.com/vllm-project/vllm/pull/77897)은 FP8 로딩 피크를 다룬다. [#64949](https://github.com/vllm-project/vllm/pull/64949)는 Marlin 공유 메모리 동기화 관련 미병합 변경이다. 해당 PR의 H100 GPTQ/MXFP8 결과만으로 현재 SM80 FP8의 greedy 변동 원인을 특정할 수 없다. 네 건 모두 이 패치에 병합하지 않았다.
+
+## 14. FP8 Marlin 반복 출력 조사와 선택적 동기화 패치
+
+**기존 서버에서는 11절의 동일 이력 A/A 진단부터 실행한다.** 아래 실험은 별도 유휴 SM80 한 장을 사용한다. 서버에 패치를 적용하거나 GPU를 공유하면 기존 벤치와 비교하기 어렵다.
+
+### 코드에서 확인한 범위
+
+- [#64949](https://github.com/vllm-project/vllm/pull/64949)의 [e8ffdcb](https://github.com/vllm-project/vllm/pull/64949/commits/e8ffdcb461401fab9267322a656eebbeaabc4acd) 변경을 별도 파일로 보관했다. [고정 헤더](https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/csrc/moe/marlin_moe_wna16/marlin_template.h#L1584)와 [조사 시점 main](https://github.com/vllm-project/vllm/blob/26546a74cb5b85f8fc1a685f957d7b15ffe044d5/csrc/moe/marlin_moe_wna16/marlin_template.h)은 동일했다. sh_b와 sh_red가 저장 공간을 공유한다. 마지막 비동기 복사 대기 뒤 블록 전체를 동기화해 다른 warp가 가중치를 읽는 동안 reduction이 덮어쓰는 일을 방지한다. PR의 H100 GPTQ 재생 결과에서 Marlin racecheck 보고는 72,192건에서 0건으로 줄었지만 출력과 workspace 바이트는 같았다. 버려지는 선행 읽기에서 발생한 경합이므로 Ling의 greedy 분기를 설명하는 증거는 약하다.
+- [#48032](https://github.com/vllm-project/vllm/pull/48032)와 [정렬 코드](https://github.com/vllm-project/vllm/blob/e48a6315fb225a65fdf0c48f84c0754207944c97/csrc/moe/moe_align_sum_kernels.cu#L360)를 함께 확인했다. 전역 512 experts 경로에는 atomicAdd가 있다. 한 토큰의 top-8이 서로 다르면 동일 expert 안에서 순서가 바뀔 여지가 없다. 2048행 prefill에서는 여러 토큰이 같은 expert로 갈 수 있다. 13절의 저배치 옵션은 이 구간에 적용되지 않는다. 정렬 순서가 달라도 출력이 같을 수 있다.
+- [#73774](https://github.com/vllm-project/vllm/pull/73774)의 split-K atomic 누산은 우선순위가 낮다. 고정 버전의 MoE W13과 W2 모두 use_atomic_add=False다. 정렬 단계의 atomic 연산과 구분한다.
+
+### CPU와 오프라인 컴파일
+
+A 소스에서 실행한다. CUDA 13.0 nvcc와 ptxas, torch 헤더, Jinja2, git이 필요하다. 컴파일은 임시 디렉터리에서 수행한다.
+
+~~~bash
+python "$APP/test_marlin_probe.py" -v
+python "$APP/marlin_build_check.py" "$SRC"
+~~~
+
+[실행 기록](marlin_64949.log)에서 BF16 입력, FP8 가중치, group 128, M 타일 8인 SM80 커널 세 종류의 PTX와 cubin을 A/B 모두 생성했다. 각 커널의 PTX 동기화 명령이 하나씩 증가했다. 전체 확장 빌드, 실제 dispatch, 런타임 경합, 속도는 여기서 검증되지 않는다.
+
+### 유휴 A100에서 먼저 A만 측정
+
+A는 기존 빌드다. 같은 GPU와 패키지에서 실행하고 결과 파일명은 매번 새로 지정한다. 모델 파일이나 Ray는 필요 없다.
+
+~~~bash
+mkdir -p "$RUN"
+python "$APP/marlin_probe.py" "$RUN/A.json" --repeat 10
+# 선택 사항. racecheck는 오래 걸릴 수 있다. 86이면 로그에서 커널과 위치를 확인한다.
+compute-sanitizer --tool racecheck --racecheck-report all --print-level info \
+  --error-exitcode 86 --log-file "$RUN/A-race.log" \
+  python "$APP/marlin_probe.py" "$RUN/A-race.json" --rows 1 --align fixed --repeat 1
+~~~
+
+합성 경로는 1/8/2048행, 전역 512개 중 로컬 64개, 토큰당 로컬 한 곳과 원격 일곱 곳이다. 동일 로컬 expert로 집중시킨다. W13과 W2는 서로 독립적인 고정 입력으로 호출하고 원래 라우트 위치에서 유효한 로컬 결과만 해시한다. fixed는 같은 순서, reverse는 expert 안에서 역순, native는 매회 기본 정렬이다. 이 검사는 실제 모델의 expert 분포나 TP 통신을 재현하지 않는다.
+
+- fixed에서 outputs가 2 이상이면 정렬을 고정해도 결과가 흔들린다. 해당 행 수와 GEMM의 racecheck, memcheck, synccheck를 각각 확인한다.
+- native에서 orders만 늘고 출력이 fixed와 같으면 해당 입력에서 정렬 차이는 출력에 전파되지 않았다. reverse도 첫 fixed 결과와 비교한다.
+- 모두 같으면 전체 서버의 최초 분기 위치와 logprob 차이를 먼저 본다. 합성 입력 한 종류로 다른 경로까지 배제할 수 없다.
+
+### B가 필요할 때만 별도 빌드
+
+A와 동일한 패치 조합의 깨끗한 소스를 별도 경로 SRC_B에 준비한다. 아래는 B 소스에서만 실행한다. prepare.sh는 이 변경을 자동 적용하지 않는다.
+
+~~~bash
+test -n "${SRC_B:?}" && test "$(realpath "$SRC_B")" != "$(realpath "$SRC")" && \
+  git -C "$SRC_B" apply --check "$APP/marlin_64949.patch" && \
+  git -C "$SRC_B" apply "$APP/marlin_64949.patch"
+~~~
+
+적용 성공 후 앞 절의 소스 빌드를 별도 환경에서 반복해 _moe_C를 다시 컴파일한다. A와 B에서 아래 첫 명령으로 확장 경로와 해시를 기록한다. B에서는 같은 인자로 racecheck도 반복하되 출력 이름을 B로 변경한다.
+
+~~~bash
+python -c 'import vllm._moe_C as m,hashlib,pathlib; p=pathlib.Path(m.__file__); print(p,hashlib.sha256(p.read_bytes()).hexdigest())'
+python "$APP/marlin_probe.py" "$RUN/B.json" --repeat 10
+python "$APP/marlin_probe.py" --compare "$RUN/A.json" "$RUN/B.json"
+~~~
+
+가중치·입력·고정 순서가 다르면 비교를 거부한다. 같은 조건의 반복과 빌드 간 출력이 하나로 일치하지 않으면 종료 코드 1이다. A가 흔들리고 B가 안정되더라도 실제 판단은 양 노드에 같은 빌드를 배치한 뒤 기존 eager, APC OFF, 2048 batched tokens, 7680→128에서 A/A와 B/B의 최초 분기 및 TPOT를 비교해 내린다. 이때 CUDA Graph, 통신, KDA, CSA, 저배치 정렬 옵션을 동시에 바꾸지 않는다.

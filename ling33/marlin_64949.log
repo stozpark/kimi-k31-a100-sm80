@@ -1,0 +1,25 @@
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2025 NVIDIA Corporation
+Built on Wed_Aug_20_01:58:59_PM_PDT_2025
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+threads 256 tile_n 128 red_off 2
+threads 128 tile_n 128 red_off 1
+threads 128 tile_n 64 red_off 2
+base header 859b4dc5d242c0a7b1799680eca44c13a5fbfc319738d29c429b357d7b6d7d54
+PASS base SM80 cubin bytes 701472 PTX barrier counts [37, 36, 37]
+barrier header 87e981ddef088f07951a8b7c68d104e668cff5ace9375deaf5242f4c5d0a3fda
+PASS barrier SM80 cubin bytes 701600 PTX barrier counts [38, 37, 38]
+CPU fixtures including deliberately mismatched result (False expected). No GPU runtime.
+All checks passed!
+test_bytes (__main__.Probe.test_bytes) ... ok
+test_compare (__main__.Probe.test_compare) ... ok
+test_corrupt (__main__.Probe.test_corrupt) ... ok
+test_layout (__main__.Probe.test_layout) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.090s
+
+OK
+1-w2-fixed distinct outputs A/B 1 1 all identical True
+1-w2-fixed distinct outputs A/B 1 1 all identical False
